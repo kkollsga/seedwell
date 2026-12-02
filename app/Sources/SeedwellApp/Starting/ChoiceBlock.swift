@@ -1,10 +1,10 @@
 import SwiftUI
 
 /// A torrent that waits for the user's choice of files (SPEC 7A.6, 8.6), inside the notifier, as the core lays it
-/// out. Compact first: its header (title, "Category · size · folder") and Cancel and Start (everything but the
+/// out. Compact first: its header (title, "Category · size · folder"), Pause, and Cancel and Start (everything but the
 /// Extras). The chevron in front of the title opens this block's checklist in place (the popover grows by at most
-/// `listHeight`, the list scrolls): tree, tri-state boxes, sizes, "Select all / none", the selected size, Cancel and
-/// Start; the chevron folds it back. The title opens the torrent in the main window. A magnet link fetching its file
+/// `listHeight`, the list scrolls): the filter, the torrent's folder tree, tri-state boxes, sizes, "Select all /
+/// none", the selected size, Pause, Cancel and Start; the chevron folds it back. The title opens the torrent in the main window. A magnet link fetching its file
 /// list shows a spinner and Cancel.
 struct ChoiceBlock: View {
     let block: StartingBlock
@@ -20,10 +20,12 @@ struct ChoiceBlock: View {
             if case let .choice(expanded) = block.state, let page = store.page(block.id) {
                 if expanded {
                     ChoiceChecklist(id: block.id, page: page, store: store, buttons: block.actions,
-                                    cancel: { actions.cancel(block.id, $0) }, start: { actions.confirm(block.id) })
+                                    cancel: { actions.cancel(block.id, $0) }, start: { actions.confirm(block.id) },
+                                    pause: { actions.pause(block.id) })
                         .transition(.opacity)
                 } else {
-                    HeldButtons(actions: block.actions, cancel: { actions.cancel(block.id, $0) }, start: { actions.confirm(block.id) })
+                    HeldButtons(actions: block.actions, cancel: { actions.cancel(block.id, $0) }, start: { actions.confirm(block.id) },
+                                pause: { actions.pause(block.id) })
                 }
             } else {
                 HStack(spacing: 8) {
@@ -39,49 +41,62 @@ struct ChoiceBlock: View {
 }
 
 /// The list of a chooser and the buttons under it: the notifier's open block, and (without buttons) the list under a
-/// held torrent's row in the window. Every tick, fold and key goes to the shared chooser in the core.
+/// held torrent's row in the window. The filter, one header line ("Select all / none", the selected size), then the
+/// torrent's folder tree in a lazy list of fixed-height rows. Every tick, fold, keystroke and key goes to the shared
+/// chooser in the core.
 struct ChoiceChecklist: View {
     let id: String
     let page: ChooserPage
     let store: ChoiceStore
-    /// Cancel and Start under the list (the notifier's); nil in the main window, where they sit on the torrent's row.
+    /// Pause, Cancel and Start under the list (the notifier's); nil in the main window, where Cancel and Start sit on
+    /// the torrent's row.
     var buttons: HeldActions?
     var cancel: (_ keepFile: Bool) -> Void = { _ in }
     var start: () -> Void = {}
+    var pause: () -> Void = {}
     /// The list never grows past this; the popover's is `ChoiceBlock.listHeight`.
     var maxListHeight = ChoiceBlock.listHeight
     /// The main window's list has "Show All" (SPEC 8.3); the popover's does not.
     var offersShowAll = false
     @FocusState private var focused: Bool
 
+    static let rowHeight: CGFloat = 28
+
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack {
+            // The filter at the top of the list (a list of more than 20 files), as in the chooser window.
+            if let field = page.filter {
+                FileFilterBox(field: field, set: { t in edit { $0.setFilter(text: t) } }, escape: escape)
+                    .frame(maxWidth: .infinity)
+            }
+            HStack(spacing: 8) {
                 Button { edit { $0.toggleAll() } } label: {
                     HStack(spacing: 6) {
                         TriCheck(state: page.all.check, help: page.all.checkHelp, value: page.all.checkValue) { edit { $0.toggleAll() } }
                             .scaleEffect(0.85).frame(width: 16, height: 16)
-                        Text(page.all.title).font(Theme.secondary)
+                        Text(page.all.title).font(Theme.secondary).lineLimit(1).fixedSize()
                     }
                 }
                 .buttonStyle(.plain)
                 .help(page.all.help)
-                Spacer()
+                Spacer(minLength: 4)
                 if offersShowAll, fullHeight > maxListHeight || FilesStore.shared.showAll {
                     ShowAllButton(button: fileListShowAll(on: FilesStore.shared.showAll))
                         .buttonStyle(.plain).font(Theme.secondary).foregroundStyle(Color.accentColor)
                 }
                 Text(page.selectedLine)
-                    .font(Theme.secondary).monospacedDigit()
+                    .font(Theme.secondary).monospacedDigit().lineLimit(1).fixedSize()
                     .foregroundStyle(page.notEnoughSpace ? Color.orange : .secondary)
             }
-            ScrollView {
-                VStack(spacing: 0) {
-                    ForEach(page.rows, id: \.id) { r in row(r) }
+            Group {
+                if let chooser = store.loaded(id) {
+                    ChooserRowList(chooser: chooser, page: page, store: store, rowHeight: Self.rowHeight, height: listHeight, scrolls: !unlimited) { r in
+                        ChooserRowView(item: r, focused: focused,
+                                       toggle: { focused = true; edit { $0.toggle(id: r.id) } },
+                                       fold: { edit { $0.toggleFolded(id: r.id) } })
+                    }
                 }
             }
-            .scrollDisabled(unlimited)
-            .frame(height: listHeight)
             .background(RoundedRectangle(cornerRadius: 8).fill(.primary.opacity(0.05)))
             .clipShape(RoundedRectangle(cornerRadius: 8))
             .focusable()
@@ -91,10 +106,10 @@ struct ChoiceChecklist: View {
             .onKeyPress(.downArrow) { edit { $0.moveCursor(delta: 1) }; return .handled }
             .onKeyPress(.upArrow) { edit { $0.moveCursor(delta: -1) }; return .handled }
             if page.notEnoughSpace {
-                Text(page.spaceNote).font(Theme.secondary).foregroundStyle(Color.orange)
+                Text(page.spaceNote).font(Theme.secondary).foregroundStyle(Color.orange).fixedSize(horizontal: false, vertical: true)
             }
             if let buttons {
-                HeldButtons(actions: buttons, cancel: cancel, start: start)
+                HeldButtons(actions: buttons, cancel: cancel, start: start, pause: pause)
             }
         }
     }
@@ -105,43 +120,15 @@ struct ChoiceChecklist: View {
         store.edit { body(c) }
     }
 
-    private var fullHeight: CGFloat { max(60, CGFloat(page.rows.count) * 28 + 4) }
+    /// Escape in the filter field clears it first (the core says whether it did); then Escape is Cancel.
+    private func escape() -> Bool {
+        guard let c = store.loaded(id), c.filterEscape() else { return false }
+        store.changed()
+        return true
+    }
+
+    private var fullHeight: CGFloat { max(60, CGFloat(page.rowCount) * Self.rowHeight + 4) }
     /// "Show All" is on: the list is as tall as its rows and does not scroll inside.
     private var unlimited: Bool { offersShowAll && FilesStore.shared.showAll }
     private var listHeight: CGFloat { unlimited ? fullHeight : min(maxListHeight, fullHeight) }
-
-    private func row(_ item: ChooserRow) -> some View {
-        HStack(spacing: 4) {
-            if item.level == 0 {
-                FoldChevron(open: item.open, size: Theme.Size.micro, width: 26, height: 28, help: item.foldHelp, label: item.foldLabel) {
-                    edit { $0.toggleFolded(id: item.id) }
-                }
-                .opacity(item.foldable ? 1 : 0).allowsHitTesting(item.foldable)
-            } else {
-                Spacer().frame(width: 26)
-            }
-            TriCheck(state: item.check, help: item.checkHelp, value: item.checkValue) { edit { $0.toggle(id: item.id) } }
-                .scaleEffect(0.85).frame(width: 22, height: 22)
-            // The tap that ticks the row covers the title area only, never the chevron or the box.
-            HStack(spacing: 6) {
-                Text(item.title).font(Theme.secondary)
-                    .foregroundStyle(item.dimmed ? .secondary : .primary)
-                    .lineLimit(1).truncationMode(.middle)
-                if let badge = item.badge {
-                    Text(badge).font(Theme.micro).foregroundStyle(Color.green)
-                        .padding(.horizontal, 6).padding(.vertical, 1)
-                        .background(Capsule().fill(Color.green.opacity(0.16)))
-                }
-                Spacer(minLength: 4)
-                Text(item.size).font(Theme.caption).foregroundStyle(.secondary).monospacedDigit()
-            }
-            .frame(maxHeight: .infinity)
-            .contentShape(Rectangle())
-            .onTapGesture { focused = true; edit { $0.toggle(id: item.id) } }
-        }
-        .padding(.leading, item.level == 0 ? 4 : 18).padding(.trailing, 8).frame(height: 28)
-        .background(focused && item.cursor ? Color.accentColor.opacity(0.18) : .clear)
-        .accessibilityElement(children: .contain)
-        .accessibilityValue(item.checkValue)
-    }
 }

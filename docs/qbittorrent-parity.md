@@ -80,7 +80,7 @@ Legend: Rec = ADOPT / ADOPT-ADAPTED / KEEP OURS. Effort S (under 1 day), M (1-3 
 | Preallocation | Off by default (SI:527); sparse files. | Sparse by default, optional full (`config.rs:313-315`; `config_map.rs`). | None. | KEEP OURS | n/a | none |
 | Incomplete file naming / location | `.!qB` suffix off (SI:524); optional separate temp folder (SI:557-558). | Staging folder `<dir>/<info-hash>/` per category (SPEC 7A.4); finalized by the journaled mover. | Different by design. | KEEP OURS | n/a | none |
 | Recheck on completion / move on completion | Both optional, off by default; moves via `adjustStorageLocation` (TI:2108, 2125). | Pieces are hash-verified before writing to resume; completion moves staged files with a journaled rename/copy and 1 GB reserve (SPEC 7A.5; `config.rs:337`). | None. | KEEP OURS | n/a | none |
-| Free-space check before start | None beyond OS errors. | Chooser shows free space; a row that does not fit fails at resume with "Not enough space" (SPEC 7A.6; `engine/src/choice.rs:215-254`). | Seedwell is ahead. | KEEP OURS | n/a | none |
+| Free-space check before start | None beyond OS errors. | Every start goes through one rule: what is still to download must fit next to the other running downloads with 1 GB kept free; a download that does not fit waits queued with "Not enough space: …" and starts when it fits, one whose disk runs low stops asking for blocks (SPEC 7.3 *Disk space*; `engine/src/space.rs`, `session/space.rs`). | Seedwell is ahead. | KEEP OURS | n/a | none |
 
 ---
 

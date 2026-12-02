@@ -157,14 +157,14 @@ mod tests {
 
     #[test]
     fn the_location_move_counts_the_torrents_and_says_how_they_move() {
-        assert_eq!(location_move_prompt(MoveProposalInfo { items: Vec::new(), total_bytes: 0, cross_volume: 0 }), None);
-        let p = location_move_prompt(MoveProposalInfo { items: vec![item("a", true), item("b", false), item("c", false)], total_bytes: 12_000_000_000, cross_volume: 1 })
+        assert_eq!(location_move_prompt(MoveProposalInfo { items: Vec::new(), total_bytes: 0, cross_volume: 0, skipped: Vec::new() }), None);
+        let p = location_move_prompt(MoveProposalInfo { items: vec![item("a", true), item("b", false), item("c", false)], total_bytes: 12_000_000_000, cross_volume: 1, skipped: Vec::new() })
             .unwrap();
         assert_eq!(p.title, format!("Move the 3 existing torrents ({}) to the new location?", fmt_bytes(12_000_000_000)));
         assert_eq!(p.text, "They keep seeding while they move. 1 on another disk, so their files are copied and checked first; the rest move instantly.");
         assert_eq!((p.move_title.as_str(), p.dont_move_title.as_str()), ("Move", "Don't Move"));
         assert_eq!(p.ids, ["a", "b", "c"]);
-        let one = location_move_prompt(MoveProposalInfo { items: vec![item("a", false)], total_bytes: 0, cross_volume: 0 }).unwrap();
+        let one = location_move_prompt(MoveProposalInfo { items: vec![item("a", false)], total_bytes: 0, cross_volume: 0, skipped: Vec::new() }).unwrap();
         assert_eq!(one.title, "Move the 1 existing torrent to the new location?", "no size when nothing is known");
         assert_eq!(one.text, "They keep seeding while they move. Same disk: the files move instantly, nothing is copied.");
     }

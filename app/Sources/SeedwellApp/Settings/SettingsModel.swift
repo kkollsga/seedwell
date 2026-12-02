@@ -216,11 +216,13 @@ import Observation
 
     /// Settings › Rules' own state, as the core last returned it, and what it reads from the core.
     private(set) var rulesState = rulesEditorState()
-    private(set) var rulePreview = RulePreview(affected: 0, changed: 0, changeNote: "")
+    private(set) var rulePreview = RulePreview(affected: 0, changed: 0, changeNote: "", matches: [])
     private(set) var ruleCounts: [RuleCount] = []
 
     private var rulesInput: RulesEditorInput {
-        RulesEditorInput(state: rulesState, rules: rulesDoc, profiles: profiles, preview: rulePreview, counts: ruleCounts, problems: problems)
+        RulesEditorInput(state: rulesState, rules: rulesDoc, profiles: profiles, preview: rulePreview, counts: ruleCounts, problems: problems,
+                         categories: app.folders.categories, incompleteDir: app.folders.incompleteDir, finishedDir: app.folders.downloadDir,
+                         volumeWarnings: volumeWarnings)
     }
 
     /// Settings › Rules, from the core.
@@ -243,23 +245,57 @@ import Observation
                 guard let self else { return }
                 rules(.profilesSaved(profiles: profiles))
             }
+        case .saveCategory(let setting):
+            // The content type's folders are ordinary settings (`config.toml`): saved as any change is, which asks to
+            // move what sits elsewhere now (`finishedLocationChanged`).
+            if let n = app.folders.categories.firstIndex(where: { $0.category == setting.category }) {
+                app.folders.categories[n] = setting
+            } else {
+                app.folders.categories.append(setting)
+            }
+            save()
+            recountRules()
+        case .planRun(let id):
+            let core = self.core
+            CoreCalls.run({ await core.ruleRunPlan(ruleId: id) }) { [weak self] plan in self?.rules(.runPlanned(plan: plan)) }
+        case .ask(let question):
+            // This runs in the plan's main-queue callback: a modal alert there would hold the main queue for as long
+            // as it is open (no other main-queue work, no hang watchdog beat). Asked from the run loop instead.
+            RunLoop.main.perform { [weak self] in MainActor.assumeIsolated { self?.ask(question) } }
+        case .run(let plan):
+            let core = self.core
+            CoreCalls.inOrder({ await core.ruleRun(plan: plan) }) { [weak self] report in self?.rules(.runDone(report: report)) }
         case nil:
             break
         }
         refreshRulePreview()
     }
 
-    /// What saving the rule shown would change (the footer).
+    /// Answers of `refreshRulePreview` and `recountRules` older than the last one asked for are dropped (they come back
+    /// off the main thread, in any order).
+    @ObservationIgnored private var previewAsked = 0
+    @ObservationIgnored private var countsAsked = 0
+
+    /// What saving the rule shown would change (the footer), and the torrents it applies to. Worked out off the main
+    /// thread: it looks at every torrent; the page draws the answer when it comes.
     func refreshRulePreview() {
         let q = rulesEditorPreviewQuery(state: rulesState, rules: rulesDoc)
-        let p = core.rulePreview(doc: q.rules, ruleId: q.ruleId)
-        if p != rulePreview { rulePreview = p }
+        previewAsked += 1
+        let (core, asked) = (self.core, previewAsked)
+        CoreCalls.run({ core.rulePreview(doc: q.rules, ruleId: q.ruleId) }) { [weak self] p in
+            guard let self, asked == self.previewAsked, p != self.rulePreview else { return }
+            self.rulePreview = p
+        }
     }
 
-    /// How many torrents each rule governs (the list).
+    /// How many torrents each entry governs (the lists), worked out off the main thread.
     func recountRules() {
-        ruleCounts = rulesDoc.rules.map { RuleCount(ruleId: $0.id, count: core.rulePreview(doc: rulesDoc, ruleId: $0.id).affected) }
-            + [RuleCount(ruleId: "*", count: core.rulePreview(doc: rulesDoc, ruleId: "*").affected)]
+        countsAsked += 1
+        let (core, doc, asked) = (self.core, rulesDoc, countsAsked)
+        CoreCalls.run({ core.ruleCounts(doc: doc) }) { [weak self] c in
+            guard let self, asked == self.countsAsked, c != self.ruleCounts else { return }
+            self.ruleCounts = c
+        }
         refreshRulePreview()
     }
 

@@ -164,6 +164,10 @@ pub struct TransferRow {
     /// Wanted bytes minus that starting point.
     #[uniffi(default = 0)]
     pub session_size: u64,
+    /// The user's content group it is in (Settings › Rules › Folders by content): its name and icon show where the
+    /// category's show.
+    #[uniffi(default = None)]
+    pub content: Option<crate::content::ContentTag>,
 }
 
 /// What "Ask Tracker Again" did.
@@ -541,6 +545,16 @@ pub struct ChoiceGroupInfo {
     pub items: Vec<ChoiceItemInfo>,
 }
 
+/// One file of a torrent in the chooser: its place in the torrent's own folders.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct ChoiceFileInfo {
+    /// Path inside the torrent, `/`-separated, without the torrent's own top folder.
+    pub path: String,
+    pub bytes: u64,
+    /// A BEP 47 padding file: never listed, never chosen.
+    pub padding: bool,
+}
+
 /// The chooser's content (SPEC §7A.6): structure, preselection and the reasons to ask.
 #[derive(Clone, Debug, uniffi::Record)]
 pub struct ChoiceInfo {
@@ -557,6 +571,9 @@ pub struct ChoiceInfo {
     /// `single`, `tv`, `movies`, `music`, `books`, `audiobooks`, `software`, `flat` or empty.
     pub structure: String,
     pub groups: Vec<ChoiceGroupInfo>,
+    /// Every file of the torrent by index (the chooser's folder tree); empty when the engine did not say, and the
+    /// chooser then makes its folders from the groups.
+    pub files: Vec<ChoiceFileInfo>,
     pub file_count: u32,
     pub total_bytes: u64,
     pub selected_bytes: u64,
@@ -571,6 +588,9 @@ pub struct ChoiceInfo {
     pub then_text: String,
     /// The whole line for a terminal or an agent: "Rule Y · Saves to ~/Media/Movies · Then seeds until ratio 1.0".
     pub summary_text: String,
+    /// The content group it is in (Settings › Rules › Folders by content).
+    #[uniffi(default = None)]
+    pub content: Option<crate::content::ContentTag>,
 }
 
 /// Counters for the Advanced tab (SPEC §8.4); all monotonic since launch except `connections`.
@@ -604,6 +624,16 @@ pub struct MoveProposalInfo {
     pub items: Vec<MoveItemInfo>,
     pub total_bytes: u64,
     pub cross_volume: u32,
+    /// Torrents that cannot be planned now and stay where they are, with the reason in words.
+    #[uniffi(default = [])]
+    pub skipped: Vec<MoveSkipInfo>,
+}
+
+/// A torrent a move proposal leaves where it is, and why ("its files are missing", "already moving").
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MoveSkipInfo {
+    pub id: String,
+    pub reason: String,
 }
 
 /// What `move_torrents` / `move_to` did.
@@ -669,6 +699,9 @@ pub trait CoreListener: Send + Sync {
     /// is how many announce URLs of the new source were merged into it (public torrents only; 0 = none).
     fn on_duplicate(&self, id: String, name: String, trackers_added: u32);
     fn on_add_request(&self, request: AddRequestInfo);
+    /// Running downloads stopped because the disk is nearly full (SPEC §7.3): `volume` is its name, `free` the bytes
+    /// left, `waiting` how many downloads stopped. Give it to `Notices::event` as `NoticeEvent::SpaceLow`.
+    fn on_space_low(&self, volume: String, free: u64, waiting: u32);
     /// An agent did something (also written to the activity log).
     fn on_agent_activity(&self, activity: AgentActivity);
     /// `config.toml`, `rules.toml` or `trackers.toml` changed on disk or in the app and was applied.

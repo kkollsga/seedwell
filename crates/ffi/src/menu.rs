@@ -14,7 +14,7 @@ use seedwell_control::display as d;
 
 use crate::host::{has, HostWindow};
 use crate::row_text::{
-    category_label, download_waiting, fraction, is_held, pending_remaining_ms, percent, progress_done, progress_size,
+    download_waiting, fraction, is_held, pending_remaining_ms, percent, progress_done, progress_size,
     shows_play, starting_line,
 };
 use crate::sync::{SyncSnapshot, SyncState};
@@ -366,7 +366,11 @@ fn menu_subtitle(r: &TransferRow, now_ms: u64) -> String {
     let p = percent(r);
     match r.state {
         TransferState::Paused => format!("Paused · {p}%"),
-        TransferState::Queued => "Up next · waiting for a free slot".into(),
+        // Held for room: the engine's reason ("Not enough space: …") instead of the slot.
+        TransferState::Queued => match &r.waiting_note {
+            Some(n) => format!("{p}% · {n}"),
+            None => "Up next · waiting for a free slot".into(),
+        },
         TransferState::Downloading => {
             if r.down_rate > 0
                 && let Some(eta) = r.eta_secs
@@ -387,7 +391,7 @@ fn menu_subtitle(r: &TransferRow, now_ms: u64) -> String {
 
 /// "Movie · 12 min ago".
 fn recent_subtitle(r: &TransferRow, now_ms: u64) -> String {
-    let mut parts = vec![category_label(r.category)];
+    let mut parts = vec![crate::row_text::kind_label(r.category, r.content.as_ref())];
     if let Some(at) = r.finished_at {
         parts.push(d::ago(at, now_ms / 1000, true));
     }
@@ -519,6 +523,14 @@ pub(crate) fn sync_summary_of(s: &SyncSnapshot) -> String {
     if missing > 0 {
         return format!("{} missing", d::count(missing, "folder"));
     }
+    // Deletes held for the user: nothing is deleted elsewhere until the user answers.
+    let held: Vec<_> = f.iter().filter_map(|x| x.deletes_held).collect();
+    if let [h] = held.as_slice() {
+        return d::deletes_held(h.files, h.of);
+    }
+    if !held.is_empty() {
+        return format!("Waiting for you: files deleted in {}", d::count(held.len() as u64, "folder"));
+    }
     let errors = n(&|st| st == SyncState::Error);
     if errors > 0 {
         return format!("{} can't sync", d::count(errors, "folder"));
@@ -556,9 +568,9 @@ pub fn sync_summary(snapshot: SyncSnapshot) -> String {
     sync_summary_of(&snapshot)
 }
 
-/// A folder needs the user: missing, can't sync, or conflict copies.
+/// A folder needs the user: missing, can't sync, conflict copies, or deletes held.
 fn sync_needs_attention(s: &SyncSnapshot) -> bool {
-    s.folders.iter().any(|f| matches!(f.state, SyncState::Missing | SyncState::Error) || f.conflicts > 0)
+    s.folders.iter().any(|f| matches!(f.state, SyncState::Missing | SyncState::Error | SyncState::DeletesHeld) || f.conflicts > 0 || f.deletes_held.is_some())
 }
 
 /// What decides the menu's structure: the rows (and the state that picks how each is built), the shown queued rows
@@ -1170,6 +1182,7 @@ mod tests {
             removes_everywhere: false,
             scan: None,
             eta_secs: None,
+            deletes_held: None,
         }
     }
 

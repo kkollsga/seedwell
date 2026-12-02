@@ -10,7 +10,9 @@
 //!   (plus `SYNC_SIM_MODE=<mode>` for the mode tests, `SYNC_SIM_TRACE=<path>` to log every device's
 //!   view of one path after each step).
 //! * Modes (each its own test): `race-after-rename`, `case-insensitive`, `resets`, `kinds`,
-//!   `lossy-disk`, and `strict-history`, ignored for one known gap (see `Cfg`).
+//!   `lossy-disk`, `fetch-apart`, `mass-delete`, and `strict-history`, ignored for one known gap (see `Cfg`).
+//! * Deletes held for the user (the mass-delete guard, SPEC §7G.2) are answered now and then, and all of them before
+//!   the end: *Delete Everywhere*, or in `mass-delete` mode *Restore Files* too.
 //!
 //! # What "no data loss" means here
 //!
@@ -44,6 +46,7 @@ use seedwell_sync::folder::{FolderConfig, FolderCore, RemoteIndex};
 use seedwell_sync::fs::{FileHandle, Fs, Listing, MemFs, MemFsOptions, Meta, read_all, write_all};
 use seedwell_sync::ignore::Ignore;
 use seedwell_sync::index::{IndexStore, LocalRecord, MemStore, Meta as IndexMeta, NeedRecord, Op, PeerState, offsets};
+use seedwell_sync::lazy::{ChunksEnd, JobEnd, run_jobs};
 use seedwell_sync::pull::{ChunkRequest, ChunkSource, FetchError};
 use seedwell_sync::scan::ScanError;
 use seedwell_sync_proto::device::DeviceKey;
@@ -216,13 +219,14 @@ impl SimFs {
             v.push(format!("{op} {path:?} while the folder is unmounted"));
         }
         if path == STATE_DIR {
-            if op != "lstat" && op != "sync_dir" {
+            if !matches!(op, "lstat" | "sync_dir" | "sync_dir_unordered" | "full_flush") {
                 v.push(format!("{op} on the folder marker itself"));
             }
         } else if let Some(rest) = path.strip_prefix(".seedwell/") {
             let archive = rest == "Archive" || rest.starts_with("Archive/");
             let ok = archive
-                && (op == "lstat" || op == "create_dir" || op == "sync_dir" || (dest && matches!(op, "rename" | "hard_link" | "copy" | "symlink")));
+                && (matches!(op, "lstat" | "create_dir" | "sync_dir" | "sync_dir_unordered" | "full_flush")
+                    || (dest && matches!(op, "rename" | "hard_link" | "copy" | "symlink")));
             if !ok {
                 v.push(format!("{op} {path:?} inside .seedwell"));
             }
@@ -278,6 +282,14 @@ impl FileHandle for SimHandle {
     fn sync_all(&self) -> io::Result<()> {
         tick(&self.ctl, "sync_all")?;
         self.inner.sync_all()
+    }
+    fn sync_barrier(&self) -> io::Result<()> {
+        tick(&self.ctl, "sync_barrier")?;
+        self.inner.sync_barrier()
+    }
+    fn sync_unordered(&self) -> io::Result<()> {
+        tick(&self.ctl, "sync_unordered")?;
+        self.inner.sync_unordered()
     }
 }
 
@@ -349,6 +361,14 @@ impl Fs for SimFs {
     fn sync_dir(&self, rel: &str) -> io::Result<()> {
         self.check("sync_dir", rel, false)?;
         self.cur().sync_dir(rel)
+    }
+    fn sync_dir_unordered(&self, rel: &str) -> io::Result<()> {
+        self.check("sync_dir_unordered", rel, false)?;
+        self.cur().sync_dir_unordered(rel)
+    }
+    fn full_flush(&self, near: &str) -> io::Result<()> {
+        self.check("full_flush", near, false)?;
+        self.cur().full_flush(near)
     }
 }
 
@@ -463,6 +483,10 @@ impl IndexStore for SimStore {
         self.alive()?;
         self.s().ignore_applied()
     }
+    fn delete_guard(&self) -> io::Result<seedwell_sync::guard::GuardState> {
+        self.alive()?;
+        self.s().delete_guard()
+    }
 }
 
 struct SimClock {
@@ -515,6 +539,7 @@ struct Device {
     clock: Arc<SimClock>,
     ids: Arc<AtomicU64>,
     ci: bool,
+    fetch_apart: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -528,6 +553,7 @@ fn open_core(
     clock: &Arc<SimClock>,
     ids: &Arc<AtomicU64>,
     case_insensitive: bool,
+    fetch_apart: bool,
 ) -> FolderCore {
     let cfg = FolderConfig {
         me: key.device_id(),
@@ -546,7 +572,7 @@ fn open_core(
         id[..8].copy_from_slice(&n.to_be_bytes());
         id
     });
-    FolderCore::new(
+    let mut core = FolderCore::new(
         cfg,
         Box::new(SimStore { inner: store.clone(), ctl: ctl.clone() }),
         Arc::new(fs.clone()),
@@ -555,7 +581,9 @@ fn open_core(
         new_id,
         Ignore::defaults(),
     )
-    .expect("open the folder")
+    .expect("open the folder");
+    core.set_fetch_apart(fetch_apart);
+    core
 }
 
 impl Device {
@@ -576,6 +604,7 @@ impl Device {
             &self.clock,
             &self.ids,
             self.ci,
+            self.fetch_apart,
         );
     }
 
@@ -653,6 +682,11 @@ struct Cfg {
     /// A crash also loses what the disk had not made durable: namespace changes (create, rename,
     /// delete) since the last checkpoint, and unsynced data. The index store's commits stay.
     lossy_disk: bool,
+    /// Peers' chunks are fetched by jobs between the rounds, as the app fetches them (`FolderCore::set_fetch_apart`).
+    fetch_apart: bool,
+    /// Users delete every file of their folder now and then (the mass-delete guard holds those deletes until the user
+    /// answers), with crashes: no such delete may reach another device before the user chose Delete Everywhere.
+    mass: bool,
     unmount: bool,
     steps: usize,
 }
@@ -672,6 +706,8 @@ impl Cfg {
             kinds: false,
             resets: false,
             lossy_disk: false,
+            fetch_apart: false,
+            mass: false,
             unmount: rng.chance(0.3),
             steps,
         };
@@ -690,6 +726,17 @@ impl Cfg {
             "lossy-disk" => {
                 c.lossy_disk = true;
                 c.crash = 0.1;
+            }
+            // The app's way of fetching on a disk that loses what was not durable: each file a job built is synced
+            // without order and placed after a full flush.
+            "fetch-apart" => {
+                c.fetch_apart = true;
+                c.lossy_disk = true;
+                c.crash = 0.1;
+            }
+            "mass-delete" => {
+                c.mass = true;
+                c.crash = 0.12;
             }
             "calm" => {
                 c.crash = 0.0;
@@ -750,6 +797,10 @@ struct Sim {
     faults: Vec<(usize, String)>,
     /// Contents a user action is removing (discharged once it is done).
     pending_discharge: Vec<u64>,
+    /// `mass-delete` mode: per device, the files its user deleted all at once and has not answered for yet, each with
+    /// that device's counter in its version then. None of them may be recorded as this device's delete (a version it
+    /// counted up) before the user chose Delete Everywhere.
+    mass: BTreeMap<usize, BTreeMap<String, u64>>,
 }
 
 type R<T = ()> = Result<T, String>;
@@ -804,6 +855,7 @@ impl Sim {
                 &clock,
                 &ids,
                 cfg.case_insensitive,
+                cfg.fetch_apart,
             );
             devs.push(Device {
                 name: format!("D{i}"),
@@ -820,6 +872,7 @@ impl Sim {
                 clock,
                 ids,
                 ci: cfg.case_insensitive,
+                fetch_apart: cfg.fetch_apart,
             });
         }
         let n = devs.len();
@@ -843,6 +896,7 @@ impl Sim {
             cache: BTreeMap::new(),
             faults: Vec::new(),
             pending_discharge: Vec::new(),
+            mass: BTreeMap::new(),
         }
     }
 
@@ -1062,6 +1116,11 @@ impl Sim {
     }
 
     fn pull(&mut self, d: usize, race: Option<Race>) -> R<seedwell_sync::pull::PullReport> {
+        self.pull_as(d, race, false)
+    }
+
+    /// A pull round on `d`: a placing one (`FolderCore::place`, the finished downloads alone) or a full one.
+    fn pull_as(&mut self, d: usize, race: Option<Race>, placing: bool) -> R<seedwell_sync::pull::PullReport> {
         let peers: Vec<(ShortId, MemFs)> = (0..self.devs.len())
             .filter(|&k| k != d && self.up[d][k] && !self.devs[k].unmounted())
             .map(|k| (self.devs[k].short, self.devs[k].real.clone()))
@@ -1075,7 +1134,28 @@ impl Sim {
         }
         let unmounted = self.devs[d].unmounted();
         let had_faults = !self.faults.is_empty();
-        let r = self.devs[d].core.pull(&Source { peers }, &name, window);
+        let source = Source { peers };
+        let r = if placing { self.devs[d].core.place(&source, &name, window) } else { self.devs[d].core.pull(&source, &name, window) };
+        // Fetched apart: the jobs the round noted run now, in batches (one job at a time, a few, or all of them), with
+        // the core let go as the app runs them; the next pull places what they built. A crash or a fault can land in
+        // them too, in the middle of a batch.
+        if self.cfg.fetch_apart && r.is_ok() && !self.devs[d].crashed() {
+            let batch = self.rng.pick(&[1usize, 3, seedwell_sync::lazy::BATCH_FILES]).unwrap();
+            let core = &mut self.devs[d].core;
+            let mut ends = Vec::new();
+            let mut jobs = core.take_jobs();
+            while !jobs.is_empty() {
+                let rest = jobs.split_off(batch.min(jobs.len()));
+                let mut n = 0;
+                let streams = core.streams();
+                for (path, end) in run_jobs(&*core.fs(), &source, core.store(), std::mem::replace(&mut jobs, rest), &|| false, window, &mut n, &*streams) {
+                    ends.push((path, end.unwrap_or_else(|e| JobEnd::Chunks(ChunksEnd::Failed(e.to_string())))));
+                }
+            }
+            for (path, end) in ends {
+                core.job_ended(&path, end);
+            }
+        }
         let crashed = self.devs[d].crashed();
         self.after_op(d)?;
         let dn = self.devs[d].name.clone();
@@ -1497,6 +1577,7 @@ impl Sim {
         // The index tells the truth: a record whose stamp matches the disk describes the disk.
         for d in 0..self.devs.len() {
             self.check_records(d, full)?;
+            self.check_mass(d)?;
         }
         Ok(())
     }
@@ -1544,6 +1625,22 @@ impl Sim {
 
     fn run(&mut self) -> R {
         let n = self.devs.len();
+        if self.cfg.mass {
+            // Enough files for a mass delete from the start.
+            let fs = self.devs[0].real.clone();
+            for dir in ["d1", "d2"] {
+                fs.create_dir(dir).map_err(e("mkdir"))?;
+            }
+            for (i, p) in ["", "d1", "d2"].iter().flat_map(|dir| FILE_NAMES.iter().map(move |f| join(dir, f))).enumerate() {
+                if i % 4 == 3 || (self.cfg.case_insensitive && p.to_ascii_lowercase() != p) {
+                    continue;
+                }
+                let data = self.content(0);
+                user_write(&fs, &p, &data, false).map_err(e("write"))?;
+                self.wrote(0, &p);
+            }
+            self.note("D0 wrote its first files".into());
+        }
         for i in 0..n {
             for j in i + 1..n {
                 self.connect(i, j)?;
@@ -1570,9 +1667,14 @@ impl Sim {
         let n = self.devs.len();
         let d = self.rng.below(n);
         let resets = if self.cfg.resets { 2 } else { 0 };
-        match self.rng.weighted(&[35, 15, 15, 17, 12, 2, 2, 1, resets]) {
+        match self.rng.weighted(&[35, 15, 15, 17, 12, 2, 2, 1, resets, 3]) {
+            9 => self.answer(d)?,
             0 => {
-                if !self.devs[d].unmounted() {
+                if self.mass.contains_key(&d) {
+                    // Waiting for its user's answer: nothing else of the user's on this device meanwhile.
+                } else if self.cfg.mass && self.devs[d].writer && !self.devs[d].unmounted() && self.rng.chance(0.15) {
+                    self.mass_delete(d)?;
+                } else if !self.devs[d].unmounted() {
                     self.user(d)?;
                     // A crash in lossy-disk mode loses what the engine had not made durable, not the
                     // user's own edits (an app saving a document syncs it).
@@ -1582,7 +1684,8 @@ impl Sim {
                 }
             }
             1 => {
-                let scope = if self.rng.chance(0.7) {
+                // (Mass deletes: the driver decides over a pass's scans together, as one scan of everything here.)
+                let scope = if self.cfg.mass || self.rng.chance(0.7) {
                     String::new()
                 } else {
                     let mut ps: Vec<String> = self.disk_paths(d).into_iter().map(|(p, _)| p).collect();
@@ -1635,13 +1738,19 @@ impl Sim {
                     };
                     Race { before, op, data, atomic: self.rng.chance(0.5) }
                 });
-                self.note(format!("pull {}", self.devs[d].name));
+                // Fetched apart: as often a placing round as a full one, as the app runs one when only jobs ended.
+                let placing = self.cfg.fetch_apart && self.rng.chance(0.5);
+                self.note(format!("pull {}{}", self.devs[d].name, if placing { " (placing)" } else { "" }));
                 self.arm_crash(d);
                 self.arm_faults(d);
-                let rep = self.pull(d, race)?;
+                let rep = self.pull_as(d, race, placing)?;
                 if !rep.rescan.is_empty() && self.rng.chance(0.7) {
-                    for p in rep.rescan {
-                        self.scan(d, &p)?;
+                    if self.cfg.mass {
+                        self.scan(d, "")?;
+                    } else {
+                        for p in rep.rescan {
+                            self.scan(d, &p)?;
+                        }
                     }
                 }
             }
@@ -1711,6 +1820,124 @@ impl Sim {
         Ok(())
     }
 
+    /// The user of `d` deletes every file and directory of the folder (with at least 10 files recorded: all of them
+    /// gone is a mass delete). Remembered until answered ([`Self::answer`]).
+    fn mass_delete(&mut self, d: usize) -> R {
+        // An answer a restart cut off before the first full scan is still to be carried out: it covers whatever is gone
+        // here by then (it was given for those files), so a new mass delete now would be decided by it, not asked.
+        let g = self.devs[d].store.lock().unwrap().delete_guard().unwrap();
+        if g.answer.is_some() || g.holding.is_some() {
+            return Ok(());
+        }
+        let me = self.devs[d].short;
+        let files: BTreeMap<String, u64> = {
+            let store = self.devs[d].store.lock().unwrap();
+            store
+                .local_paths("", None, usize::MAX)
+                .unwrap()
+                .into_iter()
+                .filter_map(|p| {
+                    let r = store.local(&p).unwrap()?;
+                    (r.file.info.kind == FileKind::File && !r.file.info.deleted && !r.invalid).then(|| (p, counter_of(&r.file.info.version, me)))
+                })
+                .collect()
+        };
+        if files.len() < 10 {
+            return Ok(());
+        }
+        let fs = self.devs[d].real.clone();
+        let mut inside = walk_all(&fs, "");
+        inside.retain(|(p, _)| p != STATE_DIR && !p.starts_with(".seedwell/"));
+        inside.sort_by(|a, b| b.0.cmp(&a.0));
+        for (p, m) in &inside {
+            if m.kind != FileKind::Dir && !is_tmp_name(last(p)) {
+                self.removing(d, p);
+            }
+        }
+        for (p, m) in &inside {
+            if m.kind == FileKind::Dir { fs.remove_dir(p) } else { fs.remove_file(p) }.map_err(e("rm -r"))?;
+        }
+        self.note(format!("{} MASS DELETE ({} files recorded, {} paths on disk)", self.devs[d].name, files.len(), inside.len()));
+        self.discharge_removed(d);
+        self.mass.insert(d, files);
+        Ok(())
+    }
+
+    /// The user of `d` answers the deletes held there, if any: Delete Everywhere, or (mass-delete mode, half the time)
+    /// Restore Files. A crash may cut the answer off: then the hold stands (asked again) or the choice was kept and the
+    /// first scan after the restart carries it out.
+    fn answer(&mut self, d: usize) -> R {
+        if self.devs[d].unmounted() || self.devs[d].core.deletes_held().ok().flatten().is_none() {
+            return Ok(());
+        }
+        let restore = self.cfg.mass && self.rng.chance(0.5);
+        let name = self.devs[d].name.clone();
+        // The paths held (records here, files gone): what Restore brings back.
+        let held: BTreeSet<String> = {
+            let store = self.devs[d].store.lock().unwrap();
+            let fs = self.devs[d].real.clone();
+            store
+                .local_paths("", None, usize::MAX)
+                .unwrap()
+                .into_iter()
+                .filter(|p| store.local(p).unwrap().is_some_and(|r| !r.file.info.deleted && !r.invalid) && fs.lstat(p).ok().flatten().is_none())
+                .collect()
+        };
+        self.note(format!("{name} answers: {}", if restore { "Restore Files" } else { "Delete Everywhere" }));
+        self.arm_crash(d);
+        let r = if restore { self.devs[d].core.restore_deleted() } else { self.devs[d].core.confirm_deletes() };
+        let crashed = self.devs[d].crashed();
+        self.after_op(d)?;
+        use seedwell_sync::guard::Decided;
+        match r {
+            Ok(Decided::Done { files, only_here }) => self.note(format!("  {files} {}, {only_here} only here", if restore { "to fetch again" } else { "deletes recorded" })),
+            Ok(other) => {
+                // (Busy: the scan after a restart has not found the held files yet. Asked again later.)
+                self.note(format!("  {other:?}"));
+                return Ok(());
+            }
+            Err(_) if crashed => {}
+            Err(x) => return Err(format!("{name}: answer: {x:?}")),
+        }
+        let guard = self.devs[d].store.lock().unwrap().delete_guard().unwrap();
+        if guard.holding.is_some() && guard.answer.is_none() {
+            return Ok(()); // cut off before the answer was kept: asked again
+        }
+        if restore {
+            // The user wants them back: their content there is no resurrection.
+            self.removed.retain(|(o, _, p, _, _)| !(*o == d && held.contains(p)));
+        }
+        self.mass.remove(&d);
+        Ok(())
+    }
+
+    /// `mass-delete` mode: no file its user deleted all at once is recorded as `d`'s delete before the user answered
+    /// Delete Everywhere. (Another device's delete of one may be taken.) Once nothing is held and no answer is pending,
+    /// the user may act again.
+    fn check_mass(&mut self, d: usize) -> R {
+        let Some(files) = self.mass.get(&d).cloned() else { return Ok(()) };
+        let store = self.devs[d].store.lock().unwrap().clone();
+        let me = self.devs[d].short;
+        for (p, then) in &files {
+            // (Another device's delete taken is not one: it is that device's, or, merged with a third's and signed
+            // here, it counts nothing up here.)
+            if let Some(r) = store.local(p).unwrap()
+                && r.file.info.deleted
+                && r.file.info.modified_by == me
+                && counter_of(&r.file.info.version, me) > *then
+            {
+                return Err(format!("{}: the mass delete of {p:?} was recorded before the user answered{}", self.devs[d].name, self.explain(p)));
+            }
+        }
+        let fs = self.devs[d].real.clone();
+        let left = files.keys().any(|p| store.local(p).unwrap().is_some_and(|r| !r.file.info.deleted) && fs.lstat(p).ok().flatten().is_none());
+        let g = store.delete_guard().unwrap();
+        if g.holding.is_none() && g.answer.is_none() && !left {
+            self.mass.remove(&d);
+        }
+        Ok(())
+    }
+
     fn heal(&mut self) -> R {
         let n = self.devs.len();
         for i in 0..n {
@@ -1745,6 +1972,17 @@ impl Sim {
                     moved = true;
                 }
                 self.observe(d)?;
+                // Every hold is answered before the end (Delete Everywhere: nobody wants the files back), after a whole
+                // scan, which knows every held file.
+                if self.devs[d].core.deletes_held().unwrap().is_some() {
+                    self.note(format!("{} answers: Delete Everywhere", self.devs[d].name));
+                    let r = self.devs[d].core.confirm_deletes().map_err(|x| format!("final answer: {x:?}"))?;
+                    if !matches!(r, seedwell_sync::guard::Decided::Done { .. }) {
+                        return Err(format!("{}: final answer after a whole scan: {r:?}", self.devs[d].name));
+                    }
+                    self.mass.remove(&d);
+                    moved = true;
+                }
             }
             for i in 0..n {
                 for j in 0..n {
@@ -2044,6 +2282,11 @@ impl Sim {
     }
 }
 
+/// `me`'s counter in `v` (0: none).
+fn counter_of(v: &seedwell_sync_proto::model::Version, me: ShortId) -> u64 {
+    v.counters().iter().find(|c| c.id == me).map_or(0, |c| c.value)
+}
+
 fn key_of(v: &seedwell_sync_proto::model::Version) -> Vec<(u64, u64)> {
     v.counters().iter().map(|c| (c.id.0, c.value)).collect()
 }
@@ -2225,6 +2468,27 @@ fn sim_resets() {
 fn sim_lossy_disk() {
     for k in 0..SHARDS {
         shard(k, "lossy-disk", 40);
+    }
+}
+
+/// The app's way of fetching (jobs between the rounds, each file synced without order and placed after a full flush,
+/// half the rounds placing rounds over the finished downloads alone, each commit's directories synced without order and
+/// made durable by one full flush) on a disk whose crashes lose what was not durable: a file placed before its data was
+/// flushed fails the disk model, and a record ahead of its file (or of its directory's entry) fails the invariants.
+/// The failure: a mass delete reaching another device before its user answered Delete Everywhere (a crash between the
+/// scan and the hold, a restart forgetting the hold, a pull or rescan deciding over one path alone), a hold that never
+/// ends, or Restore Files losing what the other devices still had.
+#[test]
+fn sim_mass_delete() {
+    for k in 0..SHARDS {
+        shard(k, "mass-delete", 60);
+    }
+}
+
+#[test]
+fn sim_fetch_apart() {
+    for k in 0..SHARDS {
+        shard(k, "fetch-apart", 40);
     }
 }
 

@@ -149,6 +149,15 @@ pub trait Backend: Send + Sync + 'static {
     ) -> impl Future<Output = Result<MoveOutcome, ApiError>> + Send {
         async { Err(ApiError::new(crate::proto::ErrorCode::Unsupported, "this backend cannot move files")) }
     }
+    /// Hand the goal (`goal`) and/or the priority (`priority`) of these torrents back to their rules (Run on Existing).
+    fn follow_rules(&self, _ids: Vec<TransferId>, _goal: bool, _priority: bool) -> impl Future<Output = Result<(), ApiError>> + Send {
+        async { Err(ApiError::new(crate::proto::ErrorCode::Unsupported, "this backend has no rules")) }
+    }
+    /// Apply these rules and trackers now (with `config.toml`'s private floor and inactive condition), not at the
+    /// engine's next look at the files: a plan made right after a save sees what was saved.
+    fn apply_rules(&self, _rules: seedwell_state::RuleSet, _profiles: seedwell_state::TrackerProfiles, _cfg: seedwell_state::Config) -> impl Future<Output = ()> + Send {
+        async {}
+    }
     /// Cancel queued and running moves.
     fn cancel_moves(&self, _ids: Vec<TransferId>) -> impl Future<Output = Result<(), ApiError>> + Send {
         async { Err(ApiError::new(crate::proto::ErrorCode::Unsupported, "this backend cannot move files")) }

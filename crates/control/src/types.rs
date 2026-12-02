@@ -194,6 +194,9 @@ pub struct TransferDto {
     /// `rule_default` puts it back.
     #[serde(default)]
     pub seed_goal_user: bool,
+    /// The priority is this torrent's own (set by hand), not its rule's.
+    #[serde(default)]
+    pub priority_user: bool,
     /// The inactive condition's live figure, from the engine: "Uploaded in the last 150 h: 0.3 GB
     /// (stops below 1 GB)". Absent when the condition is off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -713,6 +716,31 @@ pub struct MoveProposalDto {
     pub total_bytes: u64,
     /// How many cross volumes.
     pub cross_volume: u32,
+    /// Torrents that cannot be planned now (files missing, already moving, placed by the user…), with the reason.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<MoveRefused>,
+}
+
+/// `rules_run` result (SPEC §7.6): what Run on Existing does (`dry_run`: would do) with one entry of the rules.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct RulesRunDto {
+    /// "Run “Reality” on existing torrents?"
+    pub title: String,
+    /// What it does, in words: "Moves 12 torrents (34 GB) to …; seeding goes on meanwhile. …"
+    pub text: String,
+    /// The torrents it moves to where the rules now put them.
+    pub moves: Vec<IdName>,
+    /// The torrents whose goal or priority set by hand goes back to the rules.
+    pub follow: Vec<IdName>,
+    /// "Name: why", for the torrents it leaves alone.
+    pub skipped: Vec<String>,
+    /// It ran (not a dry run, and there was something to do).
+    pub ran: bool,
+    /// After a run: what was queued and done, and what was not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<String>,
+    /// The run could not do something it planned (the engine refused a move).
+    pub problem: bool,
 }
 
 /// `move` result.
@@ -1637,6 +1665,56 @@ pub struct SyncFolderDto {
     /// member, may share it again (`sync.reshare`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub can_reshare: bool,
+    /// More than 60 % of its files were deleted here at once (10 or more): those deletes are held, sent to no device,
+    /// until the user (or an agent) chooses one of `choices` (state `deletes-held`, SPEC §7G.2, *Mass deletes*).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deletes_held: Option<SyncDeletesHeldDto>,
+    /// Only in `sync.restore_deleted`'s answer: what Restore Files did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restored: Option<SyncRestoredDto>,
+}
+
+/// What Restore Files did (`restored`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SyncRestoredDto {
+    /// Files downloaded again from the other devices.
+    pub fetching: u64,
+    /// Files only this Mac had: they cannot come back from other devices and were recorded deleted (they may be in
+    /// the Trash).
+    pub only_here: u64,
+    /// The same in words.
+    pub text: String,
+}
+
+/// Deletes held for the user (`deletes_held`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SyncDeletesHeldDto {
+    /// Files deleted on this Mac.
+    pub files: u64,
+    /// Of the folder's files.
+    pub of: u64,
+    /// "Waiting for you: 1234 of 1800 files deleted here".
+    pub text: String,
+    /// What holding them means, and the choices, in a sentence.
+    pub why: String,
+    /// What may be done: `delete_everywhere` (`sync.confirm_deletes`), `restore` (`sync.restore_deleted`),
+    /// `stop_syncing` (`sync.remove`: the other devices keep their files).
+    pub choices: Vec<SyncChoiceDto>,
+}
+
+/// One way to answer held deletes.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SyncChoiceDto {
+    /// `delete_everywhere`, `restore` or `stop_syncing`.
+    pub id: String,
+    /// Its button's title.
+    pub title: String,
+    /// What it does.
+    pub help: String,
+    /// The request that does it (with `folder`).
+    pub request: String,
+    /// The command line that does it.
+    pub command: String,
 }
 
 /// A member of a folder or channel gone for a day or more (`gone`).

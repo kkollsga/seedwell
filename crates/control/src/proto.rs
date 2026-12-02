@@ -456,6 +456,17 @@ pub struct Targets {
     pub all: bool,
 }
 
+/// `rules_run`: Run on Existing (SPEC §7.6) for one entry of the rules.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RulesRunParams {
+    /// A rule's or a content group's id, `*` for the Default rule, `type.<category>` for a content type's folders.
+    pub id: String,
+    /// Only say what it would do.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
 /// Commands that name ids only.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1771,6 +1782,8 @@ methods! {
     TrackerStats(TrackerStatsParams) = "tracker_stats", ReadOnly, false;
     /// The seeding rules.
     Rules(Empty) = "rules", ReadOnly, false;
+    /// Run on Existing: one entry of the rules applied to the torrents already here (moves files: `full`).
+    RulesRun(RulesRunParams) = "rules_run", Full, true;
     /// Settings: every key of `config.toml` an agent may read (all but the denied ones), or `rules.toml` / `trackers.toml` whole.
     SettingsGet(SettingsGetParams) = "settings_get", Full, false;
     /// Start receiving pushed events on this connection.
@@ -1911,6 +1924,12 @@ methods! {
     SyncResume(SyncFolderParams) = "sync.resume", Control, true;
     /// Folder sync: scan a folder now.
     SyncRescan(SyncFolderParams) = "sync.rescan", Control, true;
+    /// Folder sync: Delete Everywhere for the deletes held in a folder (more than 60 % of its files deleted here at
+    /// once): they go to every device.
+    SyncConfirmDeletes(SyncFolderParams) = "sync.confirm_deletes", Full, true;
+    /// Folder sync: Restore Files for the deletes held in a folder: this Mac downloads them again; nothing changes on
+    /// the other devices.
+    SyncRestoreDeleted(SyncFolderParams) = "sync.restore_deleted", Control, true;
     /// Folder sync: only sync a folder with devices on the local network, or everywhere again.
     SyncSetLanOnly(SyncLanOnlyParams) = "sync.set_lan_only", Control, true;
     /// Folder sync: whether a folder is Read only (the owners' setting), whether this Mac may switch it, and whether it

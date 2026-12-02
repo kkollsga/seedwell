@@ -11,7 +11,7 @@ use seedwell_state::config::{
     AfterAdd, AskBeforeAdding, Config, DaySet, Encryption, OnBattery, Permission, Preallocation, TimeOfDay, WatchFolder, WatchMode,
 };
 use seedwell_state::duration::Secs;
-use seedwell_state::rules::{self, DefaultRule, Match, OnGoal, Rule, RuleSet};
+use seedwell_state::rules::{self, ContentRule, DefaultRule, Match, OnGoal, Rule, RuleSet};
 use seedwell_state::trackers::{Profile, TrackerProfiles, UrlPattern};
 use seedwell_state::{DocError, DocStore, FieldError};
 
@@ -632,6 +632,33 @@ pub struct RulesDoc {
     pub rules: Vec<RuleRecord>,
     /// Always last, cannot be deleted or moved.
     pub default_rule: DefaultRuleRecord,
+    /// The user's own content groups (Folders by content), in order: the first that matches a torrent is its group.
+    #[uniffi(default = [])]
+    pub content: Vec<ContentGroupRecord>,
+}
+
+/// A content group of Settings › Rules › Folders by content (SPEC §7.1): the user's own kind of content ("Reality"),
+/// matched by name terms, with its own folders and, optionally, seeding.
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct ContentGroupRecord {
+    /// Its id, name, on/off, further conditions (trackers, private, content types), seeding actions and Finished
+    /// folder (`finished_location`), as a rule has them. Its seeding fields are laid over the Seeding rules' field by
+    /// field; its minimum seed time can only lengthen theirs.
+    pub rule: RuleRecord,
+    /// One of the icon ids `content_icons()` lists.
+    pub icon: String,
+    /// Name terms: a torrent matches when any is in its name (case, accents, spaces and punctuation ignored).
+    pub terms: Vec<String>,
+    /// Its own Incomplete folder.
+    pub incomplete_location: Option<String>,
+}
+
+/// One torrent a rule's preview found ("Below.Deck.S11E02 · seeding from TL").
+#[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Record)]
+pub struct RulePreviewMatch {
+    pub name: String,
+    /// What else decides for it, in words; empty when nothing.
+    pub note: String,
 }
 
 /// "Applies to 44 torrents. Saving changes 3."
@@ -642,6 +669,9 @@ pub struct RulePreview {
     pub changed: u32,
     /// Plain-language description of the most common change, empty when none.
     pub change_note: String,
+    /// The first torrents it applies to, by name (at most 50), so a too-short name term shows its false matches.
+    #[uniffi(default = [])]
+    pub matches: Vec<RulePreviewMatch>,
 }
 
 fn goal_to(g: rules::SeedingGoal) -> GoalKind {
@@ -757,8 +787,50 @@ fn apply_default(d: &DefaultRuleRecord, out: &mut DefaultRule) {
     out.up_limit = d.up_limit;
 }
 
+fn content_to(c: &ContentRule) -> ContentGroupRecord {
+    let rule = Rule {
+        id: c.id.clone(),
+        name: c.name.clone(),
+        enabled: c.enabled,
+        when: c.when.clone(),
+        goal: c.goal,
+        min_seed_time: c.min_seed_time,
+        stop_when_idle: c.stop_when_idle,
+        priority: c.priority,
+        on_goal: c.on_goal,
+        finished_dir: c.finished_dir.clone(),
+        up_limit: c.up_limit,
+    };
+    ContentGroupRecord { rule: rule_to(&rule), icon: c.icon.clone(), terms: c.terms.clone(), incomplete_location: c.incomplete_dir.clone() }
+}
+
+/// A group as saved: empty terms dropped, an empty folder is none.
+pub(crate) fn content_from(g: &ContentGroupRecord) -> ContentRule {
+    let r = rule_from(&g.rule);
+    ContentRule {
+        id: r.id,
+        name: r.name,
+        enabled: r.enabled,
+        icon: g.icon.clone(),
+        terms: g.terms.iter().map(|t| t.trim()).filter(|t| !t.is_empty()).map(str::to_owned).collect(),
+        when: r.when,
+        incomplete_dir: g.incomplete_location.clone().filter(|t| !t.trim().is_empty()),
+        finished_dir: r.finished_dir,
+        goal: r.goal,
+        min_seed_time: r.min_seed_time,
+        stop_when_idle: r.stop_when_idle,
+        priority: r.priority,
+        on_goal: r.on_goal,
+        up_limit: r.up_limit,
+    }
+}
+
 pub(crate) fn rules_to_doc(set: &RuleSet) -> RulesDoc {
-    RulesDoc { rules: set.rules.iter().map(rule_to).collect(), default_rule: default_to(&set.default) }
+    RulesDoc {
+        rules: set.rules.iter().map(rule_to).collect(),
+        default_rule: default_to(&set.default),
+        content: set.content.iter().map(content_to).collect(),
+    }
 }
 
 // ---------------------------------------------------------------- tracker profiles
@@ -1018,18 +1090,31 @@ impl SettingsStore {
     /// Builds the rule set that saving `doc` would produce (ids made, validation not run).
     pub fn build_rules(&self, doc: &RulesDoc) -> RuleSet {
         let mut set = self.load_rules_set();
-        let mut taken: Vec<String> = Vec::new();
+        // Every id already given, rules' and groups' alike (one space), and the Default rule's: a new id is made apart
+        // from all of them.
+        let mut taken: Vec<String> = doc.rules.iter().map(|r| r.id.clone()).chain(doc.content.iter().map(|g| g.rule.id.clone())).filter(|id| !id.is_empty()).collect();
+        taken.push("default".into());
         let mut out = Vec::new();
         for r in &doc.rules {
             let mut rule = rule_from(r);
             if rule.id.is_empty() {
                 let base = slug(&rule.name, "rule");
                 rule.id = unique_id(base, &|c| taken.iter().any(|t| t == c));
+                taken.push(rule.id.clone());
             }
-            taken.push(rule.id.clone());
             out.push(rule);
         }
+        let mut groups = Vec::new();
+        for g in &doc.content {
+            let mut c = content_from(g);
+            if c.id.is_empty() {
+                c.id = unique_id(slug(&c.name, "group"), &|x| taken.iter().any(|t| t == x));
+                taken.push(c.id.clone());
+            }
+            groups.push(c);
+        }
         set.rules = out;
+        set.content = groups;
         apply_default(&doc.default_rule, &mut set.default);
         set
     }
@@ -1233,6 +1318,29 @@ fn record_locations(p: &ProfileRecord) -> (seedwell_state::config::LocationOverr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Failure: a new rule's id collided with a content group's (ids are one space: the save was refused, or one
+    /// shadowed the other), or a group named "Default" took the Default rule's reserved id. New ids are made apart from
+    /// every rule's and group's id and from `default`, whichever list is saved first.
+    #[test]
+    fn new_ids_never_collide_with_groups_rules_or_the_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SettingsStore::new(dir.path());
+        let mut doc = store.load_rules();
+        let blank = crate::settings_view::settings_blank_rule;
+        doc.content.push(ContentGroupRecord { rule: RuleRecord { id: "reality".into(), name: "Reality".into(), ..blank() }, icon: "tag".into(), terms: vec!["x".into()], incomplete_location: None });
+        doc.rules.push(RuleRecord { name: "Reality".into(), ..blank() });
+        doc.content.push(ContentGroupRecord { rule: RuleRecord { name: "Default".into(), ..blank() }, icon: "tag".into(), terms: vec!["y".into()], incomplete_location: None });
+        doc.rules.push(RuleRecord { name: "Default".into(), ..blank() });
+        let set = store.build_rules(&doc);
+        assert!(set.validate().is_empty(), "{:?}", set.validate());
+        let ids: Vec<&str> = set.rules.iter().map(|r| r.id.as_str()).chain(set.content.iter().map(|c| c.id.as_str())).collect();
+        assert!(!ids.contains(&"default"), "{ids:?}");
+        assert_eq!(set.content[0].id, "reality", "an id already given stays");
+        assert_ne!(set.rules[0].id, "reality");
+        let saved = store.save_rules(&doc).unwrap();
+        assert_eq!(saved.rules.len() + saved.content.len(), 4);
+    }
 
     /// The failures: the hosts' settings reads (each Settings tab drawn, the update center's refresh, every settings
     /// event) read and parsed config.toml on the UI thread every time; or, the other way, a kept copy hiding an edit

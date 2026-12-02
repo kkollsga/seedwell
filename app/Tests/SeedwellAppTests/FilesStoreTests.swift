@@ -16,10 +16,32 @@ import Testing
         #expect(!s.isExpanded("a") && s.views["a"] == nil && s.selection == nil)
     }
 
+    /// The chooser's lazy list reads its rows in windows and reads them again once the chooser changed: a tick shows in
+    /// the row drawn next, and a fold that moves the rows never leaves a stale row on screen. Fails when the window cache
+    /// outlives a revision (a tick that does not show) or the page carries the rows (a look that costs every row).
+    @Test func theChooserListReadsItsRowsInWindowsAndAgainAfterAChange() async {
+        let store = ChoiceStore()
+        store.choices = Choices.sample()
+        guard let c = await store.load("sample"), let page = store.page("sample") else { Issue.record("no sample chooser"); return }
+        #expect(page.rows.isEmpty && page.rowCount == 6, "the page has no rows; the list has six folders")
+        let season3 = store.row(c, of: page, at: 3)
+        #expect(season3?.title == "Season 3" && season3?.check == .on)
+        store.edit { c.toggle(id: season3!.id) }
+        let after = store.page("sample")!
+        #expect(after.revision != page.revision)
+        #expect(store.row(c, of: after, at: 3)?.check == .off, "the tick shows in the row drawn next")
+        store.edit { c.toggleFolded(id: season3!.id) }
+        let open = store.page("sample")!
+        #expect(open.rowCount == 16)
+        #expect(store.row(c, of: open, at: 4)?.title.contains("S03E01") == true, "the rows moved with the fold")
+        #expect(store.row(c, of: open, at: 99) == nil, "past the end: nothing")
+    }
+
     @Test func theNotifiersButtonsCarryTheCoresKeys() {
         let a = heldActions(hasSourceFile: true, active: true, canStart: true, startHelp: "Start")
         #expect(a.cancel.keys == [.escape] && a.keepFile?.keys == [.shiftEscape] && a.start?.keys == [.return])
         let quiet = heldActions(hasSourceFile: false, active: false, canStart: false, startHelp: "Start")
         #expect(quiet.cancel.keys.isEmpty && quiet.keepFile == nil && quiet.start?.enabled == false)
+        #expect(a.pause == nil, "a row has no Pause: leaving it alone is the same")
     }
 }

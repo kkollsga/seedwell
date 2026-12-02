@@ -46,6 +46,8 @@ pub enum NoticeKind {
     Added,
     /// "Already in Seedwell", or "Added 2 trackers to …".
     Duplicate,
+    /// Downloads stopped because the disk is nearly full ([`NoticeEvent::SpaceLow`]).
+    SpaceLow,
     /// What an agent did (Settings › Agents › Notify).
     Agent,
     /// A new message in a conversation.
@@ -56,6 +58,9 @@ pub enum NoticeKind {
     SyncProblem,
     /// The user's "Free up space" kept some files, and why ([`Notices::sync_evict_notice`]).
     SyncKept,
+    /// Most of a synced folder's files were deleted on this computer: the deletes wait for the user ([`Notices::chat`],
+    /// SPEC §7G.2, *Mass deletes*).
+    SyncDeletesHeld,
 }
 
 /// What a click on a notification opens.
@@ -174,6 +179,9 @@ pub enum NoticeEvent {
     AutoAdded { added: AutoAdded },
     /// `on_duplicate`.
     Duplicate { id: String, name: String, trackers_added: u32 },
+    /// `on_space_low`: downloads stopped because the disk is nearly full. The engine says it once per volume per 30
+    /// minutes; the words are the engine's (`seedwell_engine::space::paused_notice`).
+    SpaceLow { volume: String, free: u64, waiting: u32 },
     /// `on_agent_activity`.
     Agent { activity: AgentActivity },
 }
@@ -212,6 +220,8 @@ pub(crate) struct State {
     od_told: HashMap<String, u64>,
     /// Each conversation's unread count at the last poll; `None` before the first, which only takes the baseline.
     seen: Option<HashMap<LibraryPlace, u32>>,
+    /// The folders whose held deletes were told (until they are answered: a later hold is told again).
+    held_told: std::collections::HashSet<String>,
 }
 
 #[uniffi::export]
@@ -273,12 +283,48 @@ impl Notices {
     /// The banners of new chat messages since the last call: for each conversation (a channel's General or topic, a
     /// private one) whose unread count went up, its newest message, when another device sent it, the channel is not
     /// muted and the conversation is not on screen. The first call only takes the counts.
+    ///
+    /// Also, once per hold, a folder whose deletes are held for the user (SPEC §7G.2, *Mass deletes*), the first call
+    /// included (a hold from before the app started still waits): the hosts poll this every
+    /// [`NoticesModel::chat_poll_ms`], so it needs nothing more of them.
     pub fn chat(&self, view: NoticeView) -> Vec<Notice> {
         let core: &Core = &self.core;
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let seen = &mut state.seen;
-        off_runtime(move || chat_step(seen, conversations(core), &view, |p| last_message(core, p), |p, id| mine_among_recent(core, p, id)))
+        let State { seen, held_told, .. } = &mut *state;
+        off_runtime(move || {
+            let mut out = chat_step(seen, conversations(core), &view, |p| last_message(core, p), |p, id| mine_among_recent(core, p, id));
+            out.extend(held_step(held_told, &core.backend.sync().snapshot().folders));
+            out
+        })
     }
+}
+
+/// [`Notices::chat`]'s held deletes: a notice for each folder whose deletes are held and were not told yet (`told`,
+/// which forgets a folder once nothing is held there, so a later hold is told again). Its click opens Folder Sync,
+/// where the folder's page asks.
+pub(crate) fn held_step(told: &mut std::collections::HashSet<String>, folders: &[crate::sync::SyncFolder]) -> Vec<Notice> {
+    told.retain(|id| folders.iter().any(|f| &f.id == id && f.deletes_held.is_some()));
+    let mut out = Vec::new();
+    for f in folders {
+        let Some(h) = f.deletes_held else { continue };
+        if !told.insert(f.id.clone()) {
+            continue;
+        }
+        let route = NoticeRoute::Place { place: LibraryPlace::FolderSync };
+        let click = click_of(&route);
+        out.push(Notice {
+            kind: NoticeKind::SyncDeletesHeld,
+            title: format!("Files deleted in “{}”", f.name),
+            body: format!("{} Open Folder Sync to choose.", seedwell_control::display::deletes_held_why(h.files, h.of, seedwell_platform::computer!())),
+            key: Some(format!("sync-held-{}", f.id.split('-').next().unwrap_or(&f.id))),
+            route,
+            click,
+            category: None,
+            actions: Vec::new(),
+            urgency: NoticeUrgency::TimeSensitive,
+        });
+    }
+    out
 }
 
 /// How long the same on-demand problem of one file is not told again.
@@ -453,6 +499,7 @@ pub fn notice_route(click: String) -> NoticeRoute {
         "direct" => next().map_or(NoticeRoute::Window, |device_id| NoticeRoute::Place { place: LibraryPlace::Direct { device_id } }),
         "agent-request" | "agent-requests" => NoticeRoute::AgentRequests,
         "folder-sync" => NoticeRoute::Place { place: LibraryPlace::FolderSync },
+        "downloads" => NoticeRoute::Place { place: LibraryPlace::Downloads },
         _ => NoticeRoute::Window,
     }
 }
@@ -469,6 +516,7 @@ pub(crate) fn click_of(route: &NoticeRoute) -> String {
         }
         NoticeRoute::Place { place: LibraryPlace::Direct { device_id } } => format!("direct\n{device_id}"),
         NoticeRoute::Place { place: LibraryPlace::FolderSync } => "folder-sync".into(),
+        NoticeRoute::Place { place: LibraryPlace::Downloads } => "downloads".into(),
         NoticeRoute::Place { .. } => "window".into(),
         NoticeRoute::AgentRequests => "agent-requests".into(),
     }
@@ -626,6 +674,16 @@ pub(crate) fn decide(state: &mut State, event: NoticeEvent, f: &Facts, now_ms: u
             let name = id.as_deref().and_then(|id| f.downloading.iter().find(|r| r.id == id)).map_or("a transfer", |r| r.display_name.as_str());
             let route = id.map_or(NoticeRoute::Window, |id| NoticeRoute::Transfer { id });
             notice(NoticeKind::Error, format!("Problem with {name}"), message, None, route)
+        }
+        NoticeEvent::SpaceLow { volume, free, waiting } => {
+            // A problem of the download side, with the Problems setting; no torrent is named, so no tracker hides it.
+            if !f.settings.errors {
+                return Nothing;
+            }
+            let (title, body) = seedwell_engine::space::paused_notice(&volume, free, waiting);
+            // One notice per volume, replaced by a later one.
+            let place = NoticeRoute::Place { place: LibraryPlace::Downloads };
+            notice(NoticeKind::SpaceLow, title, body, Some(format!("space-low-{volume}")), place)
         }
         NoticeEvent::GoalReached { row } => {
             if !f.settings.goal || hidden(Some(&row.tracker_id), Side::Sharing) {

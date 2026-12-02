@@ -21,6 +21,7 @@ mod chat_markdown;
 mod chat_page;
 mod chat_text;
 mod chooser;
+mod content;
 mod devices_text;
 mod display;
 mod favorite_editor;
@@ -48,6 +49,7 @@ mod removal;
 mod row_commands;
 mod row_text;
 mod rows;
+mod rule_run;
 mod settings;
 mod settings_parse;
 mod settings_rules;
@@ -90,6 +92,7 @@ pub use chat_dialogs::*;
 pub use chat_groups::{chat_group_failure_title, chat_group_icon_label, chat_new_group_dialog, chat_rename_group_dialog, ChatGroupIcon, SyncChatGroup};
 pub use chat_text::*;
 pub use chooser::*;
+pub use content::{content_icons, ContentIconChoice, ContentTag};
 pub use display::RateDirection;
 pub use favorite_editor::{FavoriteEditor, FavoriteEditorView, FavoriteEffect, FavoriteRemoval, FavoriteTarget};
 pub use file_list::*;
@@ -105,6 +108,7 @@ pub use notify::*;
 pub use player::*;
 pub use prompts::*;
 pub use removal::*;
+pub use rule_run::{RuleRunPlan, RuleRunReport};
 pub use updates::{EnvVar, InstallCommand, UpdateButton, Updates, UpdatesModel};
 pub use row_commands::*;
 pub use row_text::*;
@@ -127,7 +131,6 @@ pub use tracker_page::*;
 pub use types::*;
 pub use ui_watch::*;
 
-use seedwell_state::rules::TorrentAttrs;
 
 uniffi::setup_scaffolding!();
 
@@ -380,6 +383,38 @@ impl Core {
         Ok(saved)
     }
 
+    /// Run on Existing (Settings › Rules): what running the saved entry `rule_id` would do to the torrents already
+    /// here, for the question before it runs. Plans the moves without moving anything (the engine reads each stored
+    /// `.torrent` once: slow with many torrents, so hosts call `rule_run_plan` off their UI thread).
+    pub fn rule_run_plan(&self, rule_id: String) -> rule_run::RuleRunPlan {
+        let set = self.settings.load_rules_set();
+        let title = match set.target(&rule_id) {
+            Some(seedwell_state::rules::RuleTarget::Rule(id)) => set.get(&id).map(|r| r.name.clone()).unwrap_or(id),
+            Some(seedwell_state::rules::RuleTarget::Content(id)) => set.content_group(&id).map(|r| r.name.clone()).unwrap_or(id),
+            Some(seedwell_state::rules::RuleTarget::Default) => "Default".into(),
+            Some(seedwell_state::rules::RuleTarget::Category(c)) => category_label(settings::category_to_ffi(c)),
+            None => rule_id.clone(),
+        };
+        let profiles = self.settings.load_profiles_set();
+        let rows = self.backend.torrent_attrs();
+        rule_run::plan(&set, &profiles, &rows, &self.backend.location_moves(), &rule_id, &title)
+    }
+
+    /// Runs a plan of [`Core::rule_run_plan`] the user agreed to: its moves are queued (one after the other, seeding
+    /// goes on; the rows show "Moving… 42%" and a failed move leaves the torrent seeding where it was), its torrents
+    /// set by hand follow their rules again. Says what was done and what was not, with the reasons. Returns once
+    /// queued, not when the moves end.
+    pub fn rule_run(&self, plan: rule_run::RuleRunPlan) -> rule_run::RuleRunReport {
+        let moved = if plan.move_ids.is_empty() { MoveResult { queued: 0, refused: Vec::new() } } else { self.backend.move_torrents(&plan.move_ids) };
+        if !plan.follow_goal_ids.is_empty() {
+            self.backend.follow_rules(&plan.follow_goal_ids, true, false);
+        }
+        if !plan.follow_priority_ids.is_empty() {
+            self.backend.follow_rules(&plan.follow_priority_ids, false, true);
+        }
+        rule_run::report(&plan, &moved)
+    }
+
     /// Validates and saves the whole list; returns it with ids filled in.
     pub fn profiles_save(&self, profiles: Vec<ProfileRecord>) -> Result<Vec<ProfileRecord>, CoreError> {
         let saved = self.settings.save_profiles(&profiles)?;
@@ -434,6 +469,10 @@ impl Core {
     /// downloads what [`held::choice_default_files`] says, everything but the Extras.
     pub fn confirm_choice_default(&self, id: String) -> Result<(), CoreError> {
         let info = self.backend.choice(&id, false)?;
+        // A torrent that does not fit has nothing ticked by default: say why.
+        if let Some(free) = info.free_bytes.filter(|_| held::too_big(&info)) {
+            return Err(CoreError::Failed { message: seedwell_engine::not_enough_space_text(free) });
+        }
         self.backend.confirm_choice(&id, &held::choice_default_files(&info))
     }
 
@@ -599,48 +638,22 @@ impl Core {
         self.settings.load_rules()
     }
 
-    /// Dry run of saving `doc`: how many torrents the rule `rule_id` governs (`"*"` = the Default
-    /// rule, `""` = the rule that was appended last and has no id yet) ("affects 44
-    /// torrents") and how many would change their goal, priority or limit.
+    /// Dry run of saving `doc`: how many torrents the entry `rule_id` governs (a rule's or a content group's id,
+    /// `"*"` = the Default rule, `type.<category>` = a content type of Folders by content, `""` = the rule that was
+    /// appended last and has no id yet) ("affects 44 torrents"), the first 50 of them by name with what else decides
+    /// for them, and how many would change their goal, priority or limit.
     pub fn rule_preview(&self, doc: RulesDoc, rule_id: String) -> RulePreview {
         let before = self.settings.load_rules_set();
         let after = self.settings.build_rules(&doc);
         let profiles = self.settings.load_profiles_set();
-        let attrs = self.backend.torrent_attrs();
-        // A rule that is not saved yet has no id: it is the one the builder made last.
-        let default_rule = rule_id == "*";
-        let id = if rule_id.is_empty() {
-            after.rules.last().map(|r| r.id.clone()).unwrap_or_default()
-        } else {
-            rule_id
-        };
-        let (mut affected, mut changed) = (0u32, 0u32);
-        let mut note = String::new();
-        for a in &attrs {
-            let linked = a.profile.as_deref().and_then(|p| profiles.get(p)).and_then(|p| p.rule.as_deref());
-            let t = TorrentAttrs {
-                tracker: a.profile.as_deref(),
-                linked_rule: linked,
-                private: a.private,
-                category: settings::category_from(a.category),
-            };
-            let governed = if default_rule {
-                after.find(&t).is_none()
-            } else {
-                after.find(&t).is_some_and(|(r, _)| r.id == id)
-            };
-            if governed {
-                affected += 1;
-            }
-            let (b, n) = (before.resolve(&t), after.resolve(&t));
-            if b.goal != n.goal || b.priority != n.priority || b.up_limit != n.up_limit || b.min_seed_time != n.min_seed_time || b.idle != n.idle {
-                changed += 1;
-                if note.is_empty() && b.goal != n.goal {
-                    note = goal_change_note(&n.goal);
-                }
-            }
-        }
-        RulePreview { affected, changed, change_note: note }
+        rule_run::preview(&before, &after, &profiles, &self.backend.torrent_attrs(), &rule_id, goal_change_note)
+    }
+
+    /// How many torrents each entry of Settings › Rules governs, for its list: every rule, the Default rule (`*`),
+    /// every content group and every content type (`type.tv`), in one call (the host's list asks for them all at once).
+    pub fn rule_counts(&self, doc: RulesDoc) -> Vec<settings_rules::RuleCount> {
+        let set = self.settings.build_rules(&doc);
+        rule_run::counts(&set, &self.settings.load_profiles_set(), &self.backend.torrent_attrs())
     }
 
     /// Tracker profiles (SPEC §7E.1).
@@ -979,6 +992,80 @@ mod tests {
         assert!(p.changed > 0);
     }
 
+    /// The Rules tab as the app drives it (SettingsModel.rules): every change through `rules_editor_apply`, every save
+    /// and read through the core calls the host makes, the input rebuilt from what they return. A content group made
+    /// this way must reach the file, tag the rows it takes, be counted and previewed by name, and Run on Existing must
+    /// plan and report within the time a host waits. Failure: any step of the loop drops what the one before did.
+    #[test]
+    fn the_rules_tab_driven_like_the_host_makes_a_content_group_that_tags_counts_and_runs() {
+        use crate::settings_rules::*;
+        use crate::settings_view::{SettingKey, SettingsValue};
+        let (core, _d) = mock_core();
+        let input = |state: &RulesEditorState| {
+            let rules = core.rules_load();
+            let q = rules_editor_preview_query(state.clone(), rules.clone());
+            RulesEditorInput {
+                state: state.clone(),
+                preview: core.rule_preview(q.rules, q.rule_id),
+                counts: core.rule_counts(rules.clone()),
+                rules,
+                profiles: core.profiles_load(),
+                problems: Vec::new(),
+                categories: core.settings_load().folders.categories,
+                incomplete_dir: String::new(),
+                finished_dir: String::new(),
+                volume_warnings: Vec::new(),
+            }
+        };
+        // Like SettingsModel.rules: apply, then run the effect and feed back what the core returned.
+        let step = |state: RulesEditorState, change: RulesChange| -> (RulesEditorState, Option<RulesEffect>) {
+            let a = rules_editor_apply(input(&state), change);
+            match a.effect {
+                Some(RulesEffect::SaveRules { rules }) => {
+                    let saved = core.rules_save(rules).expect("the editor's doc saves");
+                    (rules_editor_apply(input(&a.state), RulesChange::RulesSaved { rules: saved }).state, None)
+                }
+                other => (a.state, other),
+            }
+        };
+        let s = rules_editor_state();
+        let (s, _) = step(s, RulesChange::AddContent);
+        let id = s.folder.clone().expect("the new group is shown");
+        let (s, _) = step(s, RulesChange::Set { key: SettingKey::RuleName, value: SettingsValue::Typed { text: "Linux".into() } });
+        let (s, _) = step(s, RulesChange::Set { key: SettingKey::ContentIcon, value: SettingsValue::Choice { id: "apps".into() } });
+        let (s, _) = step(s, RulesChange::AddTerm);
+        let (s, _) = step(s, RulesChange::Set { key: SettingKey::ContentTerm { index: 0 }, value: SettingsValue::Typed { text: "Ubuntu".into() } });
+        let (s, _) = step(s, RulesChange::AddTerm);
+        let (s, _) = step(s, RulesChange::Set { key: SettingKey::ContentTerm { index: 1 }, value: SettingsValue::Typed { text: "debian 13".into() } });
+        let (s, _) = step(s, RulesChange::Save);
+        let saved = core.rules_load();
+        assert_eq!((saved.content[0].rule.name.as_str(), saved.content[0].terms.len()), ("Linux", 2), "in rules.toml");
+        // The rows it takes carry its name and icon; the others do not.
+        let ours = |name: &str| ["ubuntu", "debian 13"].iter().any(|t| seedwell_state::name_match::term_matches(name, t));
+        let snap = core.snapshot();
+        let rows: Vec<&TransferRow> = snap.downloading.iter().chain(&snap.queued).chain(&snap.recent).collect();
+        assert!(rows.iter().any(|r| ours(&r.name)) && rows.iter().any(|r| !ours(&r.name)));
+        for r in &rows {
+            let tagged = r.content.as_ref().is_some_and(|c| c.name == "Linux" && c.icon == "apps");
+            assert_eq!(tagged, ours(&r.name), "{}", r.name);
+        }
+        // Counted (every torrent, finished ones too), and previewed by name.
+        let all = core.backend.torrent_attrs().iter().filter(|a| ours(&a.name)).count() as u32;
+        let m = rules_editor_model(input(&s));
+        assert_eq!(m.lists[1].rows[0].count, Some(all));
+        assert!(m.groups.iter().flat_map(|g| &g.rows).any(|r| r.label.starts_with("ubuntu-26.04")), "the preview lists the matches");
+        // Run on Existing: planned off the UI thread and answered within what a host waits for a slow read.
+        let (s, effect) = step(s, RulesChange::RunOnExisting);
+        assert_eq!(effect, Some(RulesEffect::PlanRun { rule_id: id.clone() }));
+        let t = std::time::Instant::now();
+        let plan = core.rule_run_plan(id);
+        assert!(t.elapsed() < std::time::Duration::from_secs(5));
+        let (s, effect) = step(s, RulesChange::RunPlanned { plan });
+        assert_eq!(effect, None, "nothing to move or hand back in the mock: no question");
+        let f = rules_editor_model(input(&s)).footer.unwrap();
+        assert_eq!(f.runs.iter().map(|r| r.text.as_str()).collect::<String>(), format!("Nothing to do: the {all} torrents it applies to already follow it."));
+    }
+
     fn set_on_battery(core: &Core, mode: OnBatteryMode) {
         let mut s = core.settings_load();
         s.general.on_battery = mode;
@@ -1059,6 +1146,43 @@ mod tests {
         (Core::new(options).unwrap(), dir, [home, work])
     }
 
+    /// Run on Existing right after Save, as the Rules tab does it: the plan must already see the group just saved. The
+    /// engine reads `rules.toml` on its own every 2 s or more; before the save handed it the saved rules at once, a run
+    /// made in that window planned against the old rules and moved nothing (found in QA). Failure: the plan misses the
+    /// group's torrent.
+    #[test]
+    fn run_on_existing_right_after_a_save_plans_with_the_rules_just_saved() {
+        let (core, _dir, tmp) = real_core_with(|st| {
+            st.transfers.ask_before_adding = AskMode::Never;
+            st.transfers.start_delay_secs = 0;
+        });
+        let work = tmp[1].path().to_path_buf();
+        // A `.torrent` file of one 40 kB file, nobody serving it: it waits for peers, where the rules can still move it.
+        let name = "Below.Deck.S11E02.1080p.WEB.mkv";
+        let mut t = format!("d4:infod6:lengthi40000e4:name{}:{name}12:piece lengthi65536e6:pieces20:", name.len()).into_bytes();
+        t.extend_from_slice(&[7; 20]);
+        t.extend_from_slice(b"ee");
+        let file = work.join(format!("{name}.torrent"));
+        std::fs::write(&file, &t).unwrap();
+        let id = core.add_source(file.display().to_string()).unwrap();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !core.snapshot().downloading.iter().chain(&core.snapshot().queued).any(|r| r.id == id) {
+            assert!(std::time::Instant::now() < end, "the torrent did not show");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let mut doc = core.rules_load();
+        doc.content.push(crate::settings::ContentGroupRecord {
+            rule: crate::settings::RuleRecord { name: "Reality".into(), finished_location: Some(work.join("Reality").display().to_string()), ..crate::settings_view::settings_blank_rule() },
+            icon: "reality".into(),
+            terms: vec!["below deck".into()],
+            incomplete_location: None,
+        });
+        let saved = core.rules_save(doc).unwrap();
+        let plan = core.rule_run_plan(saved.content[0].rule.id.clone());
+        assert_eq!(plan.move_ids, vec![id], "{plan:?}");
+        core.shutdown(5);
+    }
+
     /// Records which files the engine reloaded.
     #[derive(Default)]
     struct Reloads(std::sync::Mutex<Vec<String>>);
@@ -1069,6 +1193,7 @@ mod tests {
         fn on_needs_choice(&self, _: TransferRow) {}
         fn on_auto_added(&self, _: AutoAdded) {}
         fn on_duplicate(&self, _: String, _: String, _: u32) {}
+        fn on_space_low(&self, _: String, _: u64, _: u32) {}
         fn on_add_request(&self, _: AddRequestInfo) {}
         fn on_agent_activity(&self, _: AgentActivity) {}
         fn on_settings_changed(&self, file: String, _: Vec<String>, _: Vec<String>) {
@@ -1209,6 +1334,7 @@ mod tests {
         fn on_needs_choice(&self, _: TransferRow) {}
         fn on_auto_added(&self, _: AutoAdded) {}
         fn on_duplicate(&self, _: String, _: String, _: u32) {}
+        fn on_space_low(&self, _: String, _: u64, _: u32) {}
         fn on_add_request(&self, _: AddRequestInfo) {}
         fn on_agent_activity(&self, _: AgentActivity) {}
         fn on_settings_changed(&self, _: String, _: Vec<String>, _: Vec<String>) {}
@@ -1399,6 +1525,7 @@ mod tests {
         fn on_duplicate(&self, id: String, name: String, added: u32) {
             self.0.lock().unwrap().push((id, name, added));
         }
+        fn on_space_low(&self, _: String, _: u64, _: u32) {}
         fn on_add_request(&self, _: AddRequestInfo) {}
         fn on_agent_activity(&self, _: AgentActivity) {}
         fn on_settings_changed(&self, _: String, _: Vec<String>, _: Vec<String>) {}

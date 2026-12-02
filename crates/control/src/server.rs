@@ -676,6 +676,76 @@ fn denied(method: &str, required: Permission, current: Permission) -> ApiError {
     .with_data(json!({ "required": required.as_str(), "current": current.as_str(), "ask": ask }))
 }
 
+/// `rules_run` (SPEC §7.6): the plan of Run on Existing for one entry of the saved rules, and (not `dry_run`) the run:
+/// the moves queued through the ordinary relocation, the hand-set goals and priorities handed back to the rules. The
+/// plan and its words are the app's (`rule_run`).
+async fn rules_run<B: Backend>(ctx: &Ctx<B>, p: crate::proto::RulesRunParams) -> Result<Reply, ApiError> {
+    use crate::rule_run::{RunMove, RunTorrent};
+    let st = ctx.state.clone();
+    let (rules, profiles, cfg) = blocking(move || (st.rules(), st.profiles(), st.config())).await?;
+    if rules.target(&p.id).is_none() {
+        return Err(ApiError::invalid(format!("no rule, content group or content type `{}` (see `seedwell rules`)", clip(&p.id, 80))));
+    }
+    // The engine reads the files on its own every few seconds: a run right after `settings set --file rules` would plan
+    // against the rules before it. The engine gets the saved ones now.
+    ctx.backend.apply_rules(rules.clone(), profiles.clone(), cfg).await;
+    let (all, _) = rows(ctx).await?;
+    let torrents: Vec<RunTorrent> = all
+        .iter()
+        .filter(|t| t.url.is_none())
+        .map(|t| RunTorrent {
+            id: t.id.clone(),
+            name: t.name.clone(),
+            profile: t.tracker_profile.clone(),
+            private: t.private,
+            category: t.category.as_deref().and_then(seedwell_classify::Category::parse).unwrap_or(seedwell_classify::Category::Other),
+            goal_user: t.seed_goal_user,
+            priority_user: t.priority_user,
+            forced_rule: t.rule.clone(),
+            path: t.save_path.clone(),
+        })
+        .collect();
+    let proposal = ctx.backend.location_moves().await.unwrap_or_default();
+    let moves: Vec<RunMove> = proposal.items.iter().map(|i| RunMove { id: i.id.clone(), bytes: i.bytes, to: i.to.clone() }).collect();
+    let skipped: Vec<(String, String)> = proposal.skipped.iter().map(|s| (s.id.clone(), s.reason.clone())).collect();
+    let title = crate::rule_run::entry_title(&rules, &p.id, crate::rule_run::type_label);
+    let plan = crate::rule_run::plan(&rules, &profiles, &torrents, &moves, &skipped, &p.id, &title);
+    let name_of = |id: &str| torrents.iter().find(|t| t.id == id).map(|t| clip(&ops::clean_name(&t.name), 200)).unwrap_or_default();
+    let mut dto = crate::types::RulesRunDto {
+        title: plan.title.clone(),
+        text: plan.text.clone(),
+        moves: plan.move_ids.iter().map(|id| IdName { id: id.clone(), name: name_of(id) }).collect(),
+        follow: {
+            let mut ids: Vec<&String> = plan.follow_goal_ids.iter().chain(&plan.follow_priority_ids).collect();
+            ids.sort();
+            ids.dedup();
+            ids.into_iter().map(|id| IdName { id: id.clone(), name: name_of(id) }).collect()
+        },
+        skipped: plan.skipped.clone(),
+        ran: false,
+        report: None,
+        problem: false,
+    };
+    if !p.dry_run && !plan.nothing {
+        let ids = |list: &[String]| list.iter().filter_map(|h| crate::types::parse_id(h)).collect::<Vec<_>>();
+        let (queued, refused) = if plan.move_ids.is_empty() { (Vec::new(), Vec::new()) } else { ctx.backend.move_to(ids(&plan.move_ids), None).await? };
+        if !plan.follow_goal_ids.is_empty() {
+            ctx.backend.follow_rules(ids(&plan.follow_goal_ids), true, false).await?;
+        }
+        if !plan.follow_priority_ids.is_empty() {
+            ctx.backend.follow_rules(ids(&plan.follow_priority_ids), false, true).await?;
+        }
+        let refused: Vec<(String, String)> = refused.iter().map(|(id, why)| (name_of(&id_hex(id)), clip(why, 200))).collect();
+        let (text, problem) = crate::rule_run::report(&plan, queued.len(), &refused);
+        dto.ran = true;
+        dto.report = Some(text);
+        dto.problem = problem;
+    }
+    let mut r = reply(&dto)?;
+    r.note = Some(format!("{} `{}`", if dto.ran { "ran" } else { "planned" }, clip(&p.id, 80)));
+    Ok(r)
+}
+
 async fn rows<B: Backend>(ctx: &Ctx<B>) -> Result<(Vec<TransferDto>, TotalsDto), ApiError> {
     let snap = ctx.backend.snapshot().await?;
     Ok((snap.transfers, snap.totals))
@@ -853,6 +923,7 @@ async fn dispatch<B: Backend>(ctx: &Arc<Ctx<B>>, conn: &mut Conn, req: Request) 
             let rules = blocking(move || st.rules()).await?;
             reply(&rules)
         }
+        Request::RulesRun(p) => rules_run(ctx, p).await,
         Request::SettingsGet(p) => {
             let st = ctx.state.clone();
             if let Some(file) = p.file {
@@ -1380,6 +1451,8 @@ async fn dispatch<B: Backend>(ctx: &Arc<Ctx<B>>, conn: &mut Conn, req: Request) 
         | Request::SyncPause(_)
         | Request::SyncResume(_)
         | Request::SyncRescan(_)
+        | Request::SyncConfirmDeletes(_)
+        | Request::SyncRestoreDeleted(_)
         | Request::SyncSetLanOnly(_)
         | Request::SyncReadOnly(_)
         | Request::SyncSetReadOnly(_)

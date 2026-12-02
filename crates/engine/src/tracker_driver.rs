@@ -86,7 +86,9 @@ pub(crate) enum TrackerCmd {
     /// A duplicate add brought new announce URLs for a registered torrent: each becomes a tier
     /// of its own, announced through the normal hub pacing when a session is open.
     AddTrackers(TorrentId, Vec<String>),
-    Start(TorrentId),
+    /// Open a tracker session; the flag says the user asked for it (`started` goes out without
+    /// the start jitter, which only staggers automatic starts).
+    Start(TorrentId, bool),
     Stop(TorrentId),
     Complete(TorrentId),
     Remove(TorrentId),
@@ -774,7 +776,7 @@ impl Driver {
                         }
                 }
             }
-            TrackerCmd::Start(id) => {
+            TrackerCmd::Start(id, prompt) => {
                 if let Some(t) = self.torrents.get_mut(&id)
                     && !t.active {
                         // A new tracker session: the session counters restart from zero.
@@ -791,7 +793,10 @@ impl Driver {
                             Stats { uploaded: 0, downloaded: 0, corrupt: 0, left: t.counters.left(), size: t.size },
                             now,
                         );
-                        self.hub.torrent_event(&id, TorrentEvent::Start, now);
+                        let ev = if prompt { TorrentEvent::Resume } else { TorrentEvent::Start };
+                        let counter = if prompt { &self.sh.diag.tracker_starts_prompt } else { &self.sh.diag.tracker_starts_jittered };
+                        counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        self.hub.torrent_event(&id, ev, now);
                     }
             }
             TrackerCmd::Stop(id) => {

@@ -26,15 +26,28 @@ package(seedwell-cli) & test(/^sim::swarm::tests::limiter_paces$/)
 package(seedwell-portmap) & test(/^natpmp_loopback::shutdown_with_a_dead_gateway_returns_within_the_deadline$/)
 package(seedwell-http) & test(/^(get_small_gives_up_on_a_server_that_never_answers|global_rate_gate_limits_to_2_mb_per_s_within_10_percent|no_validator_means_restart_not_blind_append)$/)
 package(seedwell-ffi) & test(/^sync_host::tests::long_work_keeps_alive$/)
+# The chooser's look at 200 000 files: a window of rows, a fold, a tick and a keystroke within a keystroke's time.
+# The Rules tab's counts and preview over a large library, within 2 s of processor time (off the UI thread; a slower
+# core at utility priority counts, other programs' load does not).
+package(seedwell-ffi) & test(/^rule_run::tests::a_big_library_is_counted_and_previewed_within_two_seconds$/)
+package(seedwell-ffi) & test(/^chooser::tests::(a_look_at_200000_files_costs_the_rows_asked_for|a_category_change_never_holds_up_a_look|a_load_under_way_is_waited_for_and_not_made_twice)$/)
+# Pause and the notifier's dismissal answer within UI_WAIT while the engine is slow to stop countdowns.
+package(seedwell-ffi) & test(/^starting::tests::(a_dismissal_answers_at_once_while_the_engine_is_busy|a_dismissal_of_many_countdowns_answers_at_once)$/)
 # Lazy hashing (build 68): listed in seconds, and every host call answers at once while a file streams, a scan holds the folder, or nothing has come.
-package(seedwell-sync-net) & test(/^lazy::(a_big_on_demand_folder_is_listed_on_a_peer_within_seconds_of_being_added|listings_and_status_answer_at_once_while_a_file_is_hashed_for_another_device|listings_and_status_answer_at_once_while_a_scan_holds_the_folder|a_stream_stalled_on_a_piece_holds_up_no_call_on_the_folders_core|a_fetch_stalled_on_a_chunk_holds_up_no_call_on_the_folders_core|a_long_stream_holds_up_no_hashed_files_fetch|a_member_whose_owner_has_not_listed_the_folder_yet_answers_at_once_and_says_whom_it_waits_for|a_download_waiting_for_its_record_is_coming_until_it_is_recorded)$/)
+package(seedwell-sync-net) & test(/^lazy::(a_big_on_demand_folder_is_listed_on_a_peer_within_seconds_of_being_added|listings_and_status_answer_at_once_while_a_file_is_hashed_for_another_device|listings_and_status_answer_at_once_while_a_scan_holds_the_folder|a_stream_stalled_on_a_piece_holds_up_no_call_on_the_folders_core|a_fetch_stalled_on_a_chunk_holds_up_no_call_on_the_folders_core|a_long_stream_holds_up_no_hashed_files_fetch|a_member_whose_owner_has_not_listed_the_folder_yet_answers_at_once_and_says_whom_it_waits_for|a_download_waiting_for_its_record_is_coming_until_it_is_recorded|a_download_whose_job_has_not_ended_yet_is_coming)$/)
 package(seedwell-ffi) & test(/^sync_host::tests::a_member_lists_at_once_while_its_owner_has_sent_nothing_and_is_signalled_when_it_does$/)
 # A ranking asked for ("Find a Faster Server") cuts a hanging health check short, within the probe limit.
 package(seedwell-engine) & test(/^proxy::tests::a_ranking_asked_for_does_not_wait_for_a_hanging_health_check$/)
+package(seedwell-engine) & test(/^space::tests::a_volume_that_does_not_answer_is_waited_for_once_and_briefly$/)
 # A syncing folder's time left over a limited link: shown in step with the real time, gone once it is done.
 package(seedwell-sync-net) & test(/^limits::a_syncing_folder_says_its_time_left_until_it_is_done$/)
+# A stream that starts again from its first byte: the time left counts none of what it threw away.
+package(seedwell-sync-net) & test(/^limits::a_stream_that_starts_again_counts_none_of_what_it_threw_away$/)
 # A peer left as redundant still sends a while after our FIN: read within the 2 s a leave may take, not reset.
 package(seedwell-engine) & test(/^redundant::a_peer_left_as_redundant_gets_a_clean_end_while_it_still_sends$/)
 
 # `seedwell restart` gives up at its time limit and waits past the old run (a fake app on a real socket).
 package(seedwell-cli) & test(/^restart::tests::/)
+
+# A start the user asks for announces at once (no start jitter): first announce within 3 s of the call.
+package(seedwell-engine) & test(/^pending_start::(start_now_starts_at_once_even_from_a_paused_countdown|a_zero_delay_start_now_a_paused_add_and_a_chosen_selection_skip_the_wait|a_users_resume_announces_at_once)$/)

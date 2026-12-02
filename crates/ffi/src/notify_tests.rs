@@ -106,6 +106,23 @@ fn an_error_names_the_download_or_a_transfer_and_follows_the_side_it_happened_on
     assert_eq!(run(NoticeEvent::Error { id: None, message: "x".into() }, &off), NoticeOutcome::Nothing);
 }
 
+/// Downloads that stopped for room are one notice in the engine's words, which replaces the volume's earlier one and
+/// opens the Downloads list (the click survives a restart); the Problems setting silences it. Fails when the words
+/// are not the engine's, the click opens something else, or the setting is ignored.
+#[test]
+fn downloads_that_stopped_for_room_are_one_notice_that_opens_the_downloads() {
+    let ev = || NoticeEvent::SpaceLow { volume: "Data".into(), free: 900_000_000, waiting: 3 };
+    let n = posted(run(ev(), &facts()));
+    assert_eq!(n.kind, NoticeKind::SpaceLow);
+    assert_eq!(n.title, "Downloads paused: disk almost full");
+    assert_eq!(n.body, "3 downloads wait for room on Data (900 MB free). They continue by themselves when there is space.");
+    assert_eq!(n.key.as_deref(), Some("space-low-Data"));
+    assert_eq!(n.route, NoticeRoute::Place { place: LibraryPlace::Downloads });
+    assert_eq!(notice_route(n.click.clone()), n.route, "the click gives the route back");
+    let off = Facts { settings: NoticeSettings { errors: false, ..ON }, ..facts() };
+    assert_eq!(run(ev(), &off), NoticeOutcome::Nothing);
+}
+
 #[test]
 fn a_reached_goal_is_a_sharing_notice() {
     let n = posted(run(NoticeEvent::GoalReached { row: on("g", "public") }, &facts()));

@@ -62,6 +62,10 @@ impl Session {
         let (info_complete, info_wanted_done) = (info.complete, info.wanted_done);
         let cfg = self.sh.cfg();
         let Some(e) = self.table.get_mut(&id) else { return };
+        // What it still needs is known now: the space rule may admit it (`replan` below).
+        if let Some(l) = e.live.as_mut() {
+            l.ready = true;
+        }
         let c = &mut e.cold;
         let first = c.has2(G_UNVERIFIED);
         c.name = info.name.clone().into();
@@ -103,6 +107,11 @@ impl Session {
                 size: info.total_length,
             };
             self.tracker_send(TrackerCmd::Add(t));
+        }
+        // The check is done: a torrent that is still not registered (no announce URL) never will be by this
+        // start, so a user's mark on it has nothing to wait for.
+        if !self.table.get(&id).is_some_and(|e| e.cold.has(F_TRACKER_REG)) {
+            self.prompt_start.remove(&id);
         }
         self.mark_record(id);
         self.mark_counters(id);

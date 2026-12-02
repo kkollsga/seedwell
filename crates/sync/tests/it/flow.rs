@@ -67,10 +67,10 @@ impl Clock for Utc {
     }
 }
 
-struct Dev {
-    fs: MemFs,
-    core: FolderCore,
-    name: &'static str,
+pub(crate) struct Dev {
+    pub(crate) fs: MemFs,
+    pub(crate) core: FolderCore,
+    pub(crate) name: &'static str,
 }
 
 /// Serves chunks straight from other devices' disks (what a peer would answer to a Request).
@@ -94,12 +94,19 @@ impl ChunkSource for Disks<'_> {
     }
 }
 
-fn dev(name: &'static str, seed: u8, key: &Key) -> Dev {
+pub(crate) fn dev(name: &'static str, seed: u8, key: &Key) -> Dev {
     dev_on(MemFs::new(), name, seed, key)
 }
 
-fn dev_on(fs: MemFs, name: &'static str, seed: u8, key: &Key) -> Dev {
-    fs.create_dir(".seedwell").unwrap();
+pub(crate) fn dev_on(fs: MemFs, name: &'static str, seed: u8, key: &Key) -> Dev {
+    dev_with(fs, name, seed, key, Box::new(MemStore::new(u64::from(seed))))
+}
+
+/// A device over `store` (one kept from an earlier run of it: a restart).
+pub(crate) fn dev_with(fs: MemFs, name: &'static str, seed: u8, key: &Key, store: Box<dyn seedwell_sync::index::IndexStore>) -> Dev {
+    if fs.lstat(".seedwell").unwrap().is_none() {
+        fs.create_dir(".seedwell").unwrap();
+    }
     let dk = Arc::new(DeviceKey::from_seed(&[seed; 32]));
     let cfg = FolderConfig {
         me: dk.device_id(),
@@ -120,7 +127,7 @@ fn dev_on(fs: MemFs, name: &'static str, seed: u8, key: &Key) -> Dev {
     });
     let core = FolderCore::new(
         cfg,
-        Box::new(MemStore::new(u64::from(seed))),
+        store,
         Arc::new(fs.clone()),
         Some(dk.clone()),
         Arc::new(Utc),
@@ -136,14 +143,14 @@ fn short(d: &Dev) -> ShortId {
 }
 
 /// `from`'s whole index (and writers) to `to`.
-fn send(from: &Dev, to: &mut Dev) {
+pub(crate) fn send(from: &Dev, to: &mut Dev) {
     learn_writers(&mut to.core, &from.core.writers()).unwrap();
     let (index_id, _) = from.core.index_state().unwrap();
     let entries = from.core.announce_since(0, usize::MAX).unwrap();
     to.core.apply_remote(short(from), RemoteIndex { index_id, full: true, done: true, entries }).unwrap();
 }
 
-fn pull(to: &mut Dev, from: &[&Dev]) -> seedwell_sync::pull::PullReport {
+pub(crate) fn pull(to: &mut Dev, from: &[&Dev]) -> seedwell_sync::pull::PullReport {
     let source = Disks(from.iter().map(|d| &d.fs).collect());
     let names: Vec<(ShortId, &str)> = from.iter().map(|d| (short(d), d.name)).collect();
     let name = move |id: ShortId| names.iter().find(|(s, _)| *s == id).map_or("?", |(_, n)| n).to_string();
@@ -161,7 +168,7 @@ fn pull(to: &mut Dev, from: &[&Dev]) -> seedwell_sync::pull::PullReport {
     }
 }
 
-fn rw() -> Key {
+pub(crate) fn rw() -> Key {
     Key::rw([7; 32])
 }
 
@@ -757,12 +764,13 @@ fn a_scan_in_steps_records_what_one_scan_does_with_big_files_hashed_apart() {
         assert_eq!(rb.stamp.is_some(), ra.stamp.is_some(), "{p}");
     }
 
-    // Deletes come in steps too.
+    // Deletes are found in steps too, and recorded when the folder decides over them (a pass's scans together).
     b.fs.remove_file("docs/05.txt").unwrap();
     b.fs.remove_file("docs/huge.bin").unwrap();
     let mut job = ScanJob::stepped("", std::time::Duration::ZERO, 100_000);
     scan_in_steps(&mut b, &mut job);
-    assert_eq!((job.report().changed, job.report().deleted), (0, 2));
+    assert_eq!((job.report().changed, job.report().deleted, job.report().gone), (0, 0, 2));
+    assert_eq!(b.core.settle_deletes().unwrap().recorded, 2);
     assert!(b.core.store().local("docs/huge.bin").unwrap().unwrap().file.info.deleted);
 
     // Nothing changed: a stepped scan reads nothing.

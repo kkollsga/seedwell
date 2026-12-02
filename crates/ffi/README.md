@@ -38,6 +38,8 @@ Swift (AppKit/SwiftUI) ── Core ─┬─ RealBackend ── seedwell_engine:
 | `TransferRow.pending` (`PendingStart`), `pending_pause` / `pending_resume` / `pending_start_now` / `pending_choose`, `CoreListener::on_pending_changed`, `TransferSettings.start_delay_secs` | `TorrentRow.pending`, `EngineHandle::pending_pause` / `pending_resume` / `start_now` / `pending_choose`, `EngineEvent::Pending`, `transfers.start_delay_secs` (SPEC 7A.7); the row's state is `Queued` |
 | `choice` / `confirm_choice` / `cancel_choice` | `EngineHandle::choice` / `reopen_choice`, `confirm_choice`, `cancel_choice` |
 | `location_moves` / `move_torrents` / `move_to` | `EngineHandle::location_moves`, `move_torrents`, `move_to` |
+| `rule_run_plan` / `rule_run` (Run on Existing) | `seedwell_control::rule_run`, `EngineHandle::location_moves` (its `skipped`), `move_torrents`, `follow_rules` |
+| `TransferRow.content` (`ContentTag`), `content_icons` | `RuleSet::content_for` (`seedwell_state::name_match`) on the row's name, category, private flag and tracker |
 | `watch_backlog` | `EngineHandle::watch_backlog` |
 | `on_agent_activity`, `agent_activity` | `seedwell_control` activity sink and ring |
 

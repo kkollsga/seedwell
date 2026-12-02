@@ -12,9 +12,14 @@
 //! metadata into it, so data written and synced since the snapshot survives the crash, and unsynced
 //! data is lost. [`FileHandle::sync_barrier`] is weaker: what it covers becomes durable only at the next full
 //! flush (`sync_all` of any file, or `sync_dir`), as a write barrier on a real drive is ordered but not yet on
-//! the medium; a crash before that loses it. Namespace changes (create, rename, link, remove) become durable at the next
+//! the medium; a crash before that loses it. [`FileHandle::sync_unordered`] is weaker still: what it covers becomes
+//! durable at the next full flush too, but it is not ordered before anything, so renaming such a file before a full
+//! flush ([`Fs::full_flush`], `sync_all`, `sync_dir`) is refused, and so is a hard link to it or a copy of it: on a
+//! real drive a crash could leave the new name on the medium and the data not. Namespace changes (create, rename, link, remove) become durable at the next
 //! snapshot, or when [`Fs::sync_dir`] syncs their directory, which is the pessimistic end of what
-//! real filesystems do: a crash can undo a rename whose directory was not synced. A node a synced
+//! real filesystems do: a crash can undo a rename whose directory was not synced. [`Fs::sync_dir_unordered`] takes
+//! the directory's entries as they are then, but they become durable only at the next full flush (as a plain `fsync`
+//! on macOS hands them to the drive, whose cache may still lose them); a crash before it loses them. A node a synced
 //! directory names for the first time becomes durable with it (a directory with no entries yet). Handles opened before a restore are dead afterwards (their calls
 //! fail). A new `MemFs` starts with an empty durable image.
 //!
@@ -142,11 +147,79 @@ struct State {
     faults: BTreeMap<String, Fault>,
     /// Files behind a write barrier since the last full flush: inode → content, mtime, ctime, exec bit.
     barriered: BTreeMap<u64, (Vec<u8>, i64, i64, bool)>,
+    /// Of those, the ones synced without order ([`FileHandle::sync_unordered`]): not renamed before a full flush.
+    unordered: std::collections::BTreeSet<u64>,
+    /// Full flushes so far ([`MemFs::full_flushes`]).
+    full_flushes: u64,
+    /// Write barriers so far ([`MemFs::barriers`]).
+    barriers: u64,
+    /// Directories synced without order since the last full flush ([`Fs::sync_dir_unordered`]), as they were then:
+    /// durable at the next one.
+    staged: BTreeMap<u64, Staged>,
+    /// Directories synced without order so far ([`MemFs::unordered_dir_syncs`]).
+    unordered_dir_syncs: u64,
+}
+
+/// A directory as a sync takes it: its node (with its entries), and the nodes those name that the durable image lacks
+/// (each becomes durable with it, a directory among them with no entries yet).
+struct Staged {
+    dir: Node,
+    named: Vec<(u64, Node)>,
+}
+
+impl Staged {
+    /// The directory `ino` of `live` as it is now, against `durable`.
+    fn take(live: &Tree, durable: &Tree, ino: u64) -> Staged {
+        let mut named = Vec::new();
+        if let Some(entries) = live.dir(ino) {
+            for e in entries.values() {
+                if !durable.nodes.contains_key(&e.ino) {
+                    let mut n = live.node(e.ino).clone();
+                    n.open = 0;
+                    if let Data::Dir(_) = n.data {
+                        n.data = Data::Dir(BTreeMap::new());
+                    }
+                    named.push((e.ino, n));
+                }
+            }
+        }
+        Staged { dir: Node { open: 0, ..live.node(ino).clone() }, named }
+    }
+
+    /// Makes it durable.
+    fn apply(self, durable: &mut Tree, ino: u64) {
+        for (i, n) in self.named {
+            durable.nodes.entry(i).or_insert(n);
+        }
+        match durable.nodes.get_mut(&ino) {
+            Some(n) => {
+                n.data = self.dir.data;
+                n.mtime = self.dir.mtime;
+                n.ctime = self.dir.ctime;
+            }
+            None => {
+                durable.nodes.insert(ino, self.dir);
+            }
+        }
+    }
 }
 
 impl State {
-    /// A full flush: what is behind a barrier reaches the durable image (files it already holds).
+    /// A file synced without order is given a new name (`what`: renamed, linked, copied) only after a full flush.
+    fn refuse_unordered(&self, keys: &[String], rel: &str, what: &str) -> io::Result<()> {
+        match self.live.find(keys) {
+            Some(ino) if self.unordered.contains(&ino) => {
+                Err(err(io::ErrorKind::Other, rel, &format!("{what} before a full flush made its data durable")))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// A full flush: what is behind a barrier reaches the durable image (files it already holds), and so do the
+    /// directories synced without order, as they were synced.
     fn flush_barriers(&mut self) {
+        self.full_flushes += 1;
+        self.unordered.clear();
         for (ino, (data, mtime, ctime, exec)) in std::mem::take(&mut self.barriered) {
             if let Some(n) = self.durable.nodes.get_mut(&ino)
                 && let Data::File(old) = &mut n.data
@@ -156,6 +229,9 @@ impl State {
                 n.ctime = ctime;
                 n.exec = exec;
             }
+        }
+        for (ino, staged) in std::mem::take(&mut self.staged) {
+            staged.apply(&mut self.durable, ino);
         }
     }
 }
@@ -298,7 +374,7 @@ impl MemFs {
     /// A filesystem with these options.
     pub fn with_options(opts: MemFsOptions) -> Self {
         let now = (opts.clock)();
-        let state = State { live: Tree::new(now), durable: Tree::new(now), generation: 0, faults: BTreeMap::new(), barriered: BTreeMap::new() };
+        let state = State { live: Tree::new(now), durable: Tree::new(now), generation: 0, faults: BTreeMap::new(), barriered: BTreeMap::new(), unordered: Default::default(), full_flushes: 0, barriers: 0, staged: BTreeMap::new(), unordered_dir_syncs: 0 };
         MemFs { inner: Arc::new(Inner { opts, state: Mutex::new(state) }) }
     }
 
@@ -307,6 +383,24 @@ impl MemFs {
         let mut st = self.lock();
         st.durable = st.live.clone();
         st.barriered.clear();
+        st.unordered.clear();
+        st.staged.clear();
+    }
+
+    /// The full flushes so far (`sync_all`, `sync_dir`, [`Fs::full_flush`]): each costs the drive's whole cache, so a
+    /// test can say how many a pull of many files made.
+    pub fn full_flushes(&self) -> u64 {
+        self.lock().full_flushes
+    }
+
+    /// The write barriers so far ([`FileHandle::sync_barrier`]): on some disks each costs a full flush (a USB SSD).
+    pub fn barriers(&self) -> u64 {
+        self.lock().barriers
+    }
+
+    /// The directories synced without order so far ([`Fs::sync_dir_unordered`]).
+    pub fn unordered_dir_syncs(&self) -> u64 {
+        self.lock().unordered_dir_syncs
     }
 
     /// Crash and reboot: back to the last snapshot, plus file data synced since (see the module docs).
@@ -323,6 +417,8 @@ impl MemFs {
         st.live = t;
         st.generation += 1;
         st.barriered.clear();
+        st.unordered.clear();
+        st.staged.clear();
     }
 
     /// Makes the next `n` operations that name `rel` fail with `kind` (before they change anything).
@@ -550,6 +646,7 @@ impl Fs for MemFs {
         let (fk, tk) = (self.keys(from)?, self.keys(to)?);
         let now = self.now();
         let mut st = self.begin("rename", &[from, to])?;
+        st.refuse_unordered(&fk, from, "renamed")?;
         let t = &mut st.live;
         let fp = t.parent(from, &fk)?;
         let tp = t.parent(to, &tk)?;
@@ -598,6 +695,7 @@ impl Fs for MemFs {
         let (fk, tk) = (self.keys(from)?, self.keys(to)?);
         let now = self.now();
         let mut st = self.begin("hard_link", &[from, to])?;
+        st.refuse_unordered(&fk, from, "linked")?;
         let t = &mut st.live;
         let ino = t.find(&fk).ok_or_else(|| err(io::ErrorKind::NotFound, from, "no such file"))?;
         if t.dir(ino).is_some() {
@@ -621,6 +719,7 @@ impl Fs for MemFs {
         let (fk, tk) = (self.keys(from)?, self.keys(to)?);
         let now = self.now();
         let mut st = self.begin("copy", &[from, to])?;
+        st.refuse_unordered(&fk, from, "copied")?;
         let t = &mut st.live;
         let src = t.find(&fk).ok_or_else(|| err(io::ErrorKind::NotFound, from, "no such file"))?;
         let s = t.node(src);
@@ -699,34 +798,32 @@ impl Fs for MemFs {
         Ok(())
     }
 
+    fn full_flush(&self, near: &str) -> io::Result<()> {
+        // (One volume: every barrier and unordered sync is covered.)
+        self.begin("full_flush", &[near])?.flush_barriers();
+        Ok(())
+    }
+
     fn sync_dir(&self, rel: &str) -> io::Result<()> {
         let keys = self.keys(rel)?;
         let mut guard = self.begin("sync_dir", &[rel])?;
         let st = &mut *guard;
         st.flush_barriers();
         let ino = st.live.find(&keys).ok_or_else(|| err(io::ErrorKind::NotFound, rel, "no such directory"))?;
-        let entries = st.live.dir(ino).ok_or_else(|| err(io::ErrorKind::NotADirectory, rel, "not a directory"))?.clone();
-        for e in entries.values() {
-            if !st.durable.nodes.contains_key(&e.ino) {
-                let mut n = st.live.node(e.ino).clone();
-                n.open = 0;
-                if let Data::Dir(_) = n.data {
-                    n.data = Data::Dir(BTreeMap::new());
-                }
-                st.durable.nodes.insert(e.ino, n);
-            }
-        }
-        let live = st.live.node(ino).clone();
-        match st.durable.nodes.get_mut(&ino) {
-            Some(n) => {
-                n.data = Data::Dir(entries);
-                n.mtime = live.mtime;
-                n.ctime = live.ctime;
-            }
-            None => {
-                st.durable.nodes.insert(ino, Node { open: 0, ..live });
-            }
-        }
+        st.live.dir(ino).ok_or_else(|| err(io::ErrorKind::NotADirectory, rel, "not a directory"))?;
+        Staged::take(&st.live, &st.durable, ino).apply(&mut st.durable, ino);
+        Ok(())
+    }
+
+    fn sync_dir_unordered(&self, rel: &str) -> io::Result<()> {
+        let keys = self.keys(rel)?;
+        let mut guard = self.begin("sync_dir_unordered", &[rel])?;
+        let st = &mut *guard;
+        let ino = st.live.find(&keys).ok_or_else(|| err(io::ErrorKind::NotFound, rel, "no such directory"))?;
+        st.live.dir(ino).ok_or_else(|| err(io::ErrorKind::NotADirectory, rel, "not a directory"))?;
+        st.unordered_dir_syncs += 1;
+        let staged = Staged::take(&st.live, &st.durable, ino);
+        st.staged.insert(ino, staged);
         Ok(())
     }
 
@@ -824,6 +921,18 @@ impl FileHandle for MemHandle {
             let live = st.live.node(self.ino);
             let entry = (d.clone(), live.mtime, live.ctime, live.exec);
             st.barriered.insert(self.ino, entry);
+            st.unordered.remove(&self.ino);
+            st.barriers += 1;
+            Ok(())
+        })
+    }
+
+    fn sync_unordered(&self) -> io::Result<()> {
+        self.with("sync_unordered", |st, d| {
+            let live = st.live.node(self.ino);
+            let entry = (d.clone(), live.mtime, live.ctime, live.exec);
+            st.barriered.insert(self.ino, entry);
+            st.unordered.insert(self.ino);
             Ok(())
         })
     }
@@ -911,6 +1020,68 @@ mod tests {
         fs.sync_dir("d").unwrap();
         fs.restore();
         assert_eq!(read_all(&fs, "f").unwrap(), b"new", "any full flush makes it durable");
+    }
+
+    /// The failure: a file synced without order (a plain `fsync` on macOS) is renamed into place before a full flush,
+    /// and a crash leaves the new name on the medium with data that never got there. The model refuses that rename, so
+    /// a puller that places such a file too early fails its tests; after a full flush the rename goes and the data is
+    /// durable, and a barrier on the file orders it as well.
+    #[test]
+    fn a_file_synced_without_order_is_renamed_only_after_a_full_flush() {
+        let fs = MemFs::new();
+        fs.create_dir("d").unwrap();
+        fs.snapshot();
+        write_all(&fs, "d/.t", b"new").unwrap();
+        let h = fs.open_rw("d/.t").unwrap();
+        h.sync_unordered().unwrap();
+        let e = fs.rename("d/.t", "d/f").unwrap_err();
+        assert!(e.to_string().contains("before a full flush"), "{e}");
+        let before = fs.full_flushes();
+        fs.full_flush("d/.t").unwrap();
+        assert_eq!(fs.full_flushes(), before + 1);
+        fs.rename("d/.t", "d/f").unwrap();
+        fs.sync_dir("d").unwrap();
+        fs.restore();
+        assert_eq!(read_all(&fs, "d/f").unwrap(), b"new", "flushed before the rename: both survive");
+
+        write_all(&fs, "d/.u", b"other").unwrap();
+        let h = fs.open_rw("d/.u").unwrap();
+        h.sync_unordered().unwrap();
+        h.sync_barrier().unwrap();
+        fs.rename("d/.u", "d/g").expect("a barrier orders it before the rename");
+    }
+
+    /// The failure: a directory synced without order (a plain `fsync` on macOS) is taken as durable, and a puller that
+    /// commits its records after such syncs alone has records ahead of the disk after a crash (the rename is undone, the
+    /// record says the file is there, and the next scan reads it as the user's delete). The model keeps such a sync's
+    /// entries off the durable image until a full flush; then they are there as they were synced.
+    #[test]
+    fn a_directory_synced_without_order_is_durable_only_after_a_full_flush() {
+        let fs = MemFs::new();
+        fs.create_dir("d").unwrap();
+        fs.create_dir("e").unwrap();
+        fs.snapshot();
+        write_all(&fs, "d/.t", b"one").unwrap();
+        fs.open_rw("d/.t").unwrap().sync_barrier().unwrap();
+        fs.rename("d/.t", "d/f").unwrap();
+        fs.sync_dir_unordered("d").unwrap();
+        assert_eq!(fs.unordered_dir_syncs(), 1);
+        fs.restore();
+        assert!(fs.lstat("d/f").unwrap().is_none(), "no full flush yet: the rename is lost");
+
+        write_all(&fs, "d/.t", b"two").unwrap();
+        fs.open_rw("d/.t").unwrap().sync_barrier().unwrap();
+        fs.rename("d/.t", "d/f").unwrap();
+        write_all(&fs, "e/g", b"three").unwrap();
+        fs.sync_dir_unordered("d").unwrap();
+        fs.sync_dir_unordered("e").unwrap();
+        // Made after its directory's sync: not covered by it.
+        write_all(&fs, "d/late", b"late").unwrap();
+        fs.full_flush("e/g").unwrap();
+        fs.restore();
+        assert_eq!(read_all(&fs, "d/f").unwrap(), b"two", "one full flush covers every directory synced before it");
+        assert_eq!(read_all(&fs, "e/g").unwrap(), b"three");
+        assert!(fs.lstat("d/late").unwrap().is_none(), "made after the directory's sync");
     }
 
     #[test]

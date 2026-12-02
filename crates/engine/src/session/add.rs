@@ -423,7 +423,13 @@ impl Session {
         }
         self.ensure_goal_job();
         self.replan();
-        self.reconcile(id);
+        // A start the caller asked for announces at once; a watch folder's or a countdown's does not.
+        let prompt = opts.start_now || opts.hold == Some(false) || !opts.file_priorities.is_empty();
+        if prompt {
+            self.user_start(id, |s| s.reconcile(id));
+        } else {
+            self.reconcile(id);
+        }
         let spread = Duration::from_secs(1 + crate::util::unix_ms() % 30);
         self.dht_schedule_first(id, spread);
     }
@@ -569,16 +575,24 @@ impl Session {
     }
 
     /// The user answered the chooser: set the priorities; a held torrent starts.
-    pub(super) fn confirm_choice(&mut self, id: TorrentId, prios: Vec<FilePriority>) -> Result<(), EngineError> {
+    /// `on_disk`: some of the chosen files are at their destination already (`space::chosen_on_disk`).
+    pub(super) fn confirm_choice(&mut self, id: TorrentId, prios: Vec<FilePriority>, on_disk: bool) -> Result<(), EngineError> {
         let e = self.table.get(&id).ok_or(EngineError::NotFound)?;
         if !e.cold.has_metadata() {
             return Err(EngineError::NoMetadata);
         }
         let was_held = e.cold.awaiting();
-        if !prios.iter().any(|p| *p != FilePriority::Skip) {
+        // Something real must be wanted: padding files (BEP 47) are never written, so a choice of padding alone (the
+        // default of a torrent that does not fit, where padding stays "wanted") is nothing.
+        let padding: Vec<bool> = match self.sh.store.load_torrent_file(&id) {
+            Ok(Some(bytes)) => Metainfo::from_bytes(&bytes).map(|mi| mi.files().map(|f| f.is_padding()).collect()).unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        let real = |i: usize| !padding.get(i).copied().unwrap_or(false);
+        if !prios.iter().enumerate().any(|(i, p)| *p != FilePriority::Skip && real(i)) {
             return Err(EngineError::Invalid("nothing is selected: pick at least one file, or cancel the add".into()));
         }
-        self.set_file_priorities(id, prios)?;
+        self.set_file_priorities_on(id, prios, on_disk)?;
         self.apply_edge_policy(id);
         if was_held {
             self.sh.release_source(&id);
@@ -589,7 +603,7 @@ impl Session {
             self.mark_record(id);
             self.sh.emit(EngineEvent::ChoiceResolved { id, confirmed: true });
             self.replan();
-            self.reconcile(id);
+            self.user_start(id, |s| s.reconcile(id));
             if let Some(e) = self.table.get(&id) {
                 let st = e.cold.state(e.live.as_ref().map(|l| &*l.stats));
                 self.sh.emit(EngineEvent::StateChanged { id, state: st });

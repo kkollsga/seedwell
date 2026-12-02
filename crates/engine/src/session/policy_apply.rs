@@ -31,6 +31,11 @@ impl Session {
 
     /// Recompute the rule-derived fields of one torrent. Returns true if anything changed.
     pub(crate) fn apply_policy_to(&mut self, id: TorrentId, pol: &PolicyData) -> bool {
+        self.apply_policy_to_in(id, pol, None)
+    }
+
+    /// [`Self::apply_policy_to`] with the rules' content groups keyed once (`groups`), for a pass over every torrent.
+    pub(crate) fn apply_policy_to_in(&mut self, id: TorrentId, pol: &PolicyData, groups: Option<&seedwell_state::rules::ContentIndex<'_>>) -> bool {
         let Some(e) = self.table.get_mut(&id) else { return false };
         let c = &mut e.cold;
         let profile = ColdTorrent::opt(c.tracker_profile)
@@ -41,7 +46,7 @@ impl Session {
             linked_rule: profile.and_then(|p| pol.profiles.get(p)).and_then(|p| p.rule.clone()),
         };
         let forced = ColdTorrent::opt(c.rule).and_then(|i| self.ids.get(i));
-        let r = policy::resolve(&pol.rules, &m, forced, c.private(), c.category().unwrap_or(Category::Other), pol.private_min_seed, pol.idle);
+        let r = policy::resolve_in(&pol.rules, &m, policy::Facts { forced, private: c.private(), category: c.category().unwrap_or(Category::Other), name: &c.name }, pol.private_min_seed, pol.idle, groups);
         let mut changed = false;
         if !c.has2(G_PRIO_USER) && c.priority != r.priority.to_u8() {
             c.priority = r.priority.to_u8();
@@ -93,8 +98,9 @@ impl Session {
         self.sh.set_policy(pol.clone());
         let Some(pol) = pol else { return };
         let ids: Vec<TorrentId> = self.table.keys().copied().collect();
+        let groups = pol.rules.content_index();
         for id in ids {
-            if self.apply_policy_to(id, &pol) {
+            if self.apply_policy_to_in(id, &pol, Some(&groups)) {
                 self.mark_record(id);
             }
         }
@@ -146,6 +152,7 @@ impl Session {
     pub(super) fn on_rematched(&mut self, v: Vec<(TorrentId, ProfileMatch)>) {
         let Some(pol) = self.sh.policy() else { return };
         self.final_stats();
+        let groups = pol.rules.content_index();
         for (id, m) in v {
             let want = m.profile.as_deref().and_then(|p| self.ids.intern(p)).unwrap_or(NONE_U32);
             let Some(e) = self.table.get_mut(&id) else { continue };
@@ -154,7 +161,7 @@ impl Session {
                 e.cold.tracker_profile = want;
                 changed = true;
             }
-            changed |= self.apply_policy_to(id, &pol);
+            changed |= self.apply_policy_to_in(id, &pol, Some(&groups));
             if changed {
                 self.mark_record(id);
             }

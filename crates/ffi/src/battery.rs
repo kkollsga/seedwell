@@ -136,6 +136,9 @@ impl CoreListener for Listener {
     fn on_duplicate(&self, id: String, name: String, trackers_added: u32) {
         self.inner.on_duplicate(id, name, trackers_added);
     }
+    fn on_space_low(&self, volume: String, free: u64, waiting: u32) {
+        self.inner.on_space_low(volume, free, waiting);
+    }
     fn on_add_request(&self, request: AddRequestInfo) {
         self.inner.on_add_request(request);
     }

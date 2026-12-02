@@ -157,6 +157,15 @@ impl SyncHandle {
         Ok(f)
     }
 
+    /// A folder a host may show, on demand or full (SPEC §7G.11): the Mac's hub shows a full folder as a real folder whose
+    /// items are its index's and whose content is at its place (the folder's root), so the host's reads and writes of
+    /// one go through the calls an on-demand folder's do. What only an on-demand folder has (fetching from devices,
+    /// pins, freeing, kept in place) stays [`Self::on_demand_folder`]'s, and so does the host's delete: a full folder's
+    /// files go to the Trash in the host and its scan records them.
+    fn hosted_folder(&self, id: &FolderId) -> Result<Arc<FolderShared>, SyncError> {
+        self.inner.ctx.registry.folder(id).ok_or(SyncError::NotFound)
+    }
+
     /// Runs `op` on the folder's core (on a blocking thread), then tells the sessions of new local changes.
     pub(crate) async fn with_core<T: Send + 'static>(
         &self,
@@ -167,6 +176,11 @@ impl SyncHandle {
         let (r, seq) = tokio::task::spawn_blocking(move || {
             let mut core = lock(&f2.core);
             let r = op(&mut core);
+            // A host's change may have ended a held delete (a file put back at a held path, SPEC §7G.2): the status
+            // says the hold as it is, as after the folder's own decision.
+            if let Ok(held) = core.deletes_held() {
+                lock(&f2.live).deletes = held;
+            }
             (r, core.index_state().map(|(_, s)| s).unwrap_or(0))
         })
         .await
@@ -186,7 +200,7 @@ impl SyncHandle {
 
     /// The item with this identifier (`root` is the folder), or `None`.
     pub fn od_item(&self, id: &FolderId, item: &str) -> Result<Option<Item>, SyncError> {
-        let f = self.on_demand_folder(id)?;
+        let f = self.hosted_folder(id)?;
         let pins = lock(&f.pins).clone();
         Ok(lock(&f.items).item(&f.index.view(), &pins, item)?)
     }
@@ -194,21 +208,21 @@ impl SyncHandle {
     /// The item at `path` (`""` is the folder), or `None`.
     pub fn od_item_at(&self, id: &FolderId, path: &str) -> Result<Option<Item>, SyncError> {
         check(path)?;
-        let f = self.on_demand_folder(id)?;
+        let f = self.hosted_folder(id)?;
         let pins = lock(&f.pins).clone();
         Ok(lock(&f.items).item_at(&f.index.view(), &pins, path)?)
     }
 
     /// A page of the children of the directory item `item`, after `cursor` (the page before's `next`).
     pub fn od_children(&self, id: &FolderId, item: &str, cursor: Option<&str>, limit: usize) -> Result<Option<Page>, SyncError> {
-        let f = self.on_demand_folder(id)?;
+        let f = self.hosted_folder(id)?;
         let pins = lock(&f.pins).clone();
         Ok(lock(&f.items).children(&f.index.view(), &pins, item, cursor, limit.min(1000))?)
     }
 
     /// What changed since `anchor`.
     pub fn od_changes(&self, id: &FolderId, anchor: u64, limit: usize) -> Result<ChangePage, SyncError> {
-        let f = self.on_demand_folder(id)?;
+        let f = self.hosted_folder(id)?;
         let pins = lock(&f.pins).clone();
         lock(&f.items).changes(&f.index.view(), &pins, anchor, limit.min(1000)).map_err(|e| {
             if e.kind() == io::ErrorKind::NotFound { super::on_demand(OnDemandError::AnchorExpired, format!("anchor expired: {e}")) } else { SyncError::Io(e) }
@@ -217,21 +231,26 @@ impl SyncHandle {
 
     /// The anchor for "now": [`Self::od_changes`] from it reports only what comes after.
     pub fn od_anchor(&self, id: &FolderId) -> Result<u64, SyncError> {
-        let f = self.on_demand_folder(id)?;
+        let f = self.hosted_folder(id)?;
         let m = f.index.view().meta()?;
         Ok(seedwell_sync::ondemand::anchor_of(m.index_id, m.sequence))
     }
 
-    /// Where the content of `path` is on this device (in the cache), whether it is there or not.
+    /// Where the content of `path` is on this device (in the cache; a full folder's: at its place), whether it is there
+    /// or not.
     pub fn od_cache_path(&self, id: &FolderId, path: &str) -> Result<PathBuf, SyncError> {
         check(path)?;
-        Ok(abs(&self.on_demand_folder(id)?.root, path))
+        Ok(abs(&self.hosted_folder(id)?.root, path))
     }
 
     /// Asks for the content of `path` (a file, or every file below a folder) without waiting for it.
     pub async fn od_request(&self, id: &FolderId, path: &str) -> Result<Requested, SyncError> {
         check(path)?;
-        let f = self.on_demand_folder(id)?;
+        let f = self.hosted_folder(id)?;
+        // A full folder holds every file at its place: nothing is asked of any device.
+        if !f.on_demand {
+            return Self::full_here(&f, path).map(|_| Requested::Here);
+        }
         // Kept in place, and asked for again: its placeholder lost the content behind the core's back.
         self.od_lost_in_place(&f, path).await?;
         let p = path.to_string();
@@ -245,7 +264,11 @@ impl SyncHandle {
     /// Takes a request back (the host cancelled the fetch); what is pinned stays wanted.
     pub async fn od_cancel(&self, id: &FolderId, path: &str) -> Result<(), SyncError> {
         check(path)?;
-        let f = self.on_demand_folder(id)?;
+        let f = self.hosted_folder(id)?;
+        // A full folder's fetch asked nothing of anyone: nothing to take back.
+        if !f.on_demand {
+            return Ok(());
+        }
         // A request still on its way to the core is not made (the core may run it after this cancel).
         lock(&f.fetches).requesting.remove(path);
         let p = path.to_string();
@@ -287,6 +310,11 @@ impl SyncHandle {
     /// up). How far the file is meanwhile: [`Self::od_progress`].
     pub async fn od_fetch_wait(&self, id: &FolderId, path: &str, wait: Duration) -> Result<FetchWait, SyncError> {
         let end = Instant::now() + wait;
+        // A full folder: here at its place, at once; never asked of a device, never waited for.
+        if let Some(f) = self.inner.ctx.registry.folder(id).filter(|f| !f.on_demand) {
+            check(path)?;
+            return Ok(FetchWait::Here(Fetched { path: Self::full_here(&f, path)?, unavailable: Vec::new() }));
+        }
         // A version no device can give is not waited for.
         if self.od_item_at(id, path)?.is_some_and(|i| i.state == seedwell_sync::ondemand::ItemState::Unavailable) {
             return Err(super::on_demand(OnDemandError::Unavailable, format!("{path}: {}", seedwell_sync::ondemand::UNAVAILABLE)));
@@ -476,6 +504,15 @@ impl SyncHandle {
         }
     }
 
+    /// Where a full folder's item at `path` is on disk (its place): a live record (a folder: everything below it is
+    /// there too, as the folder holds every file), read from the index's read-only handle, never waiting for the core.
+    fn full_here(f: &FolderShared, path: &str) -> Result<PathBuf, SyncError> {
+        if !path.is_empty() && !f.index.view().local(path)?.is_some_and(|r| seedwell_sync::ondemand::live(&r)) {
+            return Err(super::on_demand(OnDemandError::NoItem, format!("{path}: no such item in the folder")));
+        }
+        Ok(abs(&f.root, path))
+    }
+
     /// The fetch of `path` is over (here, or not to be waited for).
     fn fetch_over(f: &FolderShared, path: &str) {
         let mut x = lock(&f.fetches);
@@ -532,7 +569,7 @@ impl SyncHandle {
     /// version's size, counts as whole (`done == total`, not `here` yet).
     pub fn od_progress(&self, id: &FolderId, path: &str) -> Result<FetchProgress, SyncError> {
         check(path)?;
-        let f = self.on_demand_folder(id)?;
+        let f = self.hosted_folder(id)?;
         let Some(r) = f.index.local(path)? else { return Err(super::on_demand(OnDemandError::NoItem, format!("{path}: no such item in the folder"))) };
         let total = r.file.info.size;
         if !r.dataless {
@@ -696,7 +733,7 @@ impl SyncHandle {
         if path.is_empty() {
             return Err(invalid("the folder itself is not a file"));
         }
-        let f = self.on_demand_folder(id)?;
+        let f = self.hosted_folder(id)?;
         let (root, p, from, base) = (f.root.clone(), path.to_string(), from.to_path_buf(), base.map(str::to_string));
         let device = lock(&self.inner.ctx.device_name).clone();
         let placed = f.placed.clone();
@@ -704,9 +741,25 @@ impl SyncHandle {
         // read in (SPEC §7G.11): marked from here, the wait for the core included, until the closure is done or dropped.
         let writing = f.replacing.writing(path);
         let wait = *lock(&f.write_wait);
+        let full = !f.on_demand;
         let written = self
             .with_core(&f, move |c| {
                 let _writing = writing;
+                // A full folder's place is the user's: what is there now decides, not only what its scan recorded so far.
+                // The file at the name gone from its place while its record lives (the hub moved it to the Trash a moment
+                // ago, a save by replace or the Finder's Replace, or the user deleted it there): the new file takes the
+                // name, as an edit of that item. Otherwise the name is scanned first, so an edit made at the place that
+                // the scan has not recorded yet is the version a stale edit from the hub becomes a conflict copy of,
+                // never written over.
+                let mut replaces = false;
+                if full {
+                    no_link_above(&root, &p)?;
+                    let gone = std::fs::symlink_metadata(abs(&root, &p)).is_err_and(|e| e.kind() == io::ErrorKind::NotFound);
+                    replaces = gone && c.store().local(&p)?.is_some_and(|r| seedwell_sync::ondemand::live(&r));
+                    if !replaces {
+                        scan_at(c, &p)?;
+                    }
+                }
                 // The host adopting a new file a second time (Windows: it took the folder above first, and this file
                 // with it): its own placeholder, filled with the item's content and unchanged since, is that item.
                 if base.is_none()
@@ -716,7 +769,12 @@ impl SyncHandle {
                     return Ok(p);
                 }
                 // Checked first: a refused write leaves the cache as it was.
-                let to = c.host_target(&p, base.as_deref(), &device)?;
+                let to = if replaces {
+                    c.host_check_write(&p, false)?;
+                    p.clone()
+                } else {
+                    c.host_target(&p, base.as_deref(), &device)?
+                };
                 // An edit from an earlier version: content the folder records already is no new edit, so no host can
                 // make copy after copy by reporting one again (Windows 0.1.18 did, at every look). The item's current
                 // content is no conflict and no new version; content already written as a conflict copy of the item is
@@ -791,11 +849,45 @@ impl SyncHandle {
         Ok(written)
     }
 
+    /// The user's new link at `path` in a full folder (the Mac's hub shows it), pointing at `target`: made at the folder's
+    /// place, with any missing folders above it, and recorded as its scan records a link (a full folder syncs links; an
+    /// on-demand folder does not, [`OnDemandError::NotOnDemand`]). A name taken is refused, as a name the folder does not
+    /// sync is ([`OnDemandError::Ignored`]: nothing is made).
+    pub async fn od_link(&self, id: &FolderId, path: &str, target: &str) -> Result<(), SyncError> {
+        check(path)?;
+        if path.is_empty() || target.is_empty() || target.contains('\0') {
+            return Err(invalid("a link needs a name and a target"));
+        }
+        let f = self.hosted_folder(id)?;
+        if f.on_demand {
+            return Err(super::on_demand(OnDemandError::NotOnDemand, "links are not synced in an on-demand folder"));
+        }
+        let (root, p, target) = (f.root.clone(), path.to_string(), target.to_string());
+        self.with_core(&f, move |c| {
+            c.host_check_write(&p, false)?;
+            no_link_above(&root, &p)?;
+            if c.store().local(&p)?.is_some_and(|r| seedwell_sync::ondemand::live(&r)) || std::fs::symlink_metadata(abs(&root, &p)).is_ok() {
+                return Err(HostError::Exists(p.clone()));
+            }
+            make_parents(c, &root, &p)?;
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&target, abs(&root, &p))?;
+            #[cfg(not(unix))]
+            return Err(HostError::Io(io::Error::new(io::ErrorKind::Unsupported, format!("links are made by the Mac's host only ({target})"))));
+            #[cfg(unix)]
+            {
+                c.host_written(&p)?;
+                Ok(())
+            }
+        })
+        .await
+    }
+
     /// Why `path` (a directory with `dir`) is a name on-demand folder `id` does not sync, if it is: the line that decides
     /// and whether it is deletable (SPEC §7G.2). From the patterns as the core last read them (never waiting for it).
     pub fn od_ignored(&self, id: &FolderId, path: &str, dir: bool) -> Result<Option<seedwell_sync::ignore::Why>, SyncError> {
         check(path)?;
-        let f = self.on_demand_folder(id)?;
+        let f = self.hosted_folder(id)?;
         Ok(f.ignore.get().why(path, dir))
     }
 
@@ -819,15 +911,27 @@ impl SyncHandle {
         if path.is_empty() {
             return Ok(());
         }
-        let f = self.on_demand_folder(id)?;
+        let f = self.hosted_folder(id)?;
         let (root, p) = (f.root.clone(), path.to_string());
         // The host's tree, where its folder is (in place only: elsewhere the host's folder is the system's, not seen).
         let place = f.placed.as_ref().map(|pl| (seedwell_sync::fs::StdFs::new(pl.place()), pl.place()));
+        let full = !f.on_demand;
         let kept = self
             .with_core(&f, move |c| {
                 c.host_check_write(&p, true)?;
-                // A folder that is there already is nothing new (and what is in it is not the host's to record).
+                if full {
+                    no_link_above(&root, &p)?;
+                }
+                // A folder that is there already is nothing new (and what is in it is not the host's to record). A full
+                // folder's whose directory is gone from its place (a delete held for the user, or one its scan has not
+                // seen yet) is made again there and scanned: back on disk, as a folder made again at the place is, so
+                // its delete is held no more.
                 if c.item_at(&p)?.is_some() {
+                    if full && std::fs::symlink_metadata(abs(&root, &p)).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+                        make_parents(c, &root, &p)?;
+                        std::fs::create_dir(abs(&root, &p))?;
+                        scan_at(c, &p)?;
+                    }
                     return Ok(None);
                 }
                 if let Some((place, at)) = &place
@@ -868,7 +972,7 @@ impl SyncHandle {
     /// changes whenever anything below it does. Read from the index's read-only handle.
     pub fn od_newest_below(&self, id: &FolderId, path: &str) -> Result<u64, SyncError> {
         check(path)?;
-        let f = self.on_demand_folder(id)?;
+        let f = self.hosted_folder(id)?;
         Ok(newest_below(&f.index.view(), path, None)?)
     }
 
@@ -925,7 +1029,10 @@ impl SyncHandle {
     pub async fn od_rename(&self, id: &FolderId, from: &str, to: &str) -> Result<u64, SyncError> {
         check(from)?;
         check(to)?;
-        let f = self.on_demand_folder(id)?;
+        let f = self.hosted_folder(id)?;
+        if !f.on_demand {
+            return self.full_rename(&f, from, to).await;
+        }
         let (from2, to2) = (from.to_string(), to.to_string());
         // Kept in place: the user's placeholders move with the rename, and so do the notes of what is in them.
         let placed = f.placed.clone();
@@ -967,6 +1074,47 @@ impl SyncHandle {
             }
             (Renamed::ByHolder(seen, holders, to), _) => self.rename_by_holder(id, &f, from, &to, seen, holders).await,
         }
+    }
+
+    /// [`Self::od_rename`] of a full folder (the Mac's hub shows it): renamed at its place, the records moved with their
+    /// file ids, so the host's items keep their identifiers (SPEC §7G.11). The disk is scanned at `from` first, so a
+    /// file changed there since it was recorded moves as it is now. Onto a name the folder does not sync it is renamed
+    /// at its place all the same and nothing is recorded: the folder's own scan finds that it left (the path every
+    /// delete in a full folder takes), and the error ([`OnDemandError::Ignored`]) says why it left the host's view.
+    async fn full_rename(&self, f: &Arc<FolderShared>, from: &str, to: &str) -> Result<u64, SyncError> {
+        let (root, from2, to2) = (f.root.clone(), from.to_string(), to.to_string());
+        let left = self
+            .with_core(f, move |c| {
+                let to = c.rename_target(&to2)?;
+                let dir = c.store().local(&from2)?.filter(seedwell_sync::ondemand::live).is_some_and(|r| r.file.info.kind == seedwell_sync_proto::model::FileKind::Dir);
+                no_link_above(&root, &from2)?;
+                no_link_above(&root, &to)?;
+                if let Some(why) = c.host_ignored(&to, dir)? {
+                    c.host_check_rename(&from2, &to)?;
+                    // Never onto something that came there since the check.
+                    seedwell_platform::fs::rename_no_replace(&abs(&root, &from2), &abs(&root, &to))?;
+                    let name = |p: &str| p.rsplit('/').next().unwrap_or(p).to_string();
+                    let (a, b) = (name(&from2), name(&to));
+                    return Ok(Err(format!("“{b}” is not synced ({}): “{a}” left the folder, and stays at its place as an ordinary file", why.words())));
+                }
+                // The disk at both names as it is now: what changed at `from` moves as it is, and what arrived at `to`
+                // is recorded (so a rename onto it is refused as taken). What either scan finds gone waits for the
+                // folder's decision, as every delete at the place does.
+                scan_at(c, &from2)?;
+                scan_at(c, &to)?;
+                // The Finder's Replace: the file at `to` went to the Trash a moment ago, its delete still to be decided.
+                let onto_gone = std::fs::symlink_metadata(abs(&root, &to)).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+                    && c.store().local(&to)?.is_some_and(|r| seedwell_sync::ondemand::live(&r));
+                let renamed = if onto_gone { c.host_rename_onto_gone(&from2, &to) } else { c.host_rename(&from2, &to) };
+                match renamed {
+                    Ok(n) => Ok(Ok(n)),
+                    // Changed again while it was looked at: the host tries again.
+                    Err(HostError::NeedsHolder) => Err(HostError::Io(io::Error::new(io::ErrorKind::ResourceBusy, format!("{from2} changed while it was renamed; try again")))),
+                    Err(e) => Err(e),
+                }
+            })
+            .await?;
+        left.map_err(|words| super::on_demand(OnDemandError::Ignored, words))
     }
 
     /// Asks the connected writers among `holders` (in their order) to rename `from` to `to` as this device saw it
@@ -1280,6 +1428,36 @@ fn host_file_holds(from: &Path, info: &seedwell_sync_proto::model::FileInfo) -> 
 fn host_file_holds_version(core: &dyn Fs, rec: &seedwell_sync::index::LocalRecord, from: &Path, same_file: bool) -> io::Result<bool> {
     let (Some(dir), Some(name)) = (from.parent(), from.file_name().and_then(|n| n.to_str())) else { return Ok(false) };
     crate::placed::holds_version(core, rec, &seedwell_sync::fs::StdFs::new(dir.to_path_buf()), name, same_file)
+}
+
+/// The folder's scan of `path`, as any scan of it records what is there (a host's change at a full folder's place); what
+/// it finds gone waits for the folder's loop to decide over it with the rest of its pass ([`FolderCore::scan_deferred`]:
+/// the mass-delete guard sees the whole of a delete, however many host changes come in the middle).
+fn scan_at(c: &mut FolderCore, path: &str) -> Result<(), HostError> {
+    c.scan_deferred(path).map(|_| ()).map_err(|e| match e {
+        seedwell_sync::scan::ScanError::Io(e) => HostError::Io(e),
+        seedwell_sync::scan::ScanError::FolderMissing => HostError::Io(io::Error::new(io::ErrorKind::NotFound, "the folder is not at its place")),
+    })
+}
+
+/// Refuses `path` in a full folder whose place has a link where a folder above it should be (a folder replaced by a
+/// link at the place, not scanned yet): a host's write, rename or new link there would land outside the folder.
+pub(crate) fn no_link_above(root: &Path, path: &str) -> Result<(), HostError> {
+    let mut at = root.to_path_buf();
+    let comps: Vec<&str> = path.split('/').filter(|c| !c.is_empty()).collect();
+    for c in &comps[..comps.len().saturating_sub(1)] {
+        at.push(c);
+        match std::fs::symlink_metadata(&at) {
+            Ok(m) if m.file_type().is_symlink() => {
+                return Err(HostError::Io(io::Error::new(io::ErrorKind::InvalidInput, format!("{}: a link is where a folder of the folder was; nothing was changed", at.display()))));
+            }
+            Ok(_) => {}
+            // Not there (yet): made as a folder of the folder, never through anything.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(HostError::Io(e)),
+        }
+    }
+    Ok(())
 }
 
 /// Makes the folders above `path` that are missing in the cache, each recorded as the host's new folder.

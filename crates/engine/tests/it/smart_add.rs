@@ -315,7 +315,7 @@ async fn very_large_and_not_enough_space_hold_even_a_single_movie() {
         let f = smart(&l2, AskMode::Smart, 0);
         move |c| {
             f(c);
-            c.smart_add.free_space_override = Some(100_000);
+            c.smart_add.free_space_override = Some(space::RESERVE + 100_000);
         }
     })
     .await;
@@ -324,6 +324,95 @@ async fn very_large_and_not_enough_space_hold_even_a_single_movie() {
     let c = added.choice.unwrap();
     assert!(reasons_has(&c, |r| matches!(r, ChoiceReason::NotEnoughSpace { free: 100_000, .. })), "{:?}", c.reasons);
     assert_eq!(c.free_bytes, Some(100_000));
+}
+
+/// A held torrent bigger than the free space at its destination starts with nothing ticked (SPEC 7A.6), for the app
+/// and for agents alike: the add's preview, the chooser asked later and `ChoiceSelection::Default` (which then has
+/// nothing to start and is refused, so the disk is never filled by default). Fails when the preselection still ticks
+/// files that do not fit. The chooser also lists every file by path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_torrent_bigger_than_the_free_space_starts_with_nothing_ticked() {
+    let t = tv_pack(None);
+    let l = lab();
+    let n = snode(&l.state, &l.dl, None, {
+        let f = smart(&l, AskMode::Smart, 0);
+        move |c| {
+            f(c);
+            c.smart_add.free_space_override = Some(space::RESERVE + 100_000);
+        }
+    })
+    .await;
+    let added = n.h.add_torrent_file(t.bytes.clone(), AddOptions::default()).await.unwrap();
+    assert!(added.needs_choice);
+    let unticked = |c: &ChoicePreview| {
+        c.files.iter().all(|on| !on) && c.groups.iter().flat_map(|g| &g.items).all(|i| !i.selected) && c.selected_bytes == 0
+    };
+    let c = added.choice.unwrap();
+    assert!(unticked(&c), "{:?}", c.files);
+    assert!(reasons_has(&c, |r| matches!(r, ChoiceReason::NotEnoughSpace { free: 100_000, .. })), "it still says why: {:?}", c.reasons);
+    let c = n.h.choice(added.id).await.unwrap();
+    assert!(c.awaiting && unticked(&c), "{:?}", c.files);
+    assert_eq!(c.file_list.len(), 8);
+    assert!(c.file_list.iter().any(|f| f.path == "Sample/sample.mkv" && f.length == 30_000 && !f.padding), "{:?}", c.file_list);
+    assert!(n.h.confirm_choice(added.id, ChoiceSelection::Default).await.is_err(), "nothing to start by default");
+}
+
+/// A torrent with BEP 47 padding that does not fit: the padding stays "wanted" in the empty default (it is never
+/// chosen or skipped), and `ChoiceSelection::Default` must still refuse, saying why, instead of starting a download of
+/// padding alone; Files with only the padding on is refused as nothing selected. The space rule counts the bytes
+/// written (padding aside), so a torrent whose files fit and whose padding would not still starts as usual. Fails when
+/// the refusal counts padding as a choice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_padded_torrent_that_does_not_fit_never_starts_on_its_padding() {
+    let t = make_torrent(&TorrentSpec {
+        name: "Some.Show.S01.1080p.WEB-DL.x264-GRP",
+        piece_len: 32 * 1024,
+        files: &[
+            ("Some.Show.S01E01.1080p.WEB-DL.x264-GRP.mkv", 100_000),
+            (".pad/31072", 31_072),
+            ("Some.Show.S01E02.1080p.WEB-DL.x264-GRP.mkv", 100_000),
+            (".pad/31072b", 31_072),
+            ("Some.Show.S01E03.1080p.WEB-DL.x264-GRP.mkv", 100_000),
+        ],
+        private: false,
+        announce: None,
+        seed: 805,
+    });
+    let l = lab();
+    let n = snode(&l.state, &l.dl, None, {
+        let f = smart(&l, AskMode::Always, 0);
+        move |c| {
+            f(c);
+            c.smart_add.free_space_override = Some(space::RESERVE + 250_000);
+        }
+    })
+    .await;
+    let added = n.h.add_torrent_file(t.bytes.clone(), AddOptions::default()).await.unwrap();
+    assert!(added.needs_choice);
+    let c = n.h.choice(added.id).await.unwrap();
+    let padding: Vec<bool> = c.file_list.iter().map(|f| f.padding).collect();
+    assert_eq!(padding, [false, true, false, true, false]);
+    assert_eq!(c.files, padding, "nothing real ticked, the padding left as it always is");
+    let e = n.h.confirm_choice(added.id, ChoiceSelection::Default).await.unwrap_err();
+    assert!(e.to_string().contains("Not enough space for all of it (250 KB free"), "{e}");
+    let only_padding: Vec<FilePriority> = padding.iter().map(|p| if *p { FilePriority::Normal } else { FilePriority::Skip }).collect();
+    assert!(n.h.confirm_choice(added.id, ChoiceSelection::Files(only_padding)).await.is_err(), "padding alone is nothing");
+    assert!(n.row(&added.id).await.is_some_and(|r| r.state == TorrentState::AwaitingChoice), "still held");
+    drop(n);
+
+    // 300 kB written, 62 kB of padding: 320 kB free is room, whatever the padding would take.
+    let l2 = lab();
+    let n = snode(&l2.state, &l2.dl, None, {
+        let f = smart(&l2, AskMode::Always, 0);
+        move |c| {
+            f(c);
+            c.smart_add.free_space_override = Some(space::RESERVE + 320_000);
+        }
+    })
+    .await;
+    let added = n.h.add_torrent_file(t.bytes.clone(), AddOptions::default()).await.unwrap();
+    let c = n.h.choice(added.id).await.unwrap();
+    assert!(c.files.iter().all(|on| *on), "it fits: the usual preselection");
 }
 
 /// A single movie with a confident match starts silently; an unsure one, or "ask always", is held.

@@ -21,9 +21,13 @@ fn input() -> RulesEditorInput {
         state: rules_editor_state(),
         rules,
         profiles: vec![profile("tz", "Tracker Z"), profile("ty", "Tracker Y")],
-        preview: RulePreview { affected: 218, changed: 0, change_note: String::new() },
+        preview: RulePreview { affected: 218, changed: 0, change_note: String::new(), matches: Vec::new() },
         counts: vec![RuleCount { rule_id: "movies".into(), count: 12 }, RuleCount { rule_id: "*".into(), count: 218 }],
         problems: Vec::new(),
+        categories: CATEGORIES.iter().map(|&c| CategoryLocationSetting { category: c, incomplete_dir: None, finished_dir: None }).collect(),
+        incomplete_dir: "~/Downloads/.incomplete".into(),
+        finished_dir: "~/Downloads".into(),
+        volume_warnings: Vec::new(),
     }
 }
 
@@ -65,7 +69,7 @@ fn the_rules_list_numbers_the_rules_and_keeps_the_default_apart() {
     assert_eq!((d.badge.as_deref(), d.count), (Some("·"), Some(218)));
     assert!(d.subtitle.starts_with("everything else · "));
     assert!(!m.list_buttons.remove.enabled, "the Default rule cannot be deleted");
-    assert_eq!(m.groups.iter().map(|g| g.title.as_str()).collect::<Vec<_>>(), ["Default rule", "When the download finishes", "Priority & location"]);
+    assert_eq!(m.groups.iter().map(|g| g.title.as_str()).collect::<Vec<_>>(), ["Default rule", "When the download finishes", "Priority & location", "Applies to"]);
     let f = m.footer.unwrap();
     assert_eq!(runs(&f), "Applies to **218 torrents**.");
     assert!(!f.save.enabled && !f.revert.enabled, "nothing to save");
@@ -76,7 +80,7 @@ fn a_rules_editor_shows_its_match_finish_and_place() {
     let (i, _) = with(input(), RulesChange::SelectRule { id: Some("movies".into()) });
     let m = rules_editor_model(i);
     assert!(m.rows[0].selected);
-    assert_eq!(m.groups.iter().map(|g| g.title.as_str()).collect::<Vec<_>>(), ["Match", "When the download finishes", "Priority & location"]);
+    assert_eq!(m.groups.iter().map(|g| g.title.as_str()).collect::<Vec<_>>(), ["Match", "When the download finishes", "Priority & location", "Applies to"]);
     let SettingsControl::Checklist { title, checks, .. } = &find(&m, "rule.trackers").controls[0] else { panic!() };
     assert_eq!(title, "Tracker Z");
     assert_eq!(checks.iter().map(|c| (c.title.as_str(), c.checked)).collect::<Vec<_>>(), [
@@ -111,7 +115,7 @@ fn an_edit_is_a_draft_until_saved() {
     assert_eq!((draft.min_seed_secs, draft.up_limit), (Some(72 * 3600), Some(1_000_000)));
     assert_eq!(i.rules.rules[0].goal, None, "nothing is saved yet");
     let mut i = i;
-    i.preview = RulePreview { affected: 1, changed: 3, change_note: "seed until ratio 2.0".into() };
+    i.preview = RulePreview { affected: 1, changed: 3, change_note: "seed until ratio 2.0".into(), matches: Vec::new() };
     let m = rules_editor_model(i.clone());
     let f = m.footer.clone().unwrap();
     assert!(f.save.enabled && f.revert.enabled);
@@ -270,4 +274,201 @@ fn the_folder_editor_hands_the_folders_back() {
     let (i, _) = with(i, RulesChange::TrackerFolders { profile: p });
     let d = i.state.tracker_draft.unwrap();
     assert_eq!((d.finished_dir.as_deref(), d.name.as_str()), (Some("~/Z"), "Tracker Z"), "only the folders");
+}
+
+// MARK: Folders by content and Run on Existing
+
+fn reality() -> ContentGroupRecord {
+    ContentGroupRecord { rule: rule("reality", "Reality"), icon: "reality".into(), terms: vec!["below deck".into(), "qi".into()], incomplete_location: None }
+}
+
+fn with_group() -> RulesEditorInput {
+    let mut i = input();
+    i.rules.content = vec![reality()];
+    i.counts.push(RuleCount { rule_id: "reality".into(), count: 3 });
+    i.counts.push(RuleCount { rule_id: "type.tv".into(), count: 40 });
+    i
+}
+
+fn plan(nothing: bool) -> RuleRunPlan {
+    RuleRunPlan {
+        rule_id: "reality".into(),
+        title: "Run “Reality” on existing torrents?".into(),
+        text: "Moves 3 torrents (3 GB) to /media/Reality; seeding goes on meanwhile.".into(),
+        move_ids: if nothing { Vec::new() } else { vec!["a".into(), "b".into(), "c".into()] },
+        follow_goal_ids: Vec::new(),
+        follow_priority_ids: Vec::new(),
+        skipped: Vec::new(),
+        nothing,
+        run_title: "Run".into(),
+    }
+}
+
+/// Failure: the Rules section lost a group, put the content types before the user's groups (they are checked after
+/// them), or the Seeding list stopped being the one older hosts draw.
+#[test]
+fn the_rules_section_is_seeding_then_folders_by_content_each_in_the_order_checked() {
+    let m = rules_editor_model(with_group());
+    assert_eq!(m.lists.iter().map(|l| l.title.as_str()).collect::<Vec<_>>(), ["Seeding", "Folders by content"]);
+    let seeding = &m.lists[0];
+    assert_eq!(seeding.rows, m.rows, "older hosts draw the Seeding list from `rows`");
+    assert_eq!(seeding.fixed.iter().map(|r| r.title.as_str()).collect::<Vec<_>>(), ["Default"]);
+    let content = &m.lists[1];
+    assert_eq!(content.rows.iter().map(|r| (r.title.as_str(), r.icon.as_deref(), r.count)).collect::<Vec<_>>(), [("Reality", Some("reality"), Some(3))]);
+    assert_eq!(content.rows[0].subtitle, "below deck, qi");
+    assert_eq!(content.fixed.len(), 8, "every content type, after the groups");
+    assert_eq!((content.fixed[1].title.as_str(), content.fixed[1].category, content.fixed[1].count), ("TV", Some(Category::Tv), Some(40)));
+    assert!(!content.buttons.remove.enabled, "nothing of the group selected");
+    assert!(m.lists[0].fixed[0].selected && !content.rows[0].selected, "one selection across both lists");
+}
+
+/// Failure: the group's editor missed a part (the icon grid, the names, the folders), the grid did not mark the
+/// group's icon, or a short name went unwarned.
+#[test]
+fn a_content_groups_editor_has_its_icon_grid_names_and_folders() {
+    let (i, _) = with(with_group(), RulesChange::SelectFolder { id: "reality".into() });
+    let m = rules_editor_model(i);
+    assert!(m.lists[1].rows[0].selected && !m.lists[0].fixed[0].selected);
+    assert!(m.lists[1].buttons.remove.enabled && !m.list_buttons.remove.enabled);
+    assert_eq!(m.groups.iter().map(|g| g.title.as_str()).collect::<Vec<_>>(), ["Content group", "Names", "Only when", "Folders", "Seeding", "Applies to"]);
+    let SettingsControl::IconGrid { icons, .. } = &find(&m, "content.icon").controls[0] else { panic!() };
+    assert_eq!(icons.len(), CONTENT_ICONS.len());
+    assert_eq!(icons.iter().filter(|c| c.checked).map(|c| c.id.as_str()).collect::<Vec<_>>(), ["reality"]);
+    assert!(!m.groups.iter().flat_map(|g| &g.rows).any(|r| r.id == "content.term.0.warning"));
+    let w = find(&m, "content.term.1.warning");
+    assert!(w.style == SettingsRowStyle::Warning && w.label.starts_with("“qi” is short"), "a 2-letter name is warned about: {w:?}");
+    let SettingsControl::Choice { options, .. } = &find(&m, "content.goal").controls[0] else { panic!() };
+    assert_eq!(options[0].title, "From the Seeding rules");
+    assert!(find(&m, "content.seeding-note").label.contains("On private trackers, and where a tracker's own rule applies, this group can only seed longer"), "the editor says a group never weakens a tracker's seeding");
+    let f = m.footer.unwrap();
+    assert_eq!(f.save.title, "Save Group");
+    assert!(f.run.unwrap().enabled, "saved: it can run");
+}
+
+/// Failure: editing the names, the icon or the folders changed the saved group before Save, lost an edit, or a save
+/// dropped the group's other fields.
+#[test]
+fn a_groups_names_icon_and_folders_are_a_draft_until_saved() {
+    let (i, _) = with(with_group(), RulesChange::SelectFolder { id: "reality".into() });
+    let (i, _) = with(i, RulesChange::AddTerm);
+    let (i, _) = with(i, set(SettingKey::ContentTerm { index: 2 }, SettingsValue::Typed { text: "The Traitors".into() }));
+    let (i, _) = with(i, RulesChange::RemoveTerm { index: 1 });
+    let (i, _) = with(i, set(SettingKey::ContentIcon, pick("people-that-do-not-exist")));
+    let (i, _) = with(i, set(SettingKey::ContentIcon, pick("cooking")));
+    let (i, _) = with(i, set(SettingKey::ContentIncomplete, SettingsValue::Typed { text: "/media/.inc".into() }));
+    let (i, _) = with(i, set(SettingKey::RuleLocation, SettingsValue::Typed { text: "/media/Reality".into() }));
+    let d = i.state.content_draft.clone().unwrap();
+    assert_eq!(d.terms, ["below deck", "The Traitors"]);
+    assert_eq!(d.icon, "cooking", "an unknown icon is refused, a known one taken");
+    assert_eq!((d.incomplete_location.as_deref(), d.rule.finished_location.as_deref()), (Some("/media/.inc"), Some("/media/Reality")));
+    assert_eq!(i.rules.content[0], reality(), "nothing saved yet");
+    let m = rules_editor_model(i.clone());
+    let f = m.footer.unwrap();
+    assert!(f.save.enabled && !f.run.as_ref().unwrap().enabled, "unsaved: Run waits for Save");
+    let q = rules_editor_preview_query(i.state.clone(), i.rules.clone());
+    assert_eq!((q.rule_id.as_str(), &q.rules.content[0]), ("reality", &d), "the preview is of the draft");
+    let (_, a) = with(i, RulesChange::Save);
+    let Some(RulesEffect::SaveRules { rules }) = a.effect else { panic!() };
+    assert_eq!((rules.content[0].clone(), rules.rules.len()), (d, 2));
+}
+
+/// Failure: a new group was not shown once saved, deleting one left it selected, or reordering moved the wrong one.
+#[test]
+fn adding_removing_and_moving_groups_are_saves() {
+    let (i, a) = with(with_group(), RulesChange::AddContent);
+    let Some(RulesEffect::SaveRules { mut rules }) = a.effect else { panic!() };
+    let g = rules.content.last().unwrap();
+    assert_eq!((g.rule.name.as_str(), g.icon.as_str()), ("New group", DEFAULT_CONTENT_ICON));
+    rules.content.last_mut().unwrap().rule.id = "new-group".into();
+    let (mut i, _) = with(i, RulesChange::RulesSaved { rules: rules.clone() });
+    assert_eq!(i.state.folder.as_deref(), Some("new-group"));
+    i.rules = rules;
+    let a = rules_editor_apply(i.clone(), RulesChange::MoveContent { from: 1, to: 0 });
+    let Some(RulesEffect::SaveRules { rules: moved }) = a.effect else { panic!() };
+    assert_eq!(moved.content.iter().map(|g| g.rule.id.as_str()).collect::<Vec<_>>(), ["new-group", "reality"]);
+    let (i, a) = with(i, RulesChange::RemoveContent);
+    let Some(RulesEffect::SaveRules { rules }) = a.effect else { panic!() };
+    assert_eq!(rules.content.len(), 1);
+    let (i, _) = with(i, RulesChange::RulesSaved { rules });
+    assert_eq!(i.state.folder.as_deref(), Some("type.movie"), "the first content type is shown after");
+    assert_eq!(rules_editor_apply(i, RulesChange::RemoveContent).effect, None, "a content type cannot be deleted");
+}
+
+/// Failure: the content type's folders were not the settings' keys (SettingKey::TypeFinishedDir), saved without
+/// Save, or written to the rules file.
+#[test]
+fn a_content_types_folders_save_into_the_settings() {
+    let (i, _) = with(with_group(), RulesChange::SelectFolder { id: "type.tv".into() });
+    let m = rules_editor_model(i.clone());
+    assert_eq!(m.groups.iter().map(|g| g.title.as_str()).collect::<Vec<_>>(), ["TV", "Applies to"]);
+    assert_eq!(find(&m, "type.finished").hint.as_deref(), Some("Default: ~/Downloads"));
+    assert_eq!(m.footer.as_ref().unwrap().save.title, "Save Folders");
+    let (i, _) = with(i, set(SettingKey::TypeFinishedDir { category: Category::Tv }, SettingsValue::Typed { text: "/media/TV".into() }));
+    let (i, _) = with(i, set(SettingKey::TypeFinishedDir { category: Category::Movie }, SettingsValue::Typed { text: "/nope".into() }));
+    assert_eq!(i.state.category_draft.as_ref().unwrap().finished_dir.as_deref(), Some("/media/TV"), "another type's key is refused");
+    assert!(rules_editor_model(i.clone()).footer.unwrap().save.enabled);
+    let (i, a) = with(i, RulesChange::Save);
+    let Some(RulesEffect::SaveCategory { setting }) = a.effect else { panic!("{a:?}") };
+    assert_eq!((setting.category, setting.finished_dir.as_deref()), (Category::Tv, Some("/media/TV")));
+    assert!(i.state.category_draft.is_none());
+}
+
+/// Failure: the editor's list of matches was missing, unbounded, or did not say how many more there are.
+#[test]
+fn the_preview_lists_the_matching_torrents() {
+    let (mut i, _) = with(with_group(), RulesChange::SelectFolder { id: "reality".into() });
+    i.preview = RulePreview {
+        affected: 12,
+        changed: 0,
+        change_note: String::new(),
+        matches: vec![
+            crate::settings::RulePreviewMatch { name: "Below.Deck.S11E02".into(), note: "seeding from Default".into() },
+            crate::settings::RulePreviewMatch { name: "BelowDeck".into(), note: String::new() },
+        ],
+    };
+    let m = rules_editor_model(i.clone());
+    assert_eq!(find(&m, "matches.0").label, "Below.Deck.S11E02");
+    assert!(matches!(&find(&m, "matches.0").controls[0], SettingsControl::Label { text, .. } if text == "seeding from Default"));
+    assert_eq!(find(&m, "matches.more").label, "and 10 more");
+    i.preview = RulePreview { affected: 0, changed: 0, change_note: String::new(), matches: Vec::new() };
+    assert_eq!(find(&rules_editor_model(i), "matches.none").label, "No torrent here now.");
+}
+
+/// Failure: Run on Existing ran without saying what it would do, ran an unsaved entry, asked when there was nothing
+/// to do, or its report was lost or not marked when something could not be done.
+#[test]
+fn run_on_existing_asks_first_then_reports() {
+    let (i, _) = with(with_group(), RulesChange::SelectFolder { id: "reality".into() });
+    let (i, a) = with(i, RulesChange::RunOnExisting);
+    assert_eq!(a.effect, Some(RulesEffect::PlanRun { rule_id: "reality".into() }));
+    assert!(!rules_editor_model(i.clone()).footer.unwrap().run.unwrap().enabled, "one at a time");
+    assert_eq!(rules_editor_apply(i.clone(), RulesChange::RunOnExisting).effect, None);
+
+    let (n, a) = with(i.clone(), RulesChange::RunPlanned { plan: plan(true) });
+    assert_eq!(a.effect, None, "nothing to do: no question");
+    assert_eq!(runs(&rules_editor_model(n).footer.unwrap()), plan(true).text);
+
+    let (i, a) = with(i, RulesChange::RunPlanned { plan: plan(false) });
+    let Some(RulesEffect::Ask { question }) = a.effect else { panic!() };
+    assert_eq!((question.title.as_str(), question.text.as_str()), (plan(false).title.as_str(), plan(false).text.as_str()));
+    let SettingsCommand::Rules { change } = &question.choices[0].command else { panic!() };
+    assert_eq!(change, &RulesChange::Run { plan: plan(false) });
+    let (i, a) = with(i, change.clone());
+    assert_eq!(a.effect, Some(RulesEffect::Run { plan: plan(false) }));
+    let report = RuleRunReport { text: "Moving 2 torrents; the rows show how far. Not moved: x: its files are missing.".into(), problem: true };
+    let (i, _) = with(i, RulesChange::RunDone { report: report.clone() });
+    let f = rules_editor_model(i.clone()).footer.unwrap();
+    assert_eq!((runs(&f), f.problem), (report.text, true));
+    assert!(f.run.unwrap().enabled);
+    let (i, _) = with(i, RulesChange::AddTerm);
+    assert!(i.state.run_report.is_none(), "an edit makes the report out of date");
+
+    // Unsaved: refused.
+    let (d, _) = with(with_group(), RulesChange::SelectRule { id: Some("movies".into()) });
+    let (d, _) = with(d, set(SettingKey::RuleName, SettingsValue::Typed { text: "Films".into() }));
+    assert_eq!(rules_editor_apply(d, RulesChange::RunOnExisting).effect, None);
+    // The Default rule and a content type run too.
+    assert_eq!(rules_editor_apply(with_group(), RulesChange::RunOnExisting).effect, Some(RulesEffect::PlanRun { rule_id: "*".into() }));
+    let (t, _) = with(with_group(), RulesChange::SelectFolder { id: "type.tv".into() });
+    assert_eq!(rules_editor_apply(t, RulesChange::RunOnExisting).effect, Some(RulesEffect::PlanRun { rule_id: "type.tv".into() }));
 }

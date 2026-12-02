@@ -351,6 +351,9 @@ fn general(c: &CardInputs, i: &TorrentInfo) -> InfoCardSection {
     if let Some(p) = &i.tracker_problem {
         tracker_problem(p, now_s, clock, &mut rows);
     }
+    if let Some(g) = &row.content {
+        rows.push(line("Group", &g.name));
+    }
     rows.push(line("Category", category_label(i.category)));
     rows.push(line("Size", display::bytes(i.size_bytes)));
     rows.push(line("State", state_label(i.state)));
@@ -497,7 +500,7 @@ pub(crate) struct CardInputs<'a> {
 /// The card for `c`.
 pub(crate) fn build(c: &CardInputs) -> InfoCardModel {
     let row = c.row;
-    let mut subtitle = vec![category_label(row.category), display::bytes(row.size_bytes)];
+    let mut subtitle = vec![crate::row_text::kind_label(row.category, row.content.as_ref()), display::bytes(row.size_bytes)];
     match c.info {
         Some(i) if row.state == TransferState::Downloading => {
             subtitle.push(format!("{} from {}", display::rate(i.down_rate), display::count(u64::from(i.peers), "peer")));

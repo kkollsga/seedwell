@@ -166,6 +166,7 @@ impl DirectEntry {
             title: String::new(),
             seeded_secs: 0,
             seed_goal_user: false,
+            priority_user: false,
             pending: None,
             tracker_error: None,
             tracker_detail: None,

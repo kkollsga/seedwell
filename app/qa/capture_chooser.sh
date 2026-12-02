@@ -6,8 +6,8 @@
 # episode could be ticked again (the click fell through); that the box and the chevrons take a click on their whole
 # frame is HitAreaTests' part (app/Tests). Asserts the shared model's ticks after every step (`ui state` prints
 # `choice <id> checked N confirm B primary "..."`), that the main run loop stays responsive and that the CPU stays
-# idle, and that every fold (season, Extras; in the window and in the popover) changes the expanded set while
-# `checked` does not. Shots: app/build/qa/chooser-*.png.
+# idle, and that every fold (the pack's Subs/ and Extras/ folders; in the window and in the popover) changes the
+# open set while `checked` (ticked files) does not. Shots: app/build/qa/chooser-*.png.
 # Own QA root (seedwell-qa-chooser). Only processes carrying that root's --state-dir are signalled.
 set -uo pipefail
 export QA_ROOT="/private/tmp/claude-501/seedwell-qa-chooser"
@@ -45,12 +45,13 @@ alive() {
   [ "$(echo "${cpu:-0} < 60" | bc)" = 1 ] || { echo "   FAIL: cpu ${cpu}%"; FAIL=1; }
 }
 
-# The rows by title: the season group, the Extras group, episode k.
-SEASON="Season 1"; EXTRAS="Extras"
+# The rows by title: the pack's own folders (Season 1/ is stepped into: Extras/, Subs/, 8 episodes and the .nfo), episode
+# k. Ticks count files: All is the 8 episodes and their 3 subtitles (11 of 13), Subs/ holds 3.
+SUBS="Subs"; EXTRAS="Extras"
 EP() { echo "E0$1"; }
-# expanded groups of the shared model, `ui state` prints `expanded [g0,...]`
+# open folders of the shared model, `ui state` prints `expanded [Subs,...]`
 expanded() { state | sed -n 's/.*expanded \[\([^]]*\)\].*/\1/p'; }
-# fold <window> <title> <what>: a group's chevron changes the expanded set and never the ticks
+# fold <window> <title> <what>: a folder's chevron changes the open set and never the ticks
 fold() {
   local before_e before_c after_e after_c
   before_e=$(expanded); before_c=$(checked)
@@ -68,35 +69,36 @@ qa_cmd "chooser 0"; qa_wait "windows ~ chooser" 5 >/dev/null
 shot "window-start" chooser
 
 echo "== chooser: every chevron only folds and unfolds"
-step chooser "pick All" 8 "quick pick All"
-fold chooser "$SEASON" "season chevron (fold)"
-fold chooser "$SEASON" "season chevron (unfold)"
-fold chooser "$SEASON" "season chevron (fold)"
+step chooser "pick All" 11 "quick pick All"
+fold chooser "$SUBS" "Subs chevron (unfold)"
+fold chooser "$SUBS" "Subs chevron (fold)"
 fold chooser "$EXTRAS" "Extras chevron (unfold)"
 fold chooser "$EXTRAS" "Extras chevron (fold)"
-fold chooser "$SEASON" "season chevron again (unfold)"
+fold chooser "$SUBS" "Subs chevron again (unfold)"
 shot "chevron" chooser
-echo "== chooser: untick the 8 episodes one by one"
-for k in 1 2 3 4 5 6 7 8; do tick chooser "$(EP $k)" $((8 - k)) "untick S01E0$k"; done
+echo "== chooser: untick the 8 episodes one by one (their subtitles stay)"
+for k in 1 2 3 4 5 6 7 8; do tick chooser "$(EP $k)" $((11 - k)) "untick S01E0$k"; done
+step chooser all 13 "Select all box (mixed -> all)"
+step chooser all 0 "Select none box"
 expect 'confirm false'
 shot "window-none" chooser
-echo "== chooser: tick one box, then one more and off again, then the season box"
+echo "== chooser: tick one box, then one more and off again, then a folder's box"
 tick chooser "$(EP 3)" 1 "tick S01E03"
 expect 'primary "Start"'
 tick chooser "$(EP 5)" 2 "tick S01E05"
 tick chooser "$(EP 5)" 1 "untick S01E05"
 shot "window-one" chooser
-tick chooser "$SEASON" 8 "season box (mixed -> all)"
-tick chooser "$SEASON" 0 "season box (all -> none)"
-tick chooser "$SEASON" 8 "season box (none -> all)"
-tick chooser "$SEASON" 0 "season box (all -> none)"
-tick chooser "$(EP 1)" 1 "tick S01E01 after the season went off"
-step chooser "pick Latest season" 8 "quick pick Latest season"
+tick chooser "$SUBS" 4 "Subs box (none -> all)"
+tick chooser "$SUBS" 1 "Subs box (all -> none)"
+tick chooser "$SUBS" 4 "Subs box (none -> all)"
+tick chooser "$SUBS" 1 "Subs box (all -> none)"
+tick chooser "$(EP 1)" 2 "tick S01E01 after the folder went off"
+step chooser "pick Latest season" 11 "quick pick Latest season"
 alive
 
-echo "== chooser: quick pick, then none through the season box, then one episode"
-tick chooser "$SEASON" 0 "season box off"
-tick chooser "$(EP 8)" 1 "tick S01E08"
+echo "== chooser: quick pick, then the subtitles off through their folder, then one episode"
+tick chooser "$SUBS" 8 "Subs box off"
+tick chooser "$(EP 8)" 7 "untick S01E08"
 alive
 qa_cmd "chooser-close"
 
@@ -104,17 +106,15 @@ echo "== popover: compact first; the chevron opens the list in place"
 qa_cmd "starting show"
 shot "popover-compact" popover
 qa_cmd "starting fold"
-expect 'rows 10'
+expect 'rows 14'  # Extras/, Subs/ (open, 3 subtitles), 8 episodes, the .nfo
 shot "popover-start" popover
 echo "== popover: every chevron only folds and unfolds"
-fold popover "$SEASON" "season chevron (fold)"
-fold popover "$SEASON" "season chevron (unfold)"
-fold popover "$SEASON" "season chevron (fold)"
+fold popover "$SUBS" "Subs chevron (fold)"
+fold popover "$SUBS" "Subs chevron (unfold)"
 fold popover "$EXTRAS" "Extras chevron (unfold)"
 fold popover "$EXTRAS" "Extras chevron (fold)"
-fold popover "$SEASON" "season chevron again (unfold)"
 echo "== popover: Select none, then tick one episode"
-step popover all 10 "Select all box (to all)"
+step popover all 13 "Select all box (to all)"
 step popover all 0 "Select none box (to none)"
 expect 'confirm false'
 shot "popover-none" popover
@@ -124,10 +124,10 @@ tick popover "$(EP 1)" 0 "untick S01E01"
 tick popover "$(EP 2)" 1 "tick S01E02"
 shot "popover-one" popover
 tick popover "$(EP 2)" 0 "untick S01E02"
-tick popover "$SEASON" 8 "season box (none -> all)"
-tick popover "$SEASON" 0 "season box (all -> none)"
+tick popover "$SUBS" 3 "Subs box (none -> all)"
+tick popover "$SUBS" 0 "Subs box (all -> none)"
 tick popover "$(EP 4)" 1 "tick S01E04 right after"
-step popover all 10 "Select all box (mixed -> all)"
+step popover all 13 "Select all box (mixed -> all)"
 step popover all 0 "Select none box"
 tick popover "$(EP 6)" 1 "tick S01E06 (the list shows seven rows; the rest scrolls)"
 for k in 1 2 3; do tick popover "$(EP $k)" $((1 + k)) "tick S01E0$k"; done

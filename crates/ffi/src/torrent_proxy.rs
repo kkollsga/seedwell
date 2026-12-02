@@ -1298,13 +1298,23 @@ mod tests {
     }
 
     fn wait_icon(core: &Core, want: ProxyIcon) -> ProxyModel {
+        wait_model(core, &format!("{want:?}"), |m| m.icon == want)
+    }
+
+    /// On and through a server: the icon is On from the moment the key is on ("testing the servers…"), the server and
+    /// its time only once the engine's ranking has picked one, a moment later.
+    fn wait_serving(core: &Core) -> ProxyModel {
+        wait_model(core, "On through a server", |m| m.icon == ProxyIcon::On && !m.server.is_empty())
+    }
+
+    fn wait_model(core: &Core, what: &str, done: impl Fn(&ProxyModel) -> bool) -> ProxyModel {
         let end = std::time::Instant::now() + Duration::from_secs(20);
         loop {
             let m = core.proxy_model();
-            if m.icon == want {
+            if done(&m) {
                 return m;
             }
-            assert!(std::time::Instant::now() < end, "waiting for {want:?}: {m:?}");
+            assert!(std::time::Instant::now() < end, "waiting for {what}: {m:?}");
             std::thread::sleep(Duration::from_millis(50));
         }
     }
@@ -1341,7 +1351,7 @@ mod tests {
         let c = core.clone();
         let said = on_a_thread(move || c.proxy_set_nordvpn_key(format!(" {user} "), pass.into())).unwrap();
         assert!(said.starts_with("NordVPN is on"), "{said}");
-        let on = wait_icon(&core, ProxyIcon::On);
+        let on = wait_serving(&core);
         assert!(on.has_key && on.enabled && on.latency_ms.is_some(), "{on:?}");
         let text = format!("{on:?} {:?} {said}", core.proxy_open_modal_model());
         assert!(!text.contains(user) && !text.contains(pass), "{text}");
@@ -1406,7 +1416,7 @@ mod tests {
         let c = core.clone();
         let said = on_a_thread(move || c.proxy_set_nordvpn_key("svc-user".into(), "svc-pass".into())).unwrap();
         assert!(said.starts_with("NordVPN is on"), "{said}");
-        let on = wait_icon(&core, ProxyIcon::On);
+        let on = wait_serving(&core);
         assert_eq!(on.server, "127.0.0.1", "{on:?}");
         core.shutdown(5);
     }

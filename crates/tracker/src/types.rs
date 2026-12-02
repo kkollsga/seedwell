@@ -163,6 +163,8 @@ pub enum TorrentEvent {
     Stop,
     /// User paused.
     Pause,
-    /// User resumed.
+    /// The user started or resumed it: like `Start`, but `started` goes out at once, without the
+    /// start jitter (which only staggers automatic starts: launch, queue, rules, auto-detected
+    /// torrents). An unclean-shutdown hold still applies.
     Resume,
 }

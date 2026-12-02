@@ -14,7 +14,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use seedwell_control::display;
 
-use crate::chooser::{category_choices, held, home, shown_in, CategoryChoice, Choices, HeldActions};
+use crate::calls::UI_WAIT;
+use crate::chooser::{category_choices, held, home, pause_action, shown_in, CategoryChoice, Choices, HeldActions};
 use crate::held::CancelNote;
 use crate::menu::APP_NAME;
 use crate::row_text::{category_label, pending_remaining_ms, starting_line};
@@ -22,6 +23,10 @@ use crate::types::{Category, CoreError, TransferRow};
 
 /// How often the host asks again while the notifier is up (the countdowns move by the second).
 const TICK_MS: u32 = 1_000;
+/// Pause's tooltips: a block that waits for a choice, a countdown, and the × (Pause for every block).
+const CHOICE_PAUSE_HELP: &str = "Decide later: the torrent waits, without downloading, in the menu and the main window";
+const COUNTDOWN_PAUSE_HELP: &str = "Stop the countdown: the torrent waits, without downloading, until you start it from the menu or the main window";
+const CLOSE_HELP: &str = "Pause all and close: the torrents wait, without downloading, in the menu and the main window";
 
 /// A countdown as the host animates it between two looks: [`starting_tick`] gives its line and ring at any moment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Record)]
@@ -82,8 +87,11 @@ pub struct StartingChevron {
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct StartingCategory {
     pub category: Category,
-    /// "Movie".
+    /// "Movie"; the content group's name ("Reality") when the torrent is in one.
     pub title: String,
+    /// The content group's icon id (`content_icons`), drawn instead of the category's symbol.
+    #[uniffi(default = None)]
+    pub icon: Option<String>,
     /// "Category: Movie — click to change".
     pub help: String,
     pub choices: Vec<CategoryChoice>,
@@ -116,9 +124,11 @@ pub struct StartingBlock {
 /// What the host does with the notifier after a look.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum StartingShow {
-    /// Shows it (or keeps it up) and ticks. `stays`: someone has to choose, so a click elsewhere must not close it.
+    /// Shows it (or keeps it up) and ticks. `stays` is always `false` now: putting the notifier away in any way (its ×,
+    /// a click elsewhere, Escape, the menu bar menu) is Pause for every block it shows ([`Starting::dismiss_all`]), so
+    /// a click elsewhere may close it like any popover.
     Show { stays: bool },
-    /// Torrents still wait but the user put the notifier away: it stays closed and stops ticking.
+    /// Torrents still wait but the user put them away (Pause): it stays closed and stops ticking.
     Quiet,
     /// Nothing waits: it closes.
     Close,
@@ -131,8 +141,8 @@ pub struct StartingPage {
     pub show: StartingShow,
     /// Several blocks share the notifier: each is drawn more compactly.
     pub compact: bool,
-    /// The small × in the corner (while someone has to choose): puts it away and leaves the torrents waiting
-    /// (`Starting::dismiss_all`); its tooltip. `None`: no ×.
+    /// The small × in the corner: Pause for every block, then it closes (`Starting::dismiss_all`); its tooltip.
+    /// `None`: no ×.
     pub close_help: Option<String>,
     /// How often to look again while it is up.
     pub tick_ms: u32,
@@ -189,6 +199,8 @@ struct Item {
     folder: Option<String>,
     size: u64,
     category: Category,
+    /// The content group it is in.
+    content: Option<crate::content::ContentTag>,
     total_ms: u64,
     starts_at_ms: u64,
     stopped_ms: Option<u64>,
@@ -217,7 +229,8 @@ impl Item {
 #[derive(Default)]
 struct State {
     items: Vec<Item>,
-    /// Torrents the user closed the notifier on; it opens again only for one not in this set.
+    /// Torrents put away (Pause: its button, the ×, a click elsewhere, the menu opening): their blocks are not drawn and
+    /// the notifier opens again only for one not in this set. They wait in Downloads and the menu.
     dismissed: HashSet<String>,
     /// The one block whose checklist is open (SPEC 8.6); every other block is compact.
     expanded: Option<String>,
@@ -226,22 +239,24 @@ struct State {
 }
 
 impl State {
+    /// The blocks drawn: the torrents not put away.
+    fn shown(&self) -> impl Iterator<Item = &Item> {
+        self.items.iter().filter(|i| !self.dismissed.contains(&i.id))
+    }
     fn active_choice(&self) -> Option<&str> {
-        self.items.iter().find(|i| i.awaiting && Some(&i.id) == self.expanded.as_ref()).map(|i| i.id.as_str())
+        self.shown().find(|i| i.awaiting && Some(&i.id) == self.expanded.as_ref()).map(|i| i.id.as_str())
     }
     /// The block that owns Return (Start) and Escape (Cancel): the open checklist, else the only block there is.
     fn active_block(&self) -> Option<&str> {
-        self.active_choice().or(match &self.items[..] {
-            [only] => Some(only.id.as_str()),
+        let mut shown = self.shown();
+        let only = match (shown.next(), shown.next()) {
+            (Some(one), None) => Some(one.id.as_str()),
             _ => None,
-        })
+        };
+        self.active_choice().or(only)
     }
     fn wants_to_show(&self) -> bool {
-        self.items.iter().any(|i| !self.dismissed.contains(&i.id))
-    }
-    /// Someone has to decide: the notifier stays until Start, Cancel or its ×.
-    fn has_choice(&self) -> bool {
-        self.items.iter().any(|i| i.choosing() && !self.dismissed.contains(&i.id))
+        self.shown().next().is_some()
     }
     fn collapse(&mut self, id: &str) {
         if self.expanded.as_deref() == Some(id) {
@@ -288,7 +303,7 @@ impl Starting {
         let mut items = Vec::new();
         for r in rows.iter().filter(|r| r.awaiting_choice || r.pending.is_some() || (s.requested.contains(&r.id) && magnet(r))) {
             let old = known.get(&r.id);
-            let kind = if magnet(r) { "Magnet link".into() } else { category_label(r.category) };
+            let kind = if magnet(r) { "Magnet link".into() } else { crate::row_text::kind_label(r.category, r.content.as_ref()) };
             let base = Item {
                 id: r.id.clone(),
                 title: r.display_name.clone(),
@@ -296,6 +311,7 @@ impl Starting {
                 folder: folder_of(&r.save_path, self.home.as_deref()),
                 size: r.size_bytes,
                 category: r.category,
+                content: r.content.clone(),
                 total_ms: 1_000,
                 starts_at_ms: now_ms,
                 stopped_ms: None,
@@ -339,9 +355,8 @@ impl Starting {
 
     fn page(&self, s: &State, now_ms: u64) -> StartingPage {
         let active = s.active_block().map(str::to_owned);
-        let blocks = s
-            .items
-            .iter()
+        let blocks: Vec<StartingBlock> = s
+            .shown()
             .map(|i| {
                 let is_active = active.as_deref() == Some(i.id.as_str());
                 let chooser = if i.awaiting { self.choices.loaded(i.id.clone()) } else { None };
@@ -349,10 +364,13 @@ impl Starting {
                     let expanded = s.expanded.as_deref() == Some(i.id.as_str());
                     let help = if expanded { "Start downloading the ticked files" } else { "Start downloading every file. Open the list to choose" };
                     let can_start = c.selected_bytes() > 0;
+                    // While its filter field holds text the field owns Return and Escape: Escape clears it (never a
+                    // Cancel that removes the torrent behind the user's typing), Return does not start it.
+                    let keys = is_active && !(expanded && c.filter_owns_keys());
                     (
                         StartingBlockState::Choice { expanded },
                         Some(chevron(expanded, if expanded { "Back to the short view" } else { "Show the files" })),
-                        held(i.has_source, is_active, Some((can_start, help.into()))),
+                        HeldActions { pause: Some(pause_action(CHOICE_PAUSE_HELP)), ..held(i.has_source, keys, Some((can_start, help.into()))) },
                         "Choose what to download".to_owned(),
                     )
                 } else if i.choosing() {
@@ -362,7 +380,10 @@ impl Starting {
                     (
                         StartingBlockState::Countdown { countdown: i.countdown() },
                         Some(chevron(false, "Choose files: ends the countdown and shows the files")),
-                        held(i.has_source, is_active, Some((true, "Skip the wait and start downloading now".into()))),
+                        HeldActions {
+                            pause: Some(pause_action(COUNTDOWN_PAUSE_HELP)),
+                            ..held(i.has_source, is_active, Some((true, "Skip the wait and start downloading now".into())))
+                        },
                         starting_tick(i.countdown(), now_ms).line,
                     )
                 };
@@ -374,8 +395,12 @@ impl Starting {
                     // A category is only known once the files are.
                     category: (i.size > 0).then(|| StartingCategory {
                         category: i.category,
-                        title: category_label(i.category),
-                        help: format!("Category: {} — click to change", category_label(i.category)),
+                        title: crate::row_text::kind_label(i.category, i.content.as_ref()),
+                        icon: i.content.as_ref().map(|g| g.icon.clone()),
+                        help: match &i.content {
+                            Some(g) => format!("{} ({}) — click to change the content type", g.name, category_label(i.category)),
+                            None => format!("Category: {} — click to change", category_label(i.category)),
+                        },
                         choices: category_choices(i.category),
                     }),
                     chevron,
@@ -387,17 +412,17 @@ impl Starting {
             })
             .collect();
         let show = if s.wants_to_show() {
-            StartingShow::Show { stays: s.has_choice() }
+            StartingShow::Show { stays: false }
         } else if !s.items.is_empty() {
             StartingShow::Quiet
         } else {
             StartingShow::Close
         };
         StartingPage {
+            compact: blocks.len() > 1,
+            close_help: (!blocks.is_empty()).then(|| CLOSE_HELP.into()),
             blocks,
             show,
-            compact: s.items.len() > 1,
-            close_help: s.has_choice().then(|| "Close this and leave the torrents waiting. They stay in the menu and the main window".into()),
             tick_ms: TICK_MS,
         }
     }
@@ -467,6 +492,28 @@ impl Starting {
     pub fn change_category(&self, id: String, category: Category) {
         self.choices.change_category(id, category);
     }
+
+    /// Puts the blocks of `ids` away at once and stops their running countdowns, all in one call off this thread
+    /// waited for `UI_WAIT` at most (it goes on by itself when the engine is slower).
+    fn put_away(&self, ids: Vec<String>) {
+        let stops: Vec<String> = {
+            let mut s = self.lock();
+            let mut stops = Vec::new();
+            for id in ids {
+                let Some(item) = s.items.iter().find(|i| i.id == id) else { continue };
+                if !item.choosing() && !item.paused() {
+                    stops.push(id.clone());
+                }
+                s.dismissed.insert(id.clone());
+                s.collapse(&id);
+            }
+            stops
+        };
+        if !stops.is_empty() {
+            let pending = self.pending.clone();
+            let _ = crate::calls::within(UI_WAIT, move || stops.iter().for_each(|id| pending.pause(id, true)));
+        }
+    }
 }
 
 #[uniffi::export]
@@ -486,8 +533,9 @@ impl Starting {
         let waiting: Vec<String> = {
             let mut s = self.lock();
             if launch {
-                let choosing: Vec<String> = s.items.iter().filter(|i| i.choosing()).map(|i| i.id.clone()).collect();
-                s.dismissed.extend(choosing);
+                // Waiting for the user already (a choice, a countdown the user stopped): put away as they were.
+                let waiting: Vec<String> = s.items.iter().filter(|i| i.choosing() || i.paused()).map(|i| i.id.clone()).collect();
+                s.dismissed.extend(waiting);
             }
             s.items.iter().filter(|i| i.awaiting).map(|i| i.id.clone()).collect()
         };
@@ -582,6 +630,24 @@ impl Starting {
         s.expanded = if s.expanded.as_deref() == Some(id.as_str()) { None } else { Some(id) };
     }
 
+    /// Pause (a block's button; every block shown when the notifier is put away, [`Starting::dismiss_all`]): the
+    /// torrent stays held and silent (a countdown stops), its block is put away at once and it waits in Downloads and
+    /// the menu, to be chosen there or in the chooser window. The one path of every dismissal. Called on the host's UI
+    /// thread: it answers within 40 ms (`UI_WAIT`) whatever the engine does; a countdown's stop that takes longer goes
+    /// on by itself, and the block is gone already, so a look meanwhile never brings it back.
+    pub fn pause(&self, id: String) {
+        self.put_away(vec![id]);
+    }
+
+    /// The user put the notifier away (its ×, a click elsewhere, Escape, the menu bar menu opening on its spot): Pause
+    /// for every block it shows (the same path as [`Starting::pause`]). Every torrent stays held and silent, countdowns
+    /// stop, and the notifier opens again only for a new torrent. Answers within 40 ms however many countdowns there
+    /// are: the blocks go at once, and the stops reach the engine in one call of their own.
+    pub fn dismiss_all(&self) {
+        let ids: Vec<String> = self.lock().shown().map(|i| i.id.clone()).collect();
+        self.put_away(ids);
+    }
+
     /// A notice about this held torrent was clicked (it was added again): the notifier shows it again, even when it was
     /// put away, its checklist open when it waits for a choice. The host then refreshes.
     pub fn reveal(&self, id: String) {
@@ -592,13 +658,7 @@ impl Starting {
         }
     }
 
-    /// The user put the notifier away (its ×, a click elsewhere, the menu bar menu opening on its spot): it stays
-    /// closed for these torrents and opens again only for a new one.
-    pub fn dismiss_all(&self) {
-        let mut s = self.lock();
-        let ids: Vec<String> = s.items.iter().map(|i| i.id.clone()).collect();
-        s.dismissed.extend(ids);
-    }
+
 }
 
 #[cfg(test)]

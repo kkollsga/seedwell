@@ -340,6 +340,114 @@ async fn two_thousand_small_files_pull_without_a_full_flush_each() {
     b.h.shutdown().await;
 }
 
+/// The failure: the counts the app shows for a folder (its files, what is still needed) move only when a pull settles,
+/// and a pull whose rounds keep placing files as their downloads finish runs for as long as they keep coming, so a
+/// long pull shows no progress until its end (100 000 files: many minutes at 0). Each round that placed something moves
+/// them. Asked as the app asks (a snapshot every few tens of milliseconds) while one pull places files round after round
+/// (each download held a moment at its end, each round a moment before it places, as on a slow disk), the count takes
+/// several values between none and all. (Files too big to share a batch of downloads, so they end one by one.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_folders_counts_move_while_a_pull_places_files_not_only_at_its_end() {
+    let n = 8usize;
+    let (a, b) = (device("Alpha").await, device("Beta").await);
+    let (fa, fb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let each = seedwell_sync::lazy::BATCH_BYTES / 2 + (1 << 20);
+    for i in 0..n {
+        // Bytes of its own throughout (none found in another file instead of fetched).
+        let mut x = (i as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let body: Vec<u8> = (0..each)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
+            .collect();
+        std::fs::write(fa.path().join(format!("f{i:03}.bin")), body).unwrap();
+    }
+    let st = a.h.add_folder(fa.path().to_path_buf()).await.unwrap();
+    let id: FolderId = st.id.parse().unwrap();
+    until(60, "A has scanned", || a.h.snapshot().folders.iter().any(|f| f.files as usize >= n)).await;
+    let key = a.h.create_invite(&id, Role::ReadWrite, 1, 1).unwrap().link;
+    let dest = fb.path().join("Shared");
+    b.h.join_folder(&key, dest.clone()).await.unwrap();
+    // Downloads end one after another; a round that places one waits first, so the next has more to place and the
+    // pull goes on, round after round, while they come.
+    b.h.test_job_hold(Duration::from_millis(20));
+    b.h.test_place_wait(Duration::from_millis(50));
+    b.h.add_address(&id, addr(&a)).unwrap();
+    let mut seen = std::collections::BTreeSet::new();
+    let end = Instant::now() + Duration::from_secs(120);
+    loop {
+        let f = b.h.snapshot().folders.into_iter().next().unwrap();
+        if f.files as usize >= n && f.need_files == 0 {
+            break;
+        }
+        if f.files > 0 {
+            seen.insert(f.files);
+            assert!(f.files as usize + f.need_files as usize <= n + 1, "{} here and {} still needed of {n}", f.files, f.need_files);
+        }
+        assert!(Instant::now() < end, "B never had every file: {f:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(seen.len() >= 3, "the files count moved only {} times on the way to {n}: {seen:?}", seen.len());
+    a.h.shutdown().await;
+    b.h.shutdown().await;
+}
+
+/// Bytes of their own throughout (none found in another file instead of fetched).
+fn own_bytes(n: usize, seed: u64) -> Vec<u8> {
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    (0..n)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        })
+        .collect()
+}
+
+/// The failure: a `.seedwellignore` changes on another device while this one's lane of downloads is busy (a film, many
+/// files queued behind it), and its job waits its turn at the back of the lane; meanwhile every round ends at the ignore
+/// file (it goes first, and nothing is placed while it comes), so nothing is placed, and no new need is noted, until the
+/// lane reaches it: hours behind a big folder. Its job runs at once, alone, so it arrives while the lane is still busy,
+/// and the files behind it are placed after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_ignore_file_that_changes_while_the_lane_is_busy_does_not_wait_behind_it() {
+    let n = 4usize;
+    let (a, b) = (device("Alpha").await, device("Beta").await);
+    let (fa, fb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let each = (seedwell_sync::lazy::BATCH_BYTES / 2 + (1 << 20)) as usize;
+    for i in 0..n {
+        std::fs::write(fa.path().join(format!("film{i}.bin")), own_bytes(each, i as u64 + 1)).unwrap();
+    }
+    let st = a.h.add_folder(fa.path().to_path_buf()).await.unwrap();
+    let id: FolderId = st.id.parse().unwrap();
+    until(60, "A has scanned", || a.h.snapshot().folders.iter().any(|f| f.files as usize >= n)).await;
+    let key = a.h.create_invite(&id, Role::ReadWrite, 1, 1).unwrap().link;
+    let dest = fb.path().join("Shared");
+    b.h.join_folder(&key, dest.clone()).await.unwrap();
+    // Each film its own batch, each batch's end held 3 s: the lane is busy for 12 s and more.
+    b.h.test_job_hold(Duration::from_secs(3));
+    b.h.add_address(&id, addr(&a)).unwrap();
+    until(30, "B knows the films", || b.h.snapshot().folders.iter().any(|f| f.need_files as usize >= n)).await;
+    std::fs::write(fa.path().join(".seedwellignore"), "*.log\n").unwrap();
+    let films = |d: &std::path::Path| (0..n).filter(|i| read(&d.join(format!("film{i}.bin"))).is_some_and(|b| b.len() == each)).count();
+    let end = Instant::now() + Duration::from_secs(60);
+    let at = loop {
+        if read(&dest.join(".seedwellignore")).as_deref() == Some(b"*.log\n") {
+            break films(&dest);
+        }
+        assert!(Instant::now() < end, "the ignore file never came");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert!(at < n, "the ignore file came only after the lane had brought every film ({at} of {n}): it waited behind them");
+    until(60, "B has every film after it", || films(&dest) == n).await;
+    a.h.shutdown().await;
+    b.h.shutdown().await;
+}
+
 /// Joining into a folder that has files already (left from an earlier join, say): nothing of it is lost. A file the
 /// folder has too, with other contents, ends as both versions; a file only it has is shared; the same file stays one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -691,6 +799,131 @@ async fn a_pull_never_waits_for_answers_held_up_behind_the_index_it_holds_up() {
     b.h.test_fetch_wait(Duration::ZERO);
     // Well within the minute a request waits for its answer at most: nothing waited for one that could not come.
     until(30, "B has all of A's files", || (0..=12).all(|i| dest.join(format!("x{i:02}.txt")).exists())).await;
+    a.h.shutdown().await;
+    b.h.shutdown().await;
+}
+
+/// Two devices with 20 files (`d0/f0` … in four directories of five); A then deletes three of the directories (15 files,
+/// 75 %) and scans: the deletes are held. Returns the devices, the folder, A's and B's places and their temp dirs.
+async fn mass_deleted() -> (Device, Device, FolderId, std::path::PathBuf, std::path::PathBuf, [tempfile::TempDir; 2]) {
+    let (a, b) = (device("Alpha").await, device("Beta").await);
+    let (fa, fb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    for i in 0..20 {
+        std::fs::create_dir_all(fa.path().join(format!("d{}", i / 5))).unwrap();
+        std::fs::write(fa.path().join(format!("d{}/f{i}", i / 5)), format!("file {i}")).unwrap();
+    }
+    let id: FolderId = a.h.add_folder(fa.path().to_path_buf()).await.unwrap().id.parse().unwrap();
+    let key = a.h.create_invite(&id, Role::ReadWrite, 1, 1).unwrap().link;
+    let dest = fb.path().join("Shared");
+    b.h.join_folder(&key, dest.clone()).await.unwrap();
+    b.h.add_address(&id, addr(&a)).unwrap();
+    until(30, "B has A's 20 files", || (0..20).all(|i| dest.join(format!("d{}/f{i}", i / 5)).exists())).await;
+    until(20, "both up to date", || {
+        a.h.snapshot().folders[0].state == FolderState::UpToDate && b.h.snapshot().folders[0].state == FolderState::UpToDate
+    })
+    .await;
+    for d in 0..3 {
+        std::fs::remove_dir_all(fa.path().join(format!("d{d}"))).unwrap();
+    }
+    // (A scan now, not after the watcher's ten seconds of holding removes back.)
+    a.h.rescan(&id).unwrap();
+    until(20, "A holds the deletes", || {
+        let f = &a.h.snapshot().folders[0];
+        f.deletes_held == Some(seedwell_sync_net::status::DeletesHeld { files: 15, of: 20 }) && f.state == FolderState::DeletesHeld
+    })
+    .await;
+    let pa = fa.path().to_path_buf();
+    (a, b, id, pa, dest, [fa, fb])
+}
+
+/// While A waits for its user, B must keep all 15 files (nothing announced), A must not get them back (with
+/// `edit_held`, B's edit of one of them comes to nothing on A), and the rest syncs both ways.
+async fn while_held(a: &Device, pa: &Path, dest: &Path, edit_held: bool) {
+    if edit_held {
+        std::fs::write(dest.join("d0/f0"), b"B's edit").unwrap();
+    }
+    std::fs::write(dest.join("from-b.txt"), b"from B").unwrap();
+    std::fs::write(pa.join("from-a.txt"), b"from A").unwrap();
+    until(30, "the other changes cross", || read(&pa.join("from-b.txt")).is_some() && read(&dest.join("from-a.txt")).is_some()).await;
+    // B's edit has reached A by now (it went out before from-b.txt): A did not take it.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!pa.join("d0").join("f0").exists(), "a held delete came back");
+    assert!((0..15).all(|i| dest.join(format!("d{}/f{i}", i / 5)).exists()), "B lost a file A only deleted");
+    assert_eq!(a.h.snapshot().folders[0].state, FolderState::DeletesHeld);
+}
+
+/// The failure: Delete Everywhere leaving the files on the other device, or a delete that reached it before the
+/// answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn held_deletes_delete_everywhere_reaches_the_other_device() {
+    let (a, b, id, pa, dest, _dirs) = mass_deleted().await;
+    while_held(&a, &pa, &dest, false).await;
+    assert_eq!(a.h.confirm_deletes(&id).await.unwrap(), 15);
+    until(30, "B's copies of the deleted files are gone", || (0..15).all(|i| !dest.join(format!("d{}/f{i}", i / 5)).exists())).await;
+    assert!((15..20).all(|i| dest.join(format!("d3/f{i}")).exists()), "only what A deleted");
+    until(20, "both up to date, nothing held", || {
+        let (fa, fb) = (&a.h.snapshot().folders[0], &b.h.snapshot().folders[0]);
+        fa.deletes_held.is_none() && fa.state == FolderState::UpToDate && fb.state == FolderState::UpToDate
+    })
+    .await;
+    assert!(a.h.confirm_deletes(&id).await.is_err(), "nothing left to answer");
+    a.h.shutdown().await;
+    b.h.shutdown().await;
+}
+
+/// The failure: Restore Files deleting anything on the other device, or leaving the files away here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn held_deletes_restore_files_brings_them_back() {
+    let (a, b, id, pa, dest, _dirs) = mass_deleted().await;
+    while_held(&a, &pa, &dest, true).await;
+    assert_eq!(a.h.restore_deleted(&id).await.unwrap(), seedwell_sync_net::status::Restored { fetching: 15, only_here: 0 });
+    until(30, "A has every file again, B's edit included", || {
+        read(&pa.join("d0/f0")).as_deref() == Some(b"B's edit") && (1..15).all(|i| read(&pa.join(format!("d{}/f{i}", i / 5))) == Some(format!("file {i}").into_bytes()))
+    })
+    .await;
+    until(20, "both up to date", || {
+        let (fa, fb) = (&a.h.snapshot().folders[0], &b.h.snapshot().folders[0]);
+        fa.deletes_held.is_none() && fa.state == FolderState::UpToDate && fb.state == FolderState::UpToDate
+    })
+    .await;
+    assert!((0..20).all(|i| dest.join(format!("d{}/f{i}", i / 5)).exists()), "nothing deleted on B");
+    a.h.shutdown().await;
+    b.h.shutdown().await;
+}
+
+/// The failure: Stop Syncing a folder whose deletes are held sending them on its way out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn held_deletes_stop_syncing_leaves_the_other_device_its_files() {
+    let (a, b, id, pa, dest, _dirs) = mass_deleted().await;
+    a.h.remove_folder(&id).await.unwrap();
+    std::fs::write(dest.join("after.txt"), b"B goes on").unwrap();
+    b.h.rescan(&id).unwrap();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!((0..20).all(|i| dest.join(format!("d{}/f{i}", i / 5)).exists()), "B keeps every file");
+    assert!(!pa.join("after.txt").exists(), "A syncs it no more");
+    assert!(a.h.snapshot().folders.is_empty());
+    a.h.shutdown().await;
+    b.h.shutdown().await;
+}
+
+/// The failure: a hold that other devices' deletes released (B deleted the same files and chose Delete Everywhere)
+/// still showing here, the folder stuck in DeletesHeld and every answer refused with "no deletes are held": the
+/// folder's status was only written when it decided over its own deletes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn held_deletes_another_device_also_made_end_the_hold_here() {
+    let (a, b, id, _pa, dest, _dirs) = mass_deleted().await;
+    for d in 0..3 {
+        std::fs::remove_dir_all(dest.join(format!("d{d}"))).unwrap();
+    }
+    b.h.rescan(&id).unwrap();
+    until(20, "B holds the same deletes", || b.h.snapshot().folders[0].deletes_held.is_some()).await;
+    assert_eq!(b.h.confirm_deletes(&id).await.unwrap(), 15);
+    until(30, "A takes B's deletes and holds nothing", || {
+        let f = &a.h.snapshot().folders[0];
+        f.deletes_held.is_none() && f.state != FolderState::DeletesHeld
+    })
+    .await;
+    assert!(a.h.confirm_deletes(&id).await.is_err(), "nothing left to answer");
     a.h.shutdown().await;
     b.h.shutdown().await;
 }

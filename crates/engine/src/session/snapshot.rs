@@ -85,6 +85,7 @@ impl Session {
             title: c.title.as_deref().map(str::to_owned).unwrap_or_default(),
             seeded_secs: c.seeded_secs(unix_secs()),
             seed_goal_user: c.has2(G_GOAL_USER),
+            priority_user: c.has2(G_PRIO_USER),
             pending: self.pending_status(&c.id),
             tracker_error: terr.map(|t| t.reason.to_string()),
             tracker_halted: terr.is_some_and(|t| t.permanent),
@@ -130,7 +131,7 @@ impl Session {
             linked_rule: profile.and_then(|p| pol.profiles.get(p)).and_then(|p| p.rule.clone()),
         };
         let forced = ColdTorrent::opt(c.rule).and_then(|i| self.ids.get(i));
-        crate::policy::resolve(&pol.rules, &m, forced, c.private(), c.category().unwrap_or(seedwell_classify::Category::Other), pol.private_min_seed, pol.idle).rule
+        crate::policy::rule_of(&pol.rules, &m, forced, c.private(), c.category().unwrap_or(seedwell_classify::Category::Other))
     }
 
     /// Sums over the table: no rows, no strings.

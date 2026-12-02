@@ -218,6 +218,9 @@ impl Calls {
         self.time("sync_nav_pane", |c| c.sync_nav_pane());
         self.time("agents_awake", |c| c.agents_awake());
         self.time("listen_port", |c| c.listen_port());
+        // Settings › Rules on the host's UI thread: the preview of the entry shown and every entry's count.
+        self.time("rule_preview", |c| c.rule_preview(c.rules_load(), "*".into()));
+        self.time("rule_counts", |c| c.rule_counts(c.rules_load()));
         // The Add Folder dialog as it opens and is drawn, and its link's places read apart.
         let add = self.time("sync_add_form", |c| c.sync_add_form(None));
         self.time("sync_add_window", |c| c.sync_add_window(add, crate::host::host_features_all()));
@@ -278,15 +281,19 @@ impl Calls {
         }
     }
 
+    /// No call waited: none took longer than [`BOUND`] plus how late this machine runs a thread now (a starved test
+    /// thread ran the pure `chat_page_model` in 252 ms while timers fired 150 ms late, at utility priority with the
+    /// Mac swapping), and never more than a little under [`SLOW_SAVE`], so a call that waited for a save still fails.
     fn assert_quick(&self, what: &str) {
         assert!(self.rounds >= 5, "{what}: only {} rounds", self.rounds);
-        let slow: Vec<_> = self.slowest.iter().filter(|(_, d)| **d > BOUND).collect();
+        let late = timer_lateness();
+        let bound = (BOUND + late).min(SLOW_SAVE - Duration::from_millis(50));
+        let slow: Vec<_> = self.slowest.iter().filter(|(_, d)| **d > bound).collect();
         assert!(
             slow.is_empty(),
-            "{what}: calls of the app's main thread waited: {slow:?} ({:?}; all: {:?}; a plain 40 ms timer fires up to {:?} late here)",
+            "{what}: calls of the app's main thread waited: {slow:?} ({:?}; all: {:?}; a plain 40 ms timer fires up to {late:?} late here)",
             self.waits,
             self.slowest,
-            timer_lateness()
         );
     }
 }
@@ -629,6 +636,56 @@ fn the_notifier_the_menus_and_the_pages_never_wait_for_a_busy_engine() {
     core.shutdown(5);
 }
 
+/// Start on a held torrent that could never fit, every file ticked (the starting notifier's and the chooser's Start)
+/// answers the host's UI thread at once (its first poll, which is what the host waits for) and then says why, in the
+/// engine's words, instead of starting; the torrent stays held. Fails when Start holds up the UI thread, starts a
+/// download that cannot fit, or comes back without the reason.
+#[test]
+fn start_on_a_torrent_that_could_never_fit_answers_at_once_and_says_why() {
+    let (core, work, _tmp) = real_core();
+    // Room for 10 kB beyond the 1 GB kept free; the torrent is 40 kB.
+    core.backend.test_free_space(Some(seedwell_engine::space::RESERVE + 10_000));
+    let id = core.add_source(torrent_file(&work, "Sintel.2010.1080p.BluRay.x264-GRP.mkv", 5)).unwrap();
+    let held = |core: &Core| {
+        let s = core.snapshot();
+        s.downloading.iter().chain(&s.queued).find(|r| r.id == id).map(|r| (r.awaiting_choice, r.pending.is_some()))
+    };
+    let end = Instant::now() + Duration::from_secs(10);
+    let (awaiting, pending) = loop {
+        if let Some(h) = held(&core).filter(|h| h.0 || h.1) {
+            break h;
+        }
+        assert!(Instant::now() < end, "the add was not held");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    if pending && !awaiting {
+        // A countdown: Choose Files makes it a choice.
+        assert!(core.pending_choose(id.clone()).unwrap());
+    }
+    let choices = Choices::new(core.clone());
+    let c = wait(choices.clone().load_async(id.clone(), false)).expect("the chooser");
+    c.select_all(true);
+    for (name, mut f) in [
+        ("Choices.confirm", Box::pin(choices.clone().confirm_async(id.clone())) as std::pin::Pin<Box<dyn Future<Output = Result<(), CoreError>> + Send>>),
+        ("Starting.confirm", Box::pin(Starting::new(core.clone(), choices.clone()).confirm_async(id.clone()))),
+    ] {
+        let (took, first) = first_poll(f.as_mut());
+        assert!(took < BOUND, "{name} held up the UI thread for {took:?}");
+        let r = match first {
+            std::task::Poll::Ready(r) => r,
+            std::task::Poll::Pending => wait(f),
+        };
+        let e = r.expect_err("a choice that could never fit is refused").to_string();
+        assert!(e.contains("Not enough space:") && e.contains("still to download"), "{name}: {e}");
+        assert_eq!(held(&core), Some((true, false)), "{name}: still held for a choice");
+        // The chooser is shown again: tick everything once more for the next Start.
+        if let Some(c) = choices.chooser(id.clone(), false) {
+            c.select_all(true);
+        }
+    }
+    core.shutdown(5);
+}
+
 #[test]
 fn the_users_commands_return_at_once_and_reach_a_busy_engine_in_order() {
     let (core, work, _tmp) = real_core();
@@ -905,5 +962,61 @@ fn the_add_and_edit_dialogs_never_look_at_the_disk_so_a_drive_that_does_not_answ
     );
     let w = core.sync_add_window(sync_add_set_places(opening, gone), mac);
     assert_eq!(w.location_picker.start, None, "the default location's folder is not there: the system's choice");
+    core.shutdown(5);
+}
+
+/// Hears the core's `on_space_low`.
+#[derive(Default)]
+struct SpaceHeard(std::sync::Mutex<Vec<(String, u64, u32)>>);
+impl CoreListener for SpaceHeard {
+    fn on_transfer_finished(&self, _: TransferRow) {}
+    fn on_error(&self, _: Option<String>, _: String) {}
+    fn on_goal_reached(&self, _: TransferRow) {}
+    fn on_needs_choice(&self, _: TransferRow) {}
+    fn on_auto_added(&self, _: AutoAdded) {}
+    fn on_duplicate(&self, _: String, _: String, _: u32) {}
+    fn on_space_low(&self, volume: String, free: u64, waiting: u32) {
+        self.0.lock().unwrap().push((volume, free, waiting));
+    }
+    fn on_add_request(&self, _: AddRequestInfo) {}
+    fn on_agent_activity(&self, _: AgentActivity) {}
+    fn on_settings_changed(&self, _: String, _: Vec<String>, _: Vec<String>) {}
+    fn on_settings_rejected(&self, _: String, _: String) {}
+    fn on_locations_changed(&self, _: u32, _: u64) {}
+    fn on_attention_changed(&self) {}
+    fn on_pending_changed(&self) {}
+}
+
+/// A download that stops because the disk ran down to the reserve reaches the host's listener (`on_space_low`) once,
+/// and the notifier turns it into the engine's notice that opens Downloads: the path the app and the Windows app post
+/// from. Fails when the engine's event is not forwarded to the listener, or comes out as another notice.
+#[test]
+fn a_download_stopped_for_room_reaches_the_listener_and_becomes_a_notice() {
+    let (core, work, _tmp) = real_core();
+    let heard = Arc::new(SpaceHeard::default());
+    core.set_listener(heard.clone());
+    let id = core.add_source(torrent_file(&work, "Sintel.2010.1080p.BluRay.x264-GRP.mkv", 6)).unwrap();
+    core.pending_start_now(id.clone()).unwrap();
+    // It runs (checked and admitted: nothing is on disk, so it fits), then the disk runs down to the reserve.
+    let end = Instant::now() + Duration::from_secs(20);
+    while !core.snapshot().downloading.iter().any(|r| r.id == id && r.state == TransferState::Downloading) {
+        assert!(Instant::now() < end, "the download did not start");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    core.backend.test_free_space(Some(seedwell_engine::space::RESERVE));
+    // The engine looks every 5 s.
+    let end = Instant::now() + Duration::from_secs(30);
+    while heard.0.lock().unwrap().is_empty() {
+        assert!(Instant::now() < end, "the listener was not told");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let (volume, free, waiting) = heard.0.lock().unwrap()[0].clone();
+    assert_eq!((free, waiting), (seedwell_engine::space::RESERVE, 1));
+    let NoticeOutcome::Post { notice } = Notices::new(core.clone()).event(NoticeEvent::SpaceLow { volume, free, waiting }) else {
+        panic!("a notice")
+    };
+    assert_eq!((notice.kind, notice.title.as_str()), (NoticeKind::SpaceLow, "Downloads paused: disk almost full"));
+    assert!(notice.body.starts_with("1 download waits for room on "), "{}", notice.body);
+    assert_eq!(notice.route, NoticeRoute::Place { place: LibraryPlace::Downloads });
     core.shutdown(5);
 }

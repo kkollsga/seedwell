@@ -69,6 +69,18 @@ pub enum SyncState {
     /// `.seedwell` is gone: an unmounted disk or a deleted folder. Nothing is deleted anywhere.
     Missing,
     Error,
+    /// Waiting for the user: more than 60 % of its files were deleted on this computer at once, and those deletes are
+    /// held (`SyncFolder::deletes_held`; SPEC §7G.2, *Mass deletes*). Everything else still syncs.
+    DeletesHeld,
+}
+
+/// Deletes held for the user (SPEC §7G.2, *Mass deletes*): `files` of the folder's `of` files were deleted on this
+/// computer at once. None goes to another device until the user chooses on the folder's page: Delete Everywhere
+/// (`Core::sync_delete_everywhere`), Restore Files (`Core::sync_restore_files`) or Stop Syncing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct SyncDeletesHeld {
+    pub files: u64,
+    pub of: u64,
 }
 
 /// A path that cannot be synced, and why.
@@ -152,6 +164,10 @@ pub struct SyncFolder {
     /// Folder Sync line (`sync_summary`): a host draws those and needs nothing more.
     #[uniffi(default = None)]
     pub eta_secs: Option<u64>,
+    /// Deletes held for the user ([`SyncDeletesHeld`]): the folder's page asks what to do (`SyncFolderPage::deletes`),
+    /// and its grey line says it waits.
+    #[uniffi(default = None)]
+    pub deletes_held: Option<SyncDeletesHeld>,
 }
 
 /// What a scan does now.
@@ -644,6 +660,16 @@ pub trait SyncBackend: Send + Sync {
     fn conflicts(&self, id: &str) -> Vec<SyncConflict>;
     fn activity(&self, id: &str) -> SyncActivity;
     fn resolve(&self, id: &str, copy: &str, keep: SyncKeep) -> Result<(), CoreError>;
+    /// Delete Everywhere for the deletes held in a folder: how many were recorded.
+    fn confirm_deletes(&self, id: &str) -> Result<u64, CoreError>;
+    /// Restore Files for the deletes held in a folder: how many files are downloaded again.
+    /// Restore Files for the deletes held in a folder: (files downloaded again, files only this computer had, which
+    /// cannot come back).
+    fn restore_deleted(&self, id: &str) -> Result<(u64, u64), CoreError>;
+    /// Tests: the mock's folder `id` holds `files` of `of` deletes, as the service says when most of a folder was
+    /// deleted here, `only_here` of them on this computer only.
+    #[cfg(test)]
+    fn mock_hold_deletes(&self, _id: &str, _files: u64, _of: u64, _only_here: u64) {}
     fn set_lan_only(&self, id: &str, lan_only: bool) -> Result<(), CoreError>;
     fn settings(&self) -> SyncSettings;
     fn set_settings(&self, s: &SyncSettings) -> Result<(), CoreError>;
@@ -737,6 +763,10 @@ pub trait SyncBackend: Send + Sync {
         Err(ondemand::not_on_demand())
     }
     fn od_modify(&self, _id: &str, _item: &str, _parent: Option<&str>, _name: Option<&str>, _contents: Option<&str>, _base: Option<&str>) -> Result<ondemand::SyncItem, ondemand::OdError> {
+        Err(ondemand::not_on_demand())
+    }
+    /// A new link `name` in `parent`, pointing at `target`: a full folder's only (the Mac's hub), made at its place.
+    fn od_create_link(&self, _id: &str, _parent: &str, _name: &str, _target: &str) -> Result<ondemand::SyncItem, ondemand::OdError> {
         Err(ondemand::not_on_demand())
     }
     /// A delete of what the host saw: `seen` is the folder's version then (`od_newest_below`).
@@ -940,6 +970,7 @@ fn state_of(s: &FolderState) -> SyncState {
         FolderState::Paused => SyncState::Paused,
         FolderState::Missing => SyncState::Missing,
         FolderState::Error => SyncState::Error,
+        FolderState::DeletesHeld => SyncState::DeletesHeld,
     }
 }
 
@@ -977,6 +1008,7 @@ fn folder_of(f: &FolderStatus) -> SyncFolder {
         removes_everywhere: false,
         scan: f.scan.as_ref().map(scan_of),
         eta_secs: f.eta_secs,
+        deletes_held: f.deletes_held.map(|h| SyncDeletesHeld { files: h.files, of: h.of }),
     }
 }
 
@@ -1320,6 +1352,9 @@ impl SyncBackend for RealSync {
     }
     fn od_modify(&self, id: &str, item: &str, parent: Option<&str>, name: Option<&str>, contents: Option<&str>, base: Option<&str>) -> Result<ondemand::SyncItem, ondemand::OdError> {
         RealSync::od_modify(self, id, item, parent, name, contents, base)
+    }
+    fn od_create_link(&self, id: &str, parent: &str, name: &str, target: &str) -> Result<ondemand::SyncItem, ondemand::OdError> {
+        RealSync::od_create_link(self, id, parent, name, target)
     }
     fn od_delete(&self, id: &str, item: &str, seen: Option<seedwell_sync_net::DeleteSeen>) -> Result<ondemand::SyncDeleted, ondemand::OdError> {
         RealSync::od_delete(self, id, item, seen)
@@ -1750,6 +1785,19 @@ impl SyncBackend for RealSync {
         self.rt.block_on(h.resolve_conflict(&fid, copy, keep)).map_err(sync_err)
     }
 
+    fn confirm_deletes(&self, id: &str) -> Result<u64, CoreError> {
+        let h = self.handle()?;
+        let fid = folder_id(id)?;
+        self.rt.block_on(h.confirm_deletes(&fid)).map_err(sync_err)
+    }
+
+    fn restore_deleted(&self, id: &str) -> Result<(u64, u64), CoreError> {
+        let h = self.handle()?;
+        let fid = folder_id(id)?;
+        let r = self.rt.block_on(h.restore_deleted(&fid)).map_err(sync_err)?;
+        Ok((r.fetching, r.only_here))
+    }
+
     fn set_lan_only(&self, id: &str, lan_only: bool) -> Result<(), CoreError> {
         let h = self.handle()?;
         h.set_lan_only(&folder_id(id)?, lan_only).map_err(sync_err)
@@ -1971,6 +2019,12 @@ impl SyncBackend for NoSync {
     fn resolve(&self, _: &str, _: &str, _: SyncKeep) -> Result<(), CoreError> {
         Err(gone())
     }
+    fn confirm_deletes(&self, _: &str) -> Result<u64, CoreError> {
+        Err(gone())
+    }
+    fn restore_deleted(&self, _: &str) -> Result<(u64, u64), CoreError> {
+        Err(gone())
+    }
     fn set_lan_only(&self, _: &str, _: bool) -> Result<(), CoreError> {
         Err(gone())
     }
@@ -2044,6 +2098,8 @@ struct MockState {
     read_only: std::collections::BTreeSet<String>,
     /// The sidebar's groups of channels, in order.
     groups: Vec<SyncChatGroup>,
+    /// Restore Files: how many of the held files only this computer has (by folder id).
+    only_here: std::collections::BTreeMap<String, u64>,
 }
 
 /// A few fake folders in every state the UI draws, for design work and the snapshot renderer. Nothing on
@@ -2173,6 +2229,7 @@ impl MockSync {
             removes_everywhere: false,
             scan: None,
             eta_secs: None,
+            deletes_held: None,
         };
         let mut photos = mk(1, "Photos", SyncAccess::ReadWrite, SyncState::UpToDate, 4, 3);
         photos.role = SyncRole::Owner;
@@ -2264,7 +2321,7 @@ impl MockSync {
             ],
             read: 2,
         }];
-        let state = MockState { folders, channels, directs, direct_agents: SyncAgentAccess::Off, settings: Self::default_settings(), next: 20, read_only: Default::default(), groups: Vec::new() };
+        let state = MockState { folders, channels, directs, direct_agents: SyncAgentAccess::Off, settings: Self::default_settings(), next: 20, read_only: Default::default(), groups: Vec::new(), only_here: Default::default() };
         Arc::new(MockSync { state: Mutex::new(state), started: Instant::now(), od: Mutex::new(std::collections::BTreeMap::new()) })
     }
 
@@ -2487,6 +2544,7 @@ impl MockSync {
             removes_everywhere: false,
             scan: None,
             eta_secs: None,
+            deletes_held: None,
         };
         let members = mock_members(if joining { SyncRole::ReadOnly } else { role }, &[], None);
         s.folders.push(MockFolder { n, f: f.clone(), members, invites: Vec::new(), chat: None });
@@ -3238,6 +3296,33 @@ impl SyncBackend for MockSync {
         self.with(id, |m| m.f.conflicts = m.f.conflicts.saturating_sub(1))
     }
 
+    fn confirm_deletes(&self, id: &str) -> Result<u64, CoreError> {
+        self.with(id, |m| {
+            let h = m.f.deletes_held.take().ok_or_else(|| failed("No deletes are held in this folder"))?;
+            m.f.files = m.f.files.saturating_sub(h.files);
+            m.f.state = SyncState::UpToDate;
+            Ok(h.files)
+        })?
+    }
+
+    fn restore_deleted(&self, id: &str) -> Result<(u64, u64), CoreError> {
+        let only_here = lock(&self.state).only_here.remove(id).unwrap_or(0);
+        self.with(id, |m| {
+            let h = m.f.deletes_held.take().ok_or_else(|| failed("No deletes are held in this folder"))?;
+            m.f.state = SyncState::UpToDate;
+            Ok((h.files - only_here, only_here))
+        })?
+    }
+
+    #[cfg(test)]
+    fn mock_hold_deletes(&self, id: &str, files: u64, of: u64, only_here: u64) {
+        lock(&self.state).only_here.insert(id.to_string(), only_here);
+        let _ = self.with(id, |m| {
+            m.f.deletes_held = Some(SyncDeletesHeld { files, of });
+            m.f.state = SyncState::DeletesHeld;
+        });
+    }
+
     fn activity(&self, id: &str) -> SyncActivity {
         let s = lock(&self.state);
         let Some(m) = s.folders.iter().find(|m| m.f.id == id) else { return SyncActivity::default() };
@@ -3452,6 +3537,26 @@ impl Core {
     /// kept goes to the folder's archive.
     pub fn sync_resolve_conflict(&self, id: String, copy: String, keep: SyncKeep) -> Result<(), CoreError> {
         self.backend.sync().resolve(&id, &copy, keep)
+    }
+
+    /// Delete Everywhere for the deletes held in a folder (SPEC §7G.2, *Mass deletes*; its page's
+    /// `SyncPageCommand::DeleteEverywhere`): they are recorded and go to every device. Returns how many. Refused (an
+    /// error the host shows, `sync_deletes_failed`) when nothing is held there any more (answered on another of the
+    /// user's screens, or by an agent). Records every held delete before it returns, holding the folder's index while
+    /// it does (about a second for 10 000 files on an SSD): the hosts await its `async` form, which runs it apart from
+    /// their UI thread. The answer is kept before anything is recorded, so a quit or crash meanwhile finishes it at the
+    /// next start.
+    pub fn sync_delete_everywhere(&self, id: String) -> Result<u64, CoreError> {
+        self.backend.sync().confirm_deletes(&id)
+    }
+
+    /// Restore Files for the deletes held in a folder (`SyncPageCommand::RestoreFiles`): this computer downloads them
+    /// again from the devices that have them; nothing changes on those. Files only this computer had cannot come back
+    /// (they were recorded deleted): then the alert the host shows, in the core's words (`Some`). Refused, and to be
+    /// called, as [`Self::sync_delete_everywhere`].
+    pub fn sync_restore_files(&self, id: String) -> Result<Option<crate::sync_text::SyncAlert>, CoreError> {
+        let (fetching, only_here) = self.backend.sync().restore_deleted(&id)?;
+        Ok(crate::sync_text::sync_restore_alert(fetching, only_here))
     }
 
     /// Only sync a folder with devices on the local network (or with every device again).
@@ -3685,6 +3790,68 @@ mod tests {
         assert_eq!(c.len(), 1);
         assert!(c[0].path.contains("(conflict, "));
         assert!(core.sync_conflicts(s.folders[0].id.clone()).is_empty());
+    }
+
+    /// The failures: a folder whose deletes are held looking like any other to the host (no box, no words, no
+    /// notification), an answer that leaves the hold in place, a Restore Files that quietly lets go of files only this
+    /// computer had, or a second answer (from another window, an agent) doing anything but saying it was refused. Walks it as the Mac and Windows hosts do: the snapshot, the folder's
+    /// line and badge, its page's box and buttons, the poll that posts notifications, then each answer by its command.
+    #[test]
+    fn held_deletes_from_the_snapshot_to_each_answer() {
+        use crate::sync_page::{SyncPageCommand, SyncPageInput, sync_page_model};
+        let (core, _d) = mock_core();
+        let page_of = |core: &Core, id: &str| {
+            let input = SyncPageInput {
+                snapshot: core.sync_snapshot(),
+                selected: Some(id.to_string()),
+                members: Vec::new(),
+                conflicts: Vec::new(),
+                channels: Vec::new(),
+                on_demand_off: false,
+                now_unix_s: now_s(),
+            };
+            sync_page_model(input, crate::sync_menu::SyncRemoval::new(), Arc::new(crate::library::tests::Clock), crate::host::host_windows_all(), Vec::new()).page.unwrap()
+        };
+        let mut told = std::collections::HashSet::new();
+        for (answer, want) in [(SyncPageCommand::DeleteEverywhere, 1234), (SyncPageCommand::RestoreFiles, 1234)] {
+            let id = core.sync_snapshot().folders.iter().find(|f| f.name == "Photos").unwrap().id.clone();
+            core.backend.sync().mock_hold_deletes(&id, 1234, 1800, 3);
+            let f = core.sync_snapshot().folders.into_iter().find(|f| f.id == id).unwrap();
+            assert_eq!(f.state, SyncState::DeletesHeld);
+            assert_eq!(crate::sync_text::sync_folder_subtitle(f.clone()), "Waiting for you: 1234 of 1800 files deleted here");
+            assert_eq!(crate::sync_text::sync_folder_badge(f.clone()), crate::sync_text::SyncBadge::Attention);
+            let page = page_of(&core, &id);
+            let b = page.deletes.expect("the page asks");
+            assert!(b.text.contains("nothing is deleted anywhere else"), "{}", b.text);
+            let cmds: Vec<SyncPageCommand> = b.buttons.iter().map(|b| b.command.clone()).collect();
+            assert_eq!(cmds, [SyncPageCommand::AskRemove, SyncPageCommand::DeleteEverywhere, SyncPageCommand::RestoreFiles]);
+            let titles: Vec<&str> = b.buttons.iter().map(|b| b.title.as_str()).collect();
+            assert_eq!(titles, ["Stop Syncing…", "Delete Everywhere…", "Restore Files"]);
+            assert!(b.buttons[1].question.as_ref().is_some_and(|q| q.destructive && q.title == "Delete 1234 files everywhere?"), "asks first");
+            // The poll posts it once, then not again while it waits.
+            let snap = core.sync_snapshot();
+            let posted = crate::notify::held_step(&mut told, &snap.folders);
+            assert_eq!(posted.len(), 1);
+            assert!(posted[0].title.contains("Photos") && posted[0].click == "folder-sync", "{:?}", posted[0]);
+            assert!(crate::notify::held_step(&mut told, &snap.folders).is_empty());
+            // The answer, as the page's command runs it. Restore Files says which files cannot come back.
+            match answer {
+                SyncPageCommand::DeleteEverywhere => assert_eq!(core.sync_delete_everywhere(id.clone()).unwrap(), want),
+                _ => {
+                    let alert = core.sync_restore_files(id.clone()).unwrap().expect("the user is told");
+                    assert_eq!(alert.title, "3 files can't come back");
+                    assert!(alert.text.contains("Downloading 1231 files again"), "{}", alert.text);
+                    assert!(alert.text.contains("3 files only this") && alert.text.contains("they may be in the Trash"), "{}", alert.text);
+                }
+            }
+            assert!(page_of(&core, &id).deletes.is_none(), "answered: the box goes");
+            assert!(core.sync_snapshot().folders.iter().all(|f| f.deletes_held.is_none()));
+            assert!(crate::notify::held_step(&mut told, &core.sync_snapshot().folders).is_empty());
+            // A second answer is refused, in an alert's words.
+            let e = core.sync_delete_everywhere(id.clone()).unwrap_err();
+            let alert = crate::sync_text::sync_deletes_failed("Photos".into(), e.to_string());
+            assert_eq!(alert.title, "Couldn't change the deleted files in “Photos”");
+        }
     }
 
     /// The mock gives both hosts' renders a members panel to draw: roles of every kind, an owner's role menus, each

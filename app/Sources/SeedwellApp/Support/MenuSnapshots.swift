@@ -80,8 +80,7 @@ extension SnapshotRenderer {
         UIAction.mark("render \(name)")
         guard let rep = await MenuPicture.image(panels: panels, caption: caption, appearance: NSAppearance(named: dark ? .darkAqua : .aqua),
                                                 prepare: prepare),
-              let png = rep.representation(using: .png, properties: [:]) else { return }
-        try? png.write(to: URL(fileURLWithPath: dir).appendingPathComponent("\(name).png"))
+              SnapshotWindow.save(rep, to: URL(fileURLWithPath: dir).appendingPathComponent("\(name).png")) == nil else { return }
         print("wrote \(name).png (\(rep.pixelsWide)x\(rep.pixelsHigh))")
     }
 }

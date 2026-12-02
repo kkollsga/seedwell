@@ -407,6 +407,16 @@ pub async fn run(cmd: Cmd, g: &Global) -> R {
             let v = c.call(&Request::Rules(Empty {})).await?;
             show(g, &v, || render_rules(&v));
         }
+        Cmd::RulesRun { id, dry_run } => {
+            let mut c = connect(g).await?;
+            let (raw, r): (_, seedwell_control::types::RulesRunDto) =
+                ask(&mut c, Request::RulesRun(seedwell_control::proto::RulesRunParams { id: id.clone(), dry_run })).await?;
+            show(g, &raw, || match &r.report {
+                Some(rep) => format!("{rep}\n"),
+                None if dry_run => format!("{}\n{}\n(dry run: nothing changed)\n", r.title, r.text),
+                None => format!("{}\n", r.text),
+            });
+        }
         Cmd::SettingsGet { keys, file } => {
             let mut c = connect(g).await?;
             let (raw, s): (_, SettingsDto) =
@@ -780,6 +790,21 @@ fn render_rules(v: &Value) -> String {
             r["match"],
             r["goal"],
             r["priority"].as_str().unwrap_or("-")
+        ));
+    }
+    let groups = v["content"].as_array().into_iter().flatten().collect::<Vec<_>>();
+    if !groups.is_empty() {
+        o.push_str("folders by content:\n");
+    }
+    for g in groups {
+        let terms: Vec<&str> = g["terms"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        o.push_str(&format!(
+            "{:<16} {}{}  names {}  finished {}\n",
+            g["id"].as_str().unwrap_or("?"),
+            g["name"].as_str().unwrap_or(""),
+            if g["enabled"].as_bool() == Some(false) { " (disabled)" } else { "" },
+            terms.join(", "),
+            g["finished_dir"].as_str().unwrap_or("-")
         ));
     }
     o.trim_end().to_owned()

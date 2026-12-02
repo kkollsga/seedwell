@@ -12,5 +12,6 @@ mod decoder;
 #[cfg(feature = "sync")]
 mod proxy_sync;
 mod server;
+mod space;
 #[cfg(feature = "sync")]
 mod sync;

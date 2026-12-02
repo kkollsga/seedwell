@@ -141,6 +141,10 @@ impl FileHandle for StdHandle {
     fn sync_barrier(&self) -> io::Result<()> {
         super::flush::barrier(&self.0)
     }
+
+    fn sync_unordered(&self) -> io::Result<()> {
+        super::flush::unordered(&self.0)
+    }
 }
 
 impl Fs for StdFs {
@@ -225,6 +229,18 @@ impl Fs for StdFs {
 
     fn sync_dir(&self, rel: &str) -> io::Result<()> {
         seedwell_platform::fs::sync_dir(&self.join_checked(rel)?)
+    }
+
+    fn sync_dir_unordered(&self, rel: &str) -> io::Result<()> {
+        super::flush::dir_unordered(&self.join_checked(rel)?)
+    }
+
+    fn syncs_need_a_full_flush(&self) -> bool {
+        super::flush::SYNCS_NEED_A_FULL_FLUSH
+    }
+
+    fn volume_of(&self, rel: &str) -> io::Result<u64> {
+        seedwell_platform::fs::volume_id(&self.join(rel)?)
     }
 }
 

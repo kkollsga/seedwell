@@ -350,7 +350,7 @@ fn a_goal_without_a_ratio_or_time_shows_only_its_choice() {
 // MARK: Folders
 
 #[test]
-fn folders_lists_locations_watch_folders_types_and_the_torrent_file() {
+fn folders_lists_locations_watch_folders_and_the_torrent_file_and_points_to_folders_by_content() {
     let mut s = state();
     s.settings.folders.watch = vec![WatchFolderSettingFixture::folder("~/Downloads", Some(Category::Tv))];
     s.view.selected_watch = Some(0);
@@ -362,7 +362,7 @@ fn folders_lists_locations_watch_folders_types_and_the_torrent_file() {
         finished: "/Volumes/m".into(),
     }];
     let m = mac(input(SettingsTab::Folders, s, l));
-    assert_eq!(titles(&m), ["Locations", "Watch folders", "Organize", "Detection", "Folders by content type (optional)", "After adding a .torrent"]);
+    assert_eq!(titles(&m), ["Locations", "Watch folders", "Organize", "Detection", "After adding a .torrent"]);
     assert!(matches!(m.blocks[2], SettingsBlock::Pair { .. }), "Organize and Detection side by side");
     assert_eq!(find(&m, "locations.warning").style, SettingsRowStyle::Warning);
     let watch = find(&m, "watch.0");
@@ -375,15 +375,10 @@ fn folders_lists_locations_watch_folders_types_and_the_torrent_file() {
     let lb = g.list_buttons.as_ref().unwrap();
     assert!(lb.remove.enabled);
     assert_eq!(lb.remove.command, SettingsCommand::Apply { change: SettingsChange::RemoveWatchFolder { index: 0 } });
-    let SettingsRowStyle::Disclosure { expanded, status, status_accent, warning_help: warning, children, .. } = &find(&m, "type.movie").style else { panic!() };
-    assert!(*expanded && *status_accent);
-    assert_eq!(status, "custom folders");
-    assert!(warning.is_some());
-    assert_eq!(children.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(), ["Incomplete", "Finished", DIFFERENT_DISKS]);
-    assert_eq!(children[1].hint.as_deref(), Some("Default: ~/Downloads"));
-    let SettingsRowStyle::Disclosure { expanded, status, .. } = &find(&m, "type.tv").style else { panic!() };
-    assert!(!expanded);
-    assert_eq!(status, "same as above");
+    // The content types' folders moved to Settings › Rules › Folders by content: a note says where.
+    assert!(!has_row(&m, "type.movie"));
+    assert_eq!(find(&m, "locations.by-content").style, SettingsRowStyle::Note);
+    assert!(find(&m, "locations.by-content").label.contains("Settings › Rules › Folders by content"));
     assert!(!has_row(&m, "after.archive"), "the archive folder only with Archive");
     let lookup = find(&m, "detection.lookup");
     assert!(lookup.quiet && matches!(lookup.controls[0], SettingsControl::Toggle { enabled: false, .. }));

@@ -416,6 +416,54 @@ pub fn dir_writable(dir: &Path) -> bool {
     }
 }
 
+/// Which pool of free space `path` (which must exist) draws on: two folders with the same pool share the bytes
+/// [`available_space`] reports, so what one fills the other loses. On the Mac the volumes of one APFS container share
+/// its space while each has its own device id: their pool is the container (the synthesized disk `diskN` that every
+/// one of its volumes, `diskNsM`, and their snapshots, `diskNsMsK`, are mounted from). Everywhere else, and for other
+/// file systems, the pool is the volume ([`volume_id`]). The ids of the two kinds never collide.
+pub fn space_pool(path: &Path) -> io::Result<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(container) = apfs_container(path)? {
+            return Ok((1u64 << 40) | container);
+        }
+    }
+    volume_id(path)
+}
+
+/// The number of the APFS container `path` lives in (`None`: not APFS).
+#[cfg(target_os = "macos")]
+fn apfs_container(path: &Path) -> io::Result<Option<u64>> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    // SAFETY: `st` is plain-old-data that statfs fully initialises on success; `c` is a valid NUL-terminated string
+    // that outlives the call.
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: as above; the pointer is to a live, writable statfs.
+    if unsafe { libc::statfs(c.as_ptr(), &mut st) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let text = |b: &[libc::c_char]| -> String {
+        let bytes: Vec<u8> = b.iter().take_while(|c| **c != 0).map(|c| *c as u8).collect();
+        String::from_utf8_lossy(&bytes).into_owned()
+    };
+    if text(&st.f_fstypename) != "apfs" {
+        return Ok(None);
+    }
+    Ok(apfs_container_of(&text(&st.f_mntfromname)))
+}
+
+/// `/dev/disk3s5` (a volume), `/dev/disk3s1s1` (its snapshot) -> 3. `None` for anything else.
+#[cfg(any(target_os = "macos", test))]
+fn apfs_container_of(from: &str) -> Option<u64> {
+    let rest = from.strip_prefix("/dev/disk")?;
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    if digits.is_empty() || !rest[digits.len()..].starts_with('s') {
+        return None;
+    }
+    digits.parse().ok()
+}
+
 /// Bytes available to an unprivileged writer on the volume holding `path`, which must exist.
 pub fn available_space(path: &Path) -> io::Result<u64> {
     #[cfg(unix)]
@@ -952,6 +1000,34 @@ mod tests {
         std::fs::write(t.path().join("f"), b"x").unwrap();
         assert_eq!(volume_id(t.path()).unwrap(), volume_id(&t.path().join("f")).unwrap());
         assert!(volume_id(&t.path().join("missing")).is_err());
+    }
+
+    /// Two folders that share free space must share a pool, or the space rule counts the same free bytes twice and
+    /// lets two downloads fill one disk. A folder's pool is its own volume's, the same for a file in it.
+    #[test]
+    fn folders_that_share_free_space_share_a_pool() {
+        let t = tempfile::tempdir().unwrap();
+        std::fs::write(t.path().join("f"), b"x").unwrap();
+        assert_eq!(space_pool(t.path()).unwrap(), space_pool(&t.path().join("f")).unwrap());
+        assert_eq!(apfs_container_of("/dev/disk3s5"), Some(3));
+        assert_eq!(apfs_container_of("/dev/disk12s1s1"), Some(12), "a snapshot of a volume");
+        assert_eq!(apfs_container_of("/dev/disk4"), None, "a whole disk is not a volume of a container");
+        assert_eq!(apfs_container_of("//user@server/share"), None);
+    }
+
+    /// The Mac's startup disk is one APFS container of several volumes (the data volume at `/`, the VM, Preboot and
+    /// Update volumes), each with its own device id and all with one free space: keyed by device id they looked like
+    /// separate disks. Fails when the pool is the device id.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_volumes_of_one_apfs_container_are_one_pool() {
+        let root = Path::new("/");
+        let other = ["/System/Volumes/VM", "/System/Volumes/Preboot", "/System/Volumes/Update"]
+            .into_iter()
+            .map(Path::new)
+            .find(|p| volume_id(p).is_ok_and(|v| v != volume_id(root).unwrap()));
+        let Some(other) = other else { return };
+        assert_eq!(space_pool(root).unwrap(), space_pool(other).unwrap(), "{} and / are one pool of free space", other.display());
     }
 
     #[test]

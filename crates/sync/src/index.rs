@@ -135,6 +135,8 @@ pub enum Op {
     /// This device holds its changes back while the folder is *Read only* (SPEC §7G.1), or no longer
     /// ([`IndexStore::held`]).
     SetHeld(bool),
+    /// The mass-delete guard's state ([`crate::guard`]), or off (`None`) ([`IndexStore::delete_guard`]).
+    SetDeleteGuard(crate::guard::GuardState),
 }
 
 /// The storage behind an [`Index`]: reads, plus an atomic apply of [`Op`]s.
@@ -188,7 +190,8 @@ pub trait IndexStore: Send {
     /// The sequence up to which retired file ids were forgotten ([`Op::PruneRetired`]): a host's anchor below it
     /// has expired.
     fn feed_floor(&self) -> io::Result<u64>;
-    /// This index feeds a host (an on-demand folder): [`Batch::put_local`] notes retired file ids. Set by the folder;
+    /// This index feeds a host (every folder does: an on-demand folder, and a full one in the Mac's hub):
+    /// [`Batch::put_local`] notes retired file ids. Set by the folder;
     /// not stored.
     fn feeds_host(&self) -> bool {
         false
@@ -219,6 +222,10 @@ pub trait IndexStore: Send {
     /// what it changed meanwhile becomes its own versions, also after a restart.
     fn held(&self) -> io::Result<bool> {
         Ok(false)
+    }
+    /// The mass-delete guard's state ([`Op::SetDeleteGuard`]): all off by default.
+    fn delete_guard(&self) -> io::Result<crate::guard::GuardState> {
+        Ok(crate::guard::GuardState::default())
     }
     /// Local files holding a chunk with this hash: (path, offset) pairs, at most `limit`.
     fn chunk_sources(&self, hash: &[u8; 32], limit: usize) -> io::Result<Vec<(String, u64)>>;
@@ -409,6 +416,11 @@ impl<'a, S: IndexStore + ?Sized> Batch<'a, S> {
         self.store.need(path)
     }
 
+    /// The need of `path` as it will be once this batch is applied (its own writes counted).
+    pub fn need_after(&self, path: &str) -> io::Result<Option<NeedRecord>> {
+        self.need_of(path)
+    }
+
     /// Recomputes the need of every touched path and returns everything to apply in one transaction:
     /// `store.apply(batch.finish()?)`.
     pub fn finish(mut self) -> io::Result<Vec<Op>> {
@@ -517,6 +529,7 @@ pub struct MemStore {
     ignore_applied: Option<String>,
     owners_only: Option<Arc<BTreeSet<ShortId>>>,
     held: bool,
+    delete_guard: crate::guard::GuardState,
 }
 
 /// What a record adds to [`IndexStore::local_totals`]: its size, if it is a live file we hold.
@@ -709,6 +722,7 @@ impl IndexStore for MemStore {
                 },
                 Op::IgnoreApplied(source) => self.ignore_applied = Some(source),
                 Op::SetHeld(on) => self.held = on,
+                Op::SetDeleteGuard(g) => self.delete_guard = g,
             }
         }
         Ok(())
@@ -736,6 +750,10 @@ impl IndexStore for MemStore {
 
     fn held(&self) -> io::Result<bool> {
         Ok(self.held)
+    }
+
+    fn delete_guard(&self) -> io::Result<crate::guard::GuardState> {
+        Ok(self.delete_guard.clone())
     }
 
     fn shown_since(&self, after: u64, limit: usize) -> io::Result<Vec<(u64, String)>> {

@@ -146,6 +146,8 @@ core_async! {
     in_order fn settings_save_async = settings_save "settings_save" (settings: AppSettings) -> Result<(), CoreError>;
     /// Validates and saves the whole rule list; returns it with ids filled in.
     in_order fn rules_save_async = rules_save "rules_save" (doc: RulesDoc) -> Result<RulesDoc, CoreError>;
+    /// Run on Existing: runs a plan the user agreed to; says what was done and what was not.
+    in_order fn rule_run_async = rule_run "rule_run" (plan: crate::rule_run::RuleRunPlan) -> crate::rule_run::RuleRunReport;
     /// Validates and saves the tracker profiles; returns them with ids filled in.
     in_order fn profiles_save_async = profiles_save "profiles_save" (profiles: Vec<ProfileRecord>) -> Result<Vec<ProfileRecord>, CoreError>;
     /// Moves torrents to where the settings say they belong.
@@ -214,6 +216,8 @@ core_async! {
     apart fn refresh_settings_host_facts_async = refresh_settings_host_facts "refresh_settings_host_facts" () -> crate::settings_view_host::SettingsHostFacts;
     /// The torrents a change of locations leaves elsewhere than the settings say (nothing moves).
     apart fn location_moves_async = location_moves "location_moves" () -> MoveProposalInfo;
+    /// Run on Existing: what running a saved entry of Settings › Rules would do (nothing changes yet).
+    apart fn rule_run_plan_async = rule_run_plan "rule_run_plan" (rule_id: String) -> crate::rule_run::RuleRunPlan;
     /// The chooser of a torrent that waits for a choice (or, with `reopen`, of a running one).
     apart fn choice_async = choice "choice" (id: String, reopen: bool) -> Result<ChoiceInfo, CoreError>;
     /// The `.torrent` file a held torrent came from, if it is still there and still this torrent's.
@@ -251,6 +255,10 @@ core_async! {
     apart fn sync_set_role_async = sync_set_role "sync_set_role" (id: String, device_id: String, role: SyncRole) -> Result<(), CoreError>;
     apart fn sync_remove_device_async = sync_remove_device "sync_remove_device" (id: String, device_id: String) -> Result<(), CoreError>;
     apart fn sync_resolve_conflict_async = sync_resolve_conflict "sync_resolve_conflict" (id: String, copy: String, keep: SyncKeep) -> Result<(), CoreError>;
+    /// Delete Everywhere for the deletes held in a folder (SPEC §7G.2, *Mass deletes*): how many went.
+    apart fn sync_delete_everywhere_async = sync_delete_everywhere "sync_delete_everywhere" (id: String) -> Result<u64, CoreError>;
+    /// Restore Files for the deletes held in a folder: how many files come back.
+    apart fn sync_restore_files_async = sync_restore_files "sync_restore_files" (id: String) -> Result<Option<crate::sync_text::SyncAlert>, CoreError>;
     /// Scans the whole folder now.
     apart fn sync_rescan_async = sync_rescan "sync_rescan" (id: String) -> Result<(), CoreError>;
     /// How many of a folder's files no other device is known to hold (reads its whole index).

@@ -371,7 +371,7 @@ impl StateStore {
         let (mut piece_length, mut wanted) = (0u32, rec.total_size);
         let nfiles;
         let mut prios: Vec<u8> = Vec::new();
-        let mut piece_prios: Option<Vec<u8>> = None;
+        let mut piece_prios: Option<(Vec<u8>, crate::picker::PiecePadding)> = None;
         if has_meta {
             if let Ok(bytes) = self.inner.read_torrent_file(&id)
                 && let Ok(mi) = Metainfo::from_bytes(&bytes) {
@@ -388,10 +388,13 @@ impl StateStore {
                         .filter(|f| !f.is_padding() && prios.get(f.index).copied().unwrap_or(2) > 0)
                         .map(|f| f.length)
                         .sum();
-                    piece_prios = Some(crate::picker::piece_priorities(
-                        mi.piece_length,
-                        mi.piece_count() as u32,
-                        mi.files().map(|f| (f.offset, f.length, prios.get(f.index).copied().unwrap_or(2), f.is_padding())),
+                    piece_prios = Some((
+                        crate::picker::piece_priorities(
+                            mi.piece_length,
+                            mi.piece_count() as u32,
+                            mi.files().map(|f| (f.offset, f.length, prios.get(f.index).copied().unwrap_or(2), f.is_padding())),
+                        ),
+                        crate::picker::PiecePadding::new(mi.piece_length, mi.files().map(|f| (f.offset, f.length, f.is_padding()))),
                     ));
                 }
         } else if let Some(m) = magnet.as_deref().and_then(|m| seedwell_metainfo::Magnet::parse(m).ok()) {
@@ -410,8 +413,8 @@ impl StateStore {
             match self.inner.get_resume(id) {
                 Ok(Some(rd)) => {
                     if wanted_done.is_none()
-                        && let Some(pp) = &piece_prios {
-                            wanted_done = Some(wanted.saturating_sub(resume_wanted_missing(&rd, piece_length, rec.total_size, pp)));
+                        && let Some((pp, pad)) = &piece_prios {
+                            wanted_done = Some(wanted.saturating_sub(resume_wanted_missing(&rd, piece_length, rec.total_size, pp, pad)));
                         }
                     resume_done_bytes(&rd, piece_length, rec.total_size)
                 }
@@ -492,14 +495,12 @@ impl StateStore {
 }
 
 /// Bytes of the wanted pieces (`prio` per piece) the resume data lacks.
-fn resume_wanted_missing(rd: &ResumeData, piece_len: u32, total: u64, prio: &[u8]) -> u64 {
+fn resume_wanted_missing(rd: &ResumeData, piece_len: u32, total: u64, prio: &[u8], pad: &crate::picker::PiecePadding) -> u64 {
     if rd.piece_count == 0 {
         return 0;
     }
-    (0..rd.piece_count.min(prio.len() as u32))
-        .filter(|&p| prio[p as usize] != 0 && !rd.bitfield.get((p / 8) as usize).is_some_and(|b| b & (0x80 >> (p % 8)) != 0))
-        .map(|p| (total - (u64::from(p) * u64::from(piece_len)).min(total)).min(u64::from(piece_len)))
-        .sum()
+    let prio = &prio[..prio.len().min(rd.piece_count as usize)];
+    crate::picker::missing_written(piece_len, total, prio, pad, |p| rd.bitfield.get((p / 8) as usize).is_some_and(|b| b & (0x80 >> (p % 8)) != 0))
 }
 
 fn resume_done_bytes(rd: &ResumeData, piece_len: u32, total: u64) -> u64 {

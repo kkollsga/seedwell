@@ -1,5 +1,6 @@
 //! Command handlers and the lifecycle of torrents (start, stop, queue, remove).
 
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -88,8 +89,8 @@ impl Session {
                 }
                 self.replan();
             }
-            Cmd::SetFilePriorities(id, p, reply) => {
-                let r = self.set_file_priorities(id, p);
+            Cmd::SetFilePriorities(id, p, on_disk, reply) => {
+                let r = self.set_file_priorities_on(id, p, on_disk);
                 if r.is_ok() {
                     self.apply_edge_policy(id);
                 }
@@ -107,6 +108,30 @@ impl Session {
                         self.apply_policy_to(id, &p);
                     }
                 }
+                self.ensure_goal_job();
+                self.goal_check();
+            }
+            Cmd::FollowRules(ids, goal, priority) => {
+                let pol = self.sh.policy();
+                for id in ids {
+                    let Some(e) = self.table.get_mut(&id) else { continue };
+                    let (g, p) = (goal && e.cold.has2(G_GOAL_USER), priority && e.cold.has2(G_PRIO_USER));
+                    if !g && !p {
+                        continue;
+                    }
+                    if g {
+                        e.cold.set2(G_GOAL_USER, false);
+                        e.cold.seed_goal = SeedGoal::FOREVER;
+                    }
+                    if p {
+                        e.cold.set2(G_PRIO_USER, false);
+                    }
+                    if let Some(p) = &pol {
+                        self.apply_policy_to(id, p);
+                    }
+                    self.mark_record(id);
+                }
+                self.replan();
                 self.ensure_goal_job();
                 self.goal_check();
             }
@@ -132,8 +157,8 @@ impl Session {
             Cmd::ChoiceInfo(id, reply) => {
                 let _ = reply.send(self.choice_job(id));
             }
-            Cmd::ConfirmChoice { id, prios, reply } => {
-                let _ = reply.send(self.confirm_choice(id, prios));
+            Cmd::ConfirmChoice { id, prios, on_disk, reply } => {
+                let _ = reply.send(self.confirm_choice(id, prios, on_disk));
             }
             Cmd::CancelChoice { id, reply } => self.cancel_choice(id, reply),
             Cmd::PendingAct { id, act, reply } => {
@@ -378,7 +403,7 @@ impl Session {
             return;
         }
         if self.prepare_resume(id) {
-            self.set_want(id, Want::Active);
+            self.user_start(id, |s| s.set_want(id, Want::Active));
             // The inactive condition's window starts again from this resume.
             self.goal_check_soon();
         }
@@ -458,21 +483,58 @@ impl Session {
         (run_ok, need)
     }
 
+    /// Run `f` as the user's start of `id`: the tracker session it opens announces `started` at
+    /// once (the start jitter only staggers automatic starts). The mark stays until that `started`
+    /// is sent (a .torrent file registers with its tracker only after its check), and goes the
+    /// moment the torrent cannot start now (queued, awaiting a choice, paused) or the session
+    /// closes: a later automatic start of it is jittered as usual.
+    pub(crate) fn user_start<R>(&mut self, id: TorrentId, f: impl FnOnce(&mut Self) -> R) -> R {
+        // Nothing to mark where no tracker session can ever open.
+        if self.tracker.is_some() && self.sh.cfg().trackers_enabled {
+            self.prompt_start.insert(id);
+        }
+        let r = f(self);
+        self.sync_tracker(id);
+        self.drop_prompt_if_blocked(id);
+        r
+    }
+
+    /// The user's mark on `id` does not wait for a torrent that cannot start now.
+    fn drop_prompt_if_blocked(&mut self, id: TorrentId) {
+        if !self.prompt_start.contains(&id) {
+            return;
+        }
+        let live = self.table.get(&id).is_some_and(|e| {
+            let c = &e.cold;
+            c.want == Want::Active && !c.has(F_QUEUED) && !c.awaiting() && !c.has2(G_TRACKER_STARTED)
+        });
+        if !live {
+            self.prompt_start.remove(&id);
+        }
+    }
+
     /// Tell the tracker driver whether a session should be open.
     pub(crate) fn sync_tracker(&mut self, id: TorrentId) {
         if self.tracker.is_none() {
             return;
         }
-        let Some(e) = self.table.get_mut(&id) else { return };
+        let Some(e) = self.table.get_mut(&id) else {
+            self.prompt_start.remove(&id);
+            return;
+        };
         let c = &mut e.cold;
         let want = c.want == Want::Active && !c.has(F_QUEUED) && !c.awaiting() && c.has(F_TRACKER_REG);
         let started = c.has2(G_TRACKER_STARTED);
         if want && !started {
             c.set2(G_TRACKER_STARTED, true);
-            self.tracker_send(TrackerCmd::Start(id));
+            let prompt = self.prompt_start.remove(&id);
+            self.tracker_send(TrackerCmd::Start(id, prompt));
         } else if !want && started {
             c.set2(G_TRACKER_STARTED, false);
+            self.prompt_start.remove(&id);
             self.tracker_send(TrackerCmd::Stop(id));
+        } else if !want {
+            self.drop_prompt_if_blocked(id);
         }
     }
 
@@ -525,7 +587,8 @@ impl Session {
             priority: c.priority(),
             resume,
             counters: c.counters.clone(),
-            download_allowed: !c.has(F_QUEUED),
+            // Leave to download comes from the session once the actor is ready (the space rule, `space.rs`).
+            download_allowed: false,
             fresh,
             force_recheck: force,
             peers,
@@ -543,7 +606,7 @@ impl Session {
         };
         let _ = cfg;
         tokio::spawn(torrent::run(init));
-        e.live = Some(Box::new(Live { tx, stats, epoch, stopping: false, after: After::Nothing }));
+        e.live = Some(Box::new(Live { tx, stats, epoch, stopping: false, after: After::Nothing, ready: false, admitted: false }));
         self.sh.diag.promotions.fetch_add(0, std::sync::atomic::Ordering::Relaxed);
         self.stat_baseline(id);
         self.ensure_counters_job();
@@ -622,14 +685,42 @@ impl Session {
 
     // ---- queue --------------------------------------------------------------------------
 
-    /// Apply the queue plan: hold back or release downloads.
+    /// Apply the queue plan: hold back or release downloads, and admit the ready ones that fit (the space rule,
+    /// `space.rs`).
     pub(crate) fn replan(&mut self) {
         if self.shutting_down {
             return;
         }
         self.sh.diag.replans.fetch_add(1, Ordering::Relaxed);
+        let mut before = self.space_reserved();
+        self.space_before_plan(&mut before);
+        // A download held for space gives up its slot: the queue is planned once more for the next in line (a few
+        // rounds at most; the space look does the rest).
+        for _ in 0..4 {
+            self.plan_queue();
+            let mut reserved = self.space_reserved();
+            if !self.space_after_plan(&mut reserved) {
+                break;
+            }
+        }
+        self.arm_space_check();
+        self.arm_stall_check();
+    }
+
+    fn plan_queue(&mut self) {
         let max = self.sh.cfg().max_active_downloads;
-        let mut ids: Vec<TorrentId> = self.table.iter().filter(|(_, e)| e.cold.wants_slot()).map(|(i, _)| *i).collect();
+        // Held for space without an actor: queued, and no slot.
+        let waiting: HashSet<TorrentId> = self.space_held.keys().copied().filter(|id| self.space_waits(id)).collect();
+        for id in &waiting {
+            if let Some(e) = self.table.get_mut(id)
+                && !e.cold.has(F_QUEUED)
+            {
+                e.cold.set(F_QUEUED, true);
+                self.reconcile(*id);
+            }
+        }
+        let mut ids: Vec<TorrentId> =
+            self.table.iter().filter(|(i, e)| e.cold.wants_slot() && !waiting.contains(*i)).map(|(i, _)| *i).collect();
         ids.sort_unstable();
         let directs = self.direct_queue_items();
         // Torrents and direct downloads compete for the same slots, in one user-visible order.
@@ -676,7 +767,6 @@ impl Session {
             }
             self.reconcile(id);
         }
-        self.arm_stall_check();
     }
 
     fn move_to_top(&mut self, id: TorrentId) {
@@ -720,10 +810,8 @@ impl Session {
         }
     }
 
-    /// Are all pieces under the wanted files verified, according to the saved resume data?
-    /// `None` when the resume data cannot say.
-    /// Bytes of the wanted pieces the resume data does not have (`None` = no resume data).
-    fn wanted_missing_bytes(&self, id: &TorrentId, mi: &Metainfo, prios: &[u8]) -> Option<u64> {
+    /// Bytes of the wanted pieces the resume data does not have, padding aside (`None` = no resume data).
+    pub(super) fn wanted_missing_bytes(&self, id: &TorrentId, mi: &Metainfo, prios: &[u8]) -> Option<u64> {
         let r = self.sh.store.load_resume(id).ok().flatten()?;
         if r.complete {
             return Some(0);
@@ -735,18 +823,16 @@ impl Session {
             n,
             mi.files().map(|f| (f.offset, f.length, prios.get(f.index).copied().unwrap_or(2), f.is_padding())),
         );
-        Some(
-            (0..n)
-                .filter(|&i| pp[i as usize] != 0 && !bf.has(i))
-                .map(|i| {
-                    let start = u64::from(i) * u64::from(mi.piece_length);
-                    mi.total_length.saturating_sub(start).min(u64::from(mi.piece_length))
-                })
-                .sum(),
-        )
+        let pad = crate::picker::PiecePadding::new(mi.piece_length, mi.files().map(|f| (f.offset, f.length, f.is_padding())));
+        Some(crate::picker::missing_written(mi.piece_length, mi.total_length, &pp, &pad, |i| bf.has(i)))
     }
 
     pub(super) fn set_file_priorities(&mut self, id: TorrentId, p: Vec<FilePriority>) -> Result<(), EngineError> {
+        self.set_file_priorities_on(id, p, false)
+    }
+
+    /// [`Session::set_file_priorities`]; `on_disk`: some of the chosen files are at their destination already.
+    pub(super) fn set_file_priorities_on(&mut self, id: TorrentId, p: Vec<FilePriority>, on_disk: bool) -> Result<(), EngineError> {
         let e = self.table.get_mut(&id).ok_or(EngineError::NotFound)?;
         if !e.cold.has_metadata() {
             return Err(EngineError::NoMetadata);
@@ -755,26 +841,35 @@ impl Session {
             return Err(EngineError::Invalid("too many file priorities".into()));
         }
         let raw: Vec<u8> = p.iter().map(|x| x.to_u8()).collect();
+        let mi = match self.sh.store.load_torrent_file(&id) {
+            Ok(Some(bytes)) => Metainfo::from_bytes(&bytes).ok(),
+            _ => None,
+        };
+        // The space rule (`space.rs`): what could never fit is refused before anything changes.
+        let need = match &mi {
+            Some(mi) => Some(self.space_gate(&id, mi, &raw, on_disk).map_err(EngineError::NoSpace)?),
+            None => None,
+        };
+        let e = self.table.get_mut(&id).ok_or(EngineError::NotFound)?;
         let old_done = e.cold.wanted_done();
         e.cold.file_prios = (!p.iter().all(|x| *x == FilePriority::Normal)).then(|| raw.clone().into_boxed_slice());
         // "Wanted" is what the priorities leave: the torrent file knows the lengths.
         let mut all_present = None;
-        if let Ok(Some(bytes)) = self.sh.store.load_torrent_file(&id)
-            && let Ok(mi) = Metainfo::from_bytes(&bytes) {
-                if let Some(e) = self.table.get_mut(&id) {
-                    e.cold.wanted_len = crate::organize::wanted_bytes(&mi, &raw);
-                }
-                if self.table.get(&id).is_some_and(|e| e.live.is_none()) {
-                    // Nobody is counting: take the verified wanted bytes from the resume data (what
-                    // the old selection held, at most, when there is none).
-                    let missing = self.wanted_missing_bytes(&id, &mi, &raw);
-                    all_present = missing.map(|m| m == 0);
-                    if let Some(e) = self.table.get(&id) {
-                        let wl = e.cold.wanted_len;
-                        e.cold.counters.set_wanted_done(missing.map_or(old_done.min(wl), |m| wl.saturating_sub(m)));
-                    }
+        if let Some(mi) = mi {
+            if let Some(e) = self.table.get_mut(&id) {
+                e.cold.wanted_len = crate::organize::wanted_bytes(&mi, &raw);
+            }
+            if self.table.get(&id).is_some_and(|e| e.live.is_none()) {
+                // Nobody is counting: take the verified wanted bytes from the resume data (what
+                // the old selection held, at most, when there is none).
+                let missing = self.wanted_missing_bytes(&id, &mi, &raw);
+                all_present = missing.map(|m| m == 0);
+                if let Some(e) = self.table.get(&id) {
+                    let wl = e.cold.wanted_len;
+                    e.cold.counters.set_wanted_done(missing.map_or(old_done.min(wl), |m| wl.saturating_sub(m)));
                 }
             }
+        }
         let e = self.table.get_mut(&id).ok_or(EngineError::NotFound)?;
         if let Some(l) = &e.live {
             // The actor tells the session (`Unfinished`) when the wanted set grew.
@@ -790,6 +885,10 @@ impl Session {
             }
         }
         self.mark_record(id);
+        // A running download that now needs more than fits next to the others waits for them.
+        if let Some(need) = need {
+            self.space_regrow(id, need);
+        }
         self.replan();
         self.reconcile(id);
         Ok(())
@@ -828,6 +927,7 @@ impl Session {
 
     fn finish_remove(&mut self, id: TorrentId, delete_files: bool) {
         let Some(e) = self.table.remove(&id) else { return };
+        self.prompt_start.remove(&id);
         self.pending.remove(&id);
         self.sh.release_source(&id);
         self.swarm.remove(&id);

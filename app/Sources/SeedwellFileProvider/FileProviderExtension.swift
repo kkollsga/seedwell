@@ -138,6 +138,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
         req.parent = FPIdentifiers.core(itemTemplate.parentItemIdentifier)
         req.name = itemTemplate.filename
         req.kind = kind
+        if kind == "symlink" { req.symlinkTarget = itemTemplate.symlinkTargetPath ?? nil }
         req.mayExist = options.contains(.mayAlreadyExist)
         background {
             var upload: URL?
@@ -173,8 +174,9 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
             defer { if let upload { try? FileManager.default.removeItem(at: upload) } }
             switch ctx.client.ask(req, as: FPModified.self) {
             // A conflict copy (the content had moved on) comes as a new item through the working set; the item itself
-            // fetches the other version again.
-            case .success(let m): completionHandler(ctx.item(m.item), [], m.fetchContent, nil)
+            // fetches the other version again. No item: it left the domain (moved to the Trash from its place, renamed
+            // to a name not synced), and the system deletes its copy.
+            case .success(let m): completionHandler(m.item.map(ctx.item), [], m.fetchContent, nil)
             case .failure(let f): completionHandler(nil, [], false, FPErrors.error(f, item: id))
             }
         }

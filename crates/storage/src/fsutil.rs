@@ -72,6 +72,12 @@ pub fn dev_of_nearest_existing(path: &Path) -> io::Result<u64> {
     nearest_existing(path, seedwell_platform::fs::volume_id)
 }
 
+/// The pool of free space of the nearest existing ancestor of `path` ([`seedwell_platform::fs::space_pool`]): folders
+/// with the same pool share their free space.
+pub fn space_pool_of_nearest_existing(path: &Path) -> io::Result<u64> {
+    nearest_existing(path, seedwell_platform::fs::space_pool)
+}
+
 /// Whether two paths live on the same volume (device id of the nearest existing ancestor).
 pub fn same_volume(a: &Path, b: &Path) -> io::Result<bool> {
     Ok(dev_of_nearest_existing(a)? == dev_of_nearest_existing(b)?)

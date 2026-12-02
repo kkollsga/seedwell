@@ -101,8 +101,11 @@ fn directories_sync() {
     write_all(&fs, "d/f", b"x").unwrap();
     fs.sync_dir("d").unwrap();
     fs.sync_dir("").unwrap();
+    fs.sync_dir_unordered("d").unwrap();
+    fs.full_flush("d/f").unwrap();
     // A missing folder is an error on every system (Windows has nothing to flush, but still says so).
     assert!(fs.sync_dir("missing").is_err());
+    assert!(fs.sync_dir_unordered("missing").is_err());
 }
 
 #[test]

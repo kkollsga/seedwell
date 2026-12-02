@@ -66,6 +66,10 @@ pub enum Cmd {
     Resume { folder: String },
     /// `sync rescan <folder>`
     Rescan { folder: String },
+    /// `sync delete-everywhere <folder>`: the deletes held there go to every device.
+    DeleteEverywhere { folder: String },
+    /// `sync restore <folder>`: the files whose deletes are held there are downloaded again.
+    Restore { folder: String },
     /// `sync lan-only <folder> on|off`
     LanOnly { folder: String, on: bool },
     /// `sync read-only <folder> on|off|status` (`on`: `None` for status)
@@ -109,7 +113,7 @@ fn mode_words(d: &SyncFolderDto, free_space: bool) -> String {
     }
 }
 
-pub const USAGE: &str = "usage: seedwell sync list | status <folder> | add <path> [--on-demand] | join <link> [--to <path>] [--on-demand] | mode <folder> full|on-demand [--to <path>] [--free-space] | items <folder> [<path>] | fetch <folder> <path> [--wait S|--no-wait] | pin <folder> <path> | unpin <folder> <path> | evict <folder> <path> | unavailable [<folder>] | share <folder> [--role read_write|read_only|admin|owner|--read-only] [--uses N|unlimited] [--days N|never] [--chat <channel>|new] | share-until <folder> <days>|never [--extend] | members <folder> | invites <folder> | revoke-invite <folder> <invite-id> | role <folder> <device> owner|admin|read_write|read_only | remove-device <folder> <device> | reshare <folder> | rename <folder> <name> | move <folder> <path> | pause <folder> | resume <folder> | rescan <folder> | lan-only <folder> on|off | read-only <folder> on|off|status | conflicts <folder> | resolve <folder> <copy> --keep original|copy|both | address <folder> <host:port> | remove <folder> [--delete-files] [-y] | remove-confirm <token> | settings [--device-name N] [--user-name N] [--port N] [--lan on|off] [--dht on|off] [--relay-own on|off] [--relay-everyone on|off] [--up R] [--down R] [--default-location PATH]";
+pub const USAGE: &str = "usage: seedwell sync list | status <folder> | add <path> [--on-demand] | join <link> [--to <path>] [--on-demand] | mode <folder> full|on-demand [--to <path>] [--free-space] | items <folder> [<path>] | fetch <folder> <path> [--wait S|--no-wait] | pin <folder> <path> | unpin <folder> <path> | evict <folder> <path> | unavailable [<folder>] | share <folder> [--role read_write|read_only|admin|owner|--read-only] [--uses N|unlimited] [--days N|never] [--chat <channel>|new] | share-until <folder> <days>|never [--extend] | members <folder> | invites <folder> | revoke-invite <folder> <invite-id> | role <folder> <device> owner|admin|read_write|read_only | remove-device <folder> <device> | reshare <folder> | rename <folder> <name> | move <folder> <path> | pause <folder> | resume <folder> | rescan <folder> | delete-everywhere <folder> | restore <folder> | lan-only <folder> on|off | read-only <folder> on|off|status | conflicts <folder> | resolve <folder> <copy> --keep original|copy|both | address <folder> <host:port> | remove <folder> [--delete-files] [-y] | remove-confirm <token> | settings [--device-name N] [--user-name N] [--port N] [--lan on|off] [--dht on|off] [--relay-own on|off] [--relay-everyone on|off] [--up R] [--down R] [--default-location PATH]";
 
 fn on_off(v: Option<String>, name: &str) -> Result<Option<bool>, Usage> {
     match v.as_deref() {
@@ -263,6 +267,8 @@ pub fn parse(args_in: Vec<String>) -> Result<Cmd, Usage> {
         "pause" => Cmd::Pause { folder: one(o, "pause <folder>")? },
         "resume" => Cmd::Resume { folder: one(o, "resume <folder>")? },
         "rescan" | "scan" => Cmd::Rescan { folder: one(o, "rescan <folder>")? },
+        "delete-everywhere" => Cmd::DeleteEverywhere { folder: one(o, "delete-everywhere <folder>")? },
+        "restore" => Cmd::Restore { folder: one(o, "restore <folder>")? },
         "lan-only" | "lan_only" => {
             let mut p = args(o, 2, "lan-only <folder> on|off")?;
             let on = match p.remove(1).as_str() {
@@ -518,6 +524,14 @@ pub async fn run(cmd: Cmd, g: &Global) -> R {
             let (raw, d): (_, SyncFolderDto) = ask(&mut c, Request::SyncRescan(folder(f))).await?;
             show(g, &raw, || format!("Scanning {} now.", d.name));
         }
+        Cmd::DeleteEverywhere { folder: f } => {
+            let (raw, d): (_, SyncFolderDto) = ask(&mut c, Request::SyncConfirmDeletes(folder(f))).await?;
+            show(g, &raw, || format!("The deletes held in {} go to every device now.", d.name));
+        }
+        Cmd::Restore { folder: f } => {
+            let (raw, d): (_, SyncFolderDto) = ask(&mut c, Request::SyncRestoreDeleted(folder(f))).await?;
+            show(g, &raw, || d.restored.as_ref().map_or_else(|| format!("Restoring the files deleted in {}.", d.name), |r| r.text.clone()));
+        }
         Cmd::LanOnly { folder: f, on } => {
             let (raw, d): (_, SyncFolderDto) = ask(&mut c, Request::SyncSetLanOnly(SyncLanOnlyParams { folder: f, lan_only: on })).await?;
             show(g, &raw, || if on { format!("{} now syncs only with devices on the local network.", d.name) } else { format!("{} syncs with devices everywhere again.", d.name) });
@@ -754,6 +768,9 @@ pub fn list(l: &SyncListDto) -> String {
             let _ = writeln!(o, "{:<8} {}", "", shared_until(t));
         }
         join_lines(&mut o, &format!("{:<9}", ""), f.progress.as_deref(), f.problem.as_deref(), &[]);
+        if let Some(h) = &f.deletes_held {
+            let _ = writeln!(o, "{:<8} {} (seedwell sync status {})", "", h.text, first_group(&f.id));
+        }
         away_lines(&mut o, &format!("{:<9}", ""), "sync", &f.id, f.waiting.as_deref(), &f.gone, f.can_reshare);
         if !f.join_attempts.is_empty() {
             let _ = writeln!(o, "{:<8} {} refused join attempt(s): seedwell sync status {}", "", f.join_attempts.len(), first_group(&f.id));
@@ -831,6 +848,13 @@ pub fn status(f: &SyncFolderDto) -> String {
     let _ = writeln!(o, "{}  {}", f.name, f.path);
     let _ = writeln!(o, "  id         {}", f.id);
     let _ = writeln!(o, "  state      {}{}", f.state, f.error.as_deref().map(|e| format!(": {e}")).unwrap_or_default());
+    if let Some(h) = &f.deletes_held {
+        let _ = writeln!(o, "  deletes    {}", h.text);
+        let _ = writeln!(o, "             {}", h.why);
+        for c in &h.choices {
+            let _ = writeln!(o, "             {}: {} (`{}`)", c.title, c.help, c.command);
+        }
+    }
     let _ = writeln!(o, "  role       {}{}", f.role.as_deref().map_or("not admitted yet", role), if f.role.is_some() { format!(" ({})", access(&f.access)) } else { String::new() });
     let _ = writeln!(o, "  devices    {} connected of {} known{}", f.connected, f.members, if f.lan_only { " (local network only)" } else { "" });
     if let Some(t) = f.share_until {
@@ -1155,6 +1179,42 @@ mod tests {
         assert!(others.contains("through On all my devices") && others.contains("joins with a link chooses"), "{others}");
         let freed = mode_words(&SyncFolderDto { on_demand: true, fetching: None, ..f }, true);
         assert!(freed.contains("moved to this"), "{freed}");
+    }
+
+    /// The failure: a folder whose deletes are held reading like any other in `sync status` and `sync list` (an agent
+    /// would not know it waits for an answer, or how to give one), or the answers not parsing.
+    /// The failure: Restore Files letting go of files only this computer had without a word (they were recorded
+    /// deleted: nothing can bring them back from the other devices).
+    #[test]
+    fn restore_says_which_files_cannot_come_back() {
+        let pc = seedwell_platform::computer!();
+        let text = seedwell_control::display::restored(12, 3, pc);
+        assert_eq!(text, format!("Downloading 12 files again from your other devices. 3 files only this {pc} had can't come back from other devices; they may be in the Trash."));
+        assert!(seedwell_control::display::restored(1, 1, pc).contains("1 file only this"));
+        assert!(!seedwell_control::display::restored(4, 0, pc).contains("Trash"));
+        let d = SyncFolderDto { name: "Docs".into(), restored: Some(SyncRestoredDto { fetching: 12, only_here: 3, text: text.clone() }), ..Default::default() };
+        assert_eq!(d.restored.unwrap().text, text);
+    }
+
+    #[test]
+    fn held_deletes_say_what_waits_and_each_answer_parses() {
+        assert_eq!(parse(w("delete-everywhere Docs")).unwrap(), Cmd::DeleteEverywhere { folder: "Docs".into() });
+        assert_eq!(parse(w("restore Docs")).unwrap(), Cmd::Restore { folder: "Docs".into() });
+        assert!(parse(w("restore")).is_err());
+        let f = SyncFolderDto {
+            id: "MFZWI3D-BONSGYC".into(),
+            name: "Docs".into(),
+            state: "deletes-held".into(),
+            deletes_held: Some(seedwell_control::sync::deletes_held_dto("MFZWI3D-BONSGYC", 1234, 1800)),
+            ..Default::default()
+        };
+        let t = status(&f);
+        assert!(t.contains("Waiting for you: 1234 of 1800 files deleted here"), "{t}");
+        for cmd in ["seedwell sync delete-everywhere MFZWI3D", "seedwell sync restore MFZWI3D", "seedwell sync remove MFZWI3D"] {
+            assert!(t.contains(cmd), "{cmd} missing in {t}");
+        }
+        let l = list(&SyncListDto { folders: vec![f], ..Default::default() });
+        assert!(l.contains("Waiting for you: 1234 of 1800"), "{l}");
     }
 
     #[test]

@@ -93,7 +93,8 @@ final class WorkingSetEnumerator: NSObject, NSFileProviderEnumerator {
     }
 }
 
-/// The trash: Seedwell keeps none in the domain (a delete is a delete, on every device; the Finder's Trash is outside).
+/// The trash: Seedwell keeps none in the domain (a delete is a delete, on every device; the Finder's Trash is outside: a
+/// full folder's item moved to the Trash goes there from the folder's place, and the system lets go of its copy).
 final class EmptyEnumerator: NSObject, NSFileProviderEnumerator {
     let ctx: Context
 

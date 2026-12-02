@@ -75,8 +75,9 @@ pub fn plan(needs: &[(String, NeedRecord)], local: &dyn Fn(&str) -> Option<Local
     let mut fetches = Vec::new();
     files.sort_by_key(|&(p, info)| (info.size, p));
     for (path, wanted) in files {
-        // A read-only device's own file over a received delete is something: it is not moved over.
-        let have_nothing = local(path).is_none_or(|l| !crate::pull::holds(&l));
+        // A read-only device's own file over a received delete is something: it is not moved over. (Looked up only
+        // while there is a delete to stand in: a round of many new files reads no record for it.)
+        let have_nothing = !deletes.is_empty() && local(path).is_none_or(|l| !crate::pull::holds(&l));
         let stand_in = have_nothing
             .then(|| {
                 deletes.iter().enumerate().position(|(i, (_, l))| {

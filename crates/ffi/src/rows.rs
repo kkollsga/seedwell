@@ -304,6 +304,7 @@ mod tests {
             held_bytes: 0,
             session_done: 0,
             session_size: 0,
+            content: None,
         }
     }
 

@@ -3,6 +3,7 @@
 mod flow;
 mod ignored;
 mod lazy;
+mod mass_delete;
 mod ondemand;
 mod sim;
 mod redb_store;

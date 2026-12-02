@@ -168,11 +168,14 @@ mod tests {
         assert!(!qa_limit_lan(on, std::path::Path::new("state")));
     }
 
-    #[tokio::test]
-    async fn unlimited_never_waits() {
+    /// The failure: an unlimited bucket makes a transfer wait (a sleep, a lock held across an await). Its take is ready
+    /// the first time it is polled, with no clock involved: a wall-clock bound failed under load at utility priority
+    /// (the test thread descheduled for 50 ms), though nothing in the call could wait.
+    #[test]
+    fn unlimited_never_waits() {
         let b = Bucket::default();
-        let start = Instant::now();
-        b.take(1 << 30).await;
-        assert!(start.elapsed() < Duration::from_millis(50));
+        let mut take = std::pin::pin!(b.take(1 << 30));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(std::future::Future::poll(take.as_mut(), &mut cx).is_ready(), "an unlimited bucket waited");
     }
 }

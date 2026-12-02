@@ -97,19 +97,50 @@ fn file_name(path: &Path) -> String {
 /// (`SEEDWELL_QA_TRASH_DIR`, honoured only inside a temporary folder: the real Trash must not receive QA files, and the
 /// switch must not point at the user's own), else the backend's stand-in, else (`None`) the system's Trash.
 pub(crate) fn trash_dir(backend: &dyn Backend) -> Option<PathBuf> {
-    let qa = std::env::var_os("SEEDWELL_QA_TRASH_DIR").filter(|d| !d.is_empty()).map(PathBuf::from);
-    let dir = qa.filter(|d| seedwell_platform::dirs::in_temp_folder(d)).or_else(|| backend.trash_dir());
+    let dir = trash_dir_of(backend);
     #[cfg(test)]
     assert!(dir.is_some(), "a test would use the real Trash");
     dir
 }
 
+/// [`trash_dir`], for a caller that may find none under test (the File Provider server: the system's Trash, which
+/// [`seedwell_platform::fs::move_to_trash`] refuses under test, so an item is never put there by one).
+pub(crate) fn trash_dir_of(backend: &dyn Backend) -> Option<PathBuf> {
+    let qa = std::env::var_os("SEEDWELL_QA_TRASH_DIR").filter(|d| !d.is_empty()).map(PathBuf::from);
+    qa.filter(|d| seedwell_platform::dirs::in_temp_folder(d)).or_else(|| backend.trash_dir())
+}
+
+/// The bytes a torrent writes: its files without the padding (BEP 47 padding is never written); the whole size when
+/// the engine listed no files. The one size the space rule compares with the free space, as the engine's.
+pub(crate) fn written_bytes(info: &crate::types::ChoiceInfo) -> u64 {
+    if info.files.is_empty() {
+        return info.total_bytes;
+    }
+    info.files.iter().filter(|f| !f.padding).map(|f| f.bytes).sum()
+}
+
+/// The torrent does not fit at its destination: its default ticks nothing.
+pub(crate) fn too_big(info: &crate::types::ChoiceInfo) -> bool {
+    info.free_bytes.is_some_and(|free| written_bytes(info) > free)
+}
+
 /// What Start does with a torrent that waits for a choice when nobody ticked anything (SPEC 7A.6), and what its
-/// chooser shows ticked: every file of the chooser's items except the Extras group's (samples, featurettes, .nfo).
-/// One flag per torrent file index; files in no item are not wanted.
+/// chooser shows ticked: every file of the chooser's items except the Extras group's (samples, featurettes, .nfo);
+/// without any groups (detection off) every file but the padding. Nothing at all when the torrent is bigger than the
+/// free space at its destination: the user chooses what fits. One flag per torrent file index; files in no item (the
+/// padding) are not wanted.
 #[uniffi::export]
 pub fn choice_default_files(info: &crate::types::ChoiceInfo) -> Vec<bool> {
     let mut flags = vec![false; info.file_count as usize];
+    if too_big(info) {
+        return flags;
+    }
+    if info.groups.is_empty() {
+        for (flag, f) in flags.iter_mut().zip(&info.files) {
+            *flag = !f.padding;
+        }
+        return flags;
+    }
     for g in info.groups.iter().filter(|g| g.kind != crate::types::ChoiceGroupKind::Extras) {
         for f in g.items.iter().flat_map(|i| &i.files) {
             if let Some(flag) = flags.get_mut(*f as usize) {
@@ -246,11 +277,41 @@ mod tests {
                 group(ChoiceGroupKind::Extras, vec![item(&[3]), item(&[4])]),
                 group(ChoiceGroupKind::Other, vec![item(&[5, 99])]),
             ],
+            files: vec![],
             file_count: 7, total_bytes: 7, selected_bytes: 0, free_bytes: None, destination: None,
             category: Category::Tv, confidence: 1.0, library_checked: true, rule_name: String::new(),
-            then_text: String::new(), summary_text: String::new(),
+            then_text: String::new(), summary_text: String::new(), content: None,
         };
         // Already in the library or not, preselected or not: the default is the same (the chooser shows it).
         assert_eq!(choice_default_files(&info), vec![true, true, true, false, false, true, false], "file 6 is in no item");
+    }
+
+    /// A torrent bigger than the free space where it goes starts with nothing ticked, so Start cannot fill the disk by
+    /// default; one that fits (or whose free space is unknown) keeps the usual default, and without groups (detection
+    /// off) every file but the padding is the default, not nothing.
+    #[test]
+    fn a_torrent_bigger_than_the_free_space_starts_with_nothing_and_no_groups_means_every_file() {
+        use crate::types::{Category, ChoiceFileInfo, ChoiceGroupInfo, ChoiceGroupKind, ChoiceInfo, ChoiceItemInfo};
+        let item = |files: &[u32]| ChoiceItemInfo {
+            label: "x".into(), bytes: 1, files: files.to_vec(), selected: true, in_library: false, other_quality: false,
+            quality: None, this_mac: false,
+        };
+        let file = |path: &str, padding| ChoiceFileInfo { path: path.into(), bytes: 100, padding };
+        let mut info = ChoiceInfo {
+            id: "t".into(), name: "n".into(), display_name: "n".into(), tracker: String::new(), awaiting: true,
+            reasons: vec![], unsure: false, structure: "tv".into(),
+            groups: vec![ChoiceGroupInfo { label: "S1".into(), kind: ChoiceGroupKind::Season, items: vec![item(&[0]), item(&[2])] }],
+            files: vec![file("a.mkv", false), file(".pad/1", true), file("b.mkv", false)],
+            file_count: 3, total_bytes: 300, selected_bytes: 300, free_bytes: Some(199), destination: None,
+            category: Category::Tv, confidence: 1.0, library_checked: false, rule_name: String::new(),
+            then_text: String::new(), summary_text: String::new(), content: None,
+        };
+        assert_eq!(choice_default_files(&info), [false, false, false], "too big: nothing");
+        info.free_bytes = Some(200);
+        assert_eq!(choice_default_files(&info), [true, false, true], "the 200 bytes written fit exactly (the padding is never written)");
+        info.free_bytes = None;
+        assert_eq!(choice_default_files(&info), [true, false, true], "free space unknown: the usual default");
+        info.groups.clear();
+        assert_eq!(choice_default_files(&info), [true, false, true], "no groups: every file but the padding");
     }
 }

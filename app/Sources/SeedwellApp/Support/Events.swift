@@ -10,6 +10,7 @@ enum CoreEvent: Sendable {
     case needsChoice(TransferRow)
     case autoAdded(AutoAdded)
     case duplicate(id: String, name: String, trackersAdded: Int)
+    case spaceLow(volume: String, free: UInt64, waiting: UInt32)
     case addRequest(AddRequestInfo)
     case agent(AgentActivity)
     case settingsChanged(file: String, warnings: [String], restartRequired: [String])
@@ -32,6 +33,7 @@ final class CoreEvents: CoreListener, Sendable {
     func onDuplicate(id: String, name: String, trackersAdded: UInt32) {
         send(.duplicate(id: id, name: name, trackersAdded: Int(trackersAdded)))
     }
+    func onSpaceLow(volume: String, free: UInt64, waiting: UInt32) { send(.spaceLow(volume: volume, free: free, waiting: waiting)) }
     func onAddRequest(request: AddRequestInfo) { send(.addRequest(request)) }
     func onAgentActivity(activity: AgentActivity) { send(.agent(activity)) }
     func onSettingsChanged(file: String, warnings: [String], restartRequired: [String]) {

@@ -70,6 +70,10 @@ pub fn make_torrent(spec: &TorrentSpec) -> TestTorrent {
     for (p, len) in spec.files {
         let mut data = vec![0u8; *len];
         rng.fill(&mut data);
+        // BEP 47 padding is zeros (what storage reads for it): such a torrent downloads like a real one.
+        if p.starts_with(".pad/") {
+            data.fill(0);
+        }
         stream.extend_from_slice(&data);
         files.push((p.split('/').map(str::to_owned).collect::<Vec<_>>(), data));
     }
@@ -86,6 +90,10 @@ pub fn make_torrent(spec: &TorrentSpec) -> TestTorrent {
         info.extend(b"5:filesl");
         for (comps, data) in &files {
             info.push(b'd');
+            // A file under `.pad/` is a BEP 47 padding file (its data is zeros, above).
+            if comps.first().is_some_and(|c| c == ".pad") {
+                info.extend(b"4:attr1:p");
+            }
             put_int(&mut info, "length", data.len() as i64);
             info.extend(b"4:pathl");
             for c in comps {

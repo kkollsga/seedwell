@@ -303,7 +303,15 @@ impl Backend for Mock {
             items: vec![MoveItemDto { id: id_hex(&[0xbb; 20]), name: "Beta".into(), bytes: 1000, from: "/a".into(), to: "/b".into(), cross_volume: false, kind: "finished".into() }],
             total_bytes: 1000,
             cross_volume: 0,
+            skipped: Vec::new(),
         })
+    }
+    async fn follow_rules(&self, ids: Vec<TransferId>, goal: bool, priority: bool) -> Result<(), ApiError> {
+        self.log(format!("follow_rules {} goal {goal} priority {priority}", ids.len()));
+        Ok(())
+    }
+    async fn apply_rules(&self, rules: seedwell_state::RuleSet, _profiles: seedwell_state::TrackerProfiles, _cfg: seedwell_state::Config) {
+        self.log(format!("apply_rules {} groups", rules.content.len()));
     }
     async fn move_to(&self, ids: Vec<TransferId>, path: Option<std::path::PathBuf>) -> Result<seedwell_control::backend::MoveOutcome, ApiError> {
         self.log(format!("move {} to {:?}", ids.len(), path));

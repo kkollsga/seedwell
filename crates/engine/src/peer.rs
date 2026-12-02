@@ -171,6 +171,8 @@ pub(crate) struct Diag {
     pub promotions: AtomicU64,
     pub demotions: AtomicU64,
     pub wakeups: AtomicU64,
+    pub tracker_starts_prompt: AtomicU64,
+    pub tracker_starts_jittered: AtomicU64,
     pub incoming_accepted: AtomicU64,
     pub incoming_refused: AtomicU64,
     /// `incoming_refused` by [`Refusal`].

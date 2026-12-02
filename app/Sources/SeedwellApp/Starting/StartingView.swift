@@ -14,8 +14,10 @@ struct StartingActions {
     var open: (String) -> Void = { _ in }
     /// The category pill's menu: re-plan the torrent as this category.
     var changeCategory: (String, Category) -> Void = { _, _ in }
-    /// The small ×: put the popover away and leave the torrents waiting.
+    /// The small ×: Pause for every block, and the popover closes (as a click elsewhere does).
     var closePanel: () -> Void = {}
+    /// Pause on one block: the torrent stays held (a countdown stops) and the block is put away.
+    var pause: (String) -> Void = { _ in }
     /// A choice's chevron: opens or closes its checklist.
     var toggleExpanded: (String) -> Void = { _ in }
 }
@@ -69,7 +71,7 @@ struct StartingView: View {
     }
 }
 
-/// A torrent counting down: its name, what and where, the countdown, Cancel and Start.
+/// A torrent counting down: its name, what and where, the countdown, Pause, Cancel and Start.
 struct StartingRow: View {
     let block: StartingBlock
     let countdown: StartingCountdown
@@ -95,7 +97,8 @@ struct StartingRow: View {
                 }
                 .accessibilityElement(children: .combine)
             }
-            HeldButtons(actions: block.actions, cancel: { actions.cancel(block.id, $0) }, start: { actions.startNow(block.id) })
+            HeldButtons(actions: block.actions, cancel: { actions.cancel(block.id, $0) }, start: { actions.startNow(block.id) },
+                        pause: { actions.pause(block.id) })
         }
     }
 }
@@ -201,7 +204,7 @@ struct CategoryPill: View {
             }
         } label: {
             HStack(spacing: 4) {
-                Image(systemName: pill.category.symbol).font(Theme.caption.weight(.medium))
+                Image(systemName: pill.icon.map(ContentIcon.symbol) ?? pill.category.symbol).font(Theme.caption.weight(.medium))
                 Text(pill.title).font(Theme.caption.weight(.medium))
             }
             .foregroundStyle(.secondary)

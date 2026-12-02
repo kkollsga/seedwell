@@ -113,6 +113,8 @@ struct SyncPage: View {
         case .resolve(let copy, let keep):
             let original = model.syncConflicts.first { $0.copy == copy }?.original ?? copy
             actions.resolve(f, copy: copy, original: original, keep: keep) { [model] in model.loadConflicts() }
+        case .deleteEverywhere: actions.answerDeletes(f, deleteEverywhere: true)
+        case .restoreFiles: actions.answerDeletes(f, deleteEverywhere: false)
         }
     }
 }
@@ -195,6 +197,7 @@ struct SyncFolderPageView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             header
+            if let d = page.deletes { deletesBox(d).padding(.top, 12) }
             if !page.gone.isEmpty || page.reshare != nil { away.padding(.top, 12) }
             if let r = page.removal { removeStrip(r).padding(.top, 12) }
             section(page.members.title) {
@@ -273,6 +276,32 @@ struct SyncFolderPageView: View {
                 .padding(.top, 2)
             }
         }
+    }
+
+    /// Deletes held for the user (SPEC 7G.2, *Mass deletes*): what happened and the core's answers, the last one the
+    /// default (Restore Files: nothing is lost by it).
+    private func deletesBox(_ d: SyncPageDeletes) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill").font(.system(size: Theme.Icon.small)).foregroundStyle(.orange)
+            VStack(alignment: .leading, spacing: 8) {
+                Text(d.title).font(Theme.secondary.weight(.semibold))
+                Text(d.text).font(Theme.secondary).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 8) {
+                    Spacer(minLength: 8)
+                    ForEach(Array(d.buttons.enumerated()), id: \.offset) { n, b in
+                        if n == d.buttons.count - 1 {
+                            Button(b.title) { press(b) }.controlSize(.small).help(b.help).keyboardShortcut(.defaultAction)
+                                .accessibilityIdentifier("sync-deletes-\(n)")
+                        } else {
+                            Button(b.title) { press(b) }.controlSize(.small).help(b.help)
+                                .accessibilityIdentifier("sync-deletes-\(n)")
+                        }
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 12).padding(.vertical, 10)
+        .background(RoundedRectangle(cornerRadius: 8).fill(Color.orange.opacity(0.08)))
     }
 
     /// Devices gone from the folder (SPEC 7G.3): for an owner, each with *Remove…*; for a member whose owners and admins

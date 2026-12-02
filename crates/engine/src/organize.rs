@@ -174,9 +174,7 @@ pub(crate) fn plan(mi: &Metainfo, opts: &AddOptions, ctx: &PlanCtx<'_>) -> Plan 
         Some(p) => policy::resolve(
             &p.rules,
             &profile,
-            opts.rule.as_deref(),
-            mi.private,
-            category.unwrap_or(Category::Other),
+            policy::Facts { forced: opts.rule.as_deref(), private: mi.private, category: category.unwrap_or(Category::Other), name: &mi.name },
             p.private_min_seed,
             p.idle,
         ),
@@ -205,24 +203,27 @@ pub(crate) fn plan(mi: &Metainfo, opts: &AddOptions, ctx: &PlanCtx<'_>) -> Plan 
     }
 
     // ---- location ------------------------------------------------------------------------
-    // The finished location (SPEC 7A.4): the matched rule's own folder > the tracker's folder for
-    // the category > the tracker's folder > the Default rule's > the category's > the app
-    // default. The torrent keeps its own layout below it (SPEC 7A.3). Organized by status, a
+    // The finished location (SPEC 7A.4): the content group's folder > the matched rule's own folder >
+    // the tracker's folder for the category > the tracker's folder > the Default rule's > the
+    // category's > the app default. The torrent keeps its own layout below it (SPEC 7A.3). Organized by status, a
     // torrent that is not pinned starts in `Active/`; the status check files it elsewhere when it
     // belongs elsewhere (session/status.rs).
     let cat_in_effect = category.unwrap_or(Category::Other);
     let tracker = profile.profile.as_deref().zip(ctx.policy).and_then(|(id, p)| p.profiles.get(id));
     let (tracker_inc, tracker_fin) = tracker.map_or((None, None), |t| t.location_for(Some(cat_in_effect)));
     let from_rule = |own: bool| resolved.finished_dir.as_deref().filter(|_| resolved.own_finished_dir == own);
-    let finished_base = match from_rule(true).or(tracker_fin).or_else(|| from_rule(false)) {
+    let finished_base = match resolved.content_finished_dir.as_deref().or_else(|| from_rule(true)).or(tracker_fin).or_else(|| from_rule(false)) {
         Some(d) => expand_tilde(d.trim_end_matches('/')),
         None => cfg.category_locations[cat_in_effect.index()].finished.clone().unwrap_or_else(|| cfg.default_save_dir.clone()),
     };
     let save_path = opts.save_path.clone().unwrap_or_else(|| {
         if cfg.by_status { finished_base.join(crate::status::StatusFolder::Active.name()) } else { finished_base.clone() }
     });
-    // The staging root: the tracker's (for the category) > the category's > the app default.
-    let stage_root = tracker_inc
+    // The staging root: the content group's > the tracker's (for the category) > the category's > the app default.
+    let stage_root = resolved
+        .content_incomplete_dir
+        .as_deref()
+        .or(tracker_inc)
         .map(|d| expand_tilde(d.trim_end_matches('/')))
         .or_else(|| cfg.category_locations[cat_in_effect.index()].incomplete.clone())
         .or_else(|| cfg.incomplete_dir.clone());
@@ -678,6 +679,35 @@ mod tests {
         assert_eq!(placed(Some(tracker(Some(abs!("/t/all")), None, Some(abs!("/t/movies")))), rs.clone(), with("own")).finished_base, Path::new(abs!("/rule/own")));
         let explicit = AddOptions { save_path: Some(abs!("/explicit").into()), ..with("own") };
         assert_eq!(placed(Some(tracker(Some(abs!("/t/all")), None, None)), rs, explicit).save_path, Path::new(abs!("/explicit")));
+    }
+
+    /// Failure: a content group's folders lost to a tracker's or a rule's own folder, or beat a path chosen at add;
+    /// or a torrent outside the group got them.
+    #[test]
+    fn a_content_groups_folders_beat_every_other_but_an_explicit_path() {
+        use seedwell_state::rules::{ContentRule, Rule};
+        let mut rs = seedwell_state::RuleSet::default();
+        rs.add_rule(Rule { id: "own".into(), name: "own".into(), enabled: false, finished_dir: Some(abs!("/rule/own").into()), ..Rule::default() }, None).unwrap();
+        // The tiny torrent is named "test".
+        rs.add_content(ContentRule {
+            id: "tests".into(),
+            name: "Tests".into(),
+            terms: vec!["TEST".into()],
+            finished_dir: Some(abs!("/group/fin").into()),
+            incomplete_dir: Some(abs!("/group/inc").into()),
+            ..ContentRule::default()
+        })
+        .unwrap();
+        let t = || Some(tracker(Some(abs!("/t/all")), Some(abs!("/t/inc")), Some(abs!("/t/movies"))));
+        let with = AddOptions { rule: Some("own".into()), ..movie() };
+        let p = placed(t(), rs.clone(), with.clone());
+        assert_eq!((p.finished_base.as_path(), p.stage_root.as_deref()), (Path::new(abs!("/group/fin")), Some(Path::new(abs!("/group/inc")))));
+        assert_eq!(p.resolved.content.as_deref(), Some("tests"));
+        let explicit = AddOptions { save_path: Some(abs!("/explicit").into()), ..with };
+        assert_eq!(placed(t(), rs.clone(), explicit).save_path, Path::new(abs!("/explicit")));
+        // Not in the group: the rule's own folder as before.
+        rs.content[0].terms = vec!["something else".into()];
+        assert_eq!(placed(t(), rs, AddOptions { rule: Some("own".into()), ..movie() }).finished_base, Path::new(abs!("/rule/own")));
     }
 
     #[test]

@@ -34,6 +34,7 @@ sealed class Listener(App app) : CoreListener
     public void OnNeedsChoice(TransferRow row) => app.Dispatch(() => app.NeedsChoice(row));
     public void OnAutoAdded(AutoAdded added) => Notice(new NoticeEvent.AutoAdded(added));
     public void OnDuplicate(string id, string name, uint trackersAdded) => Notice(new NoticeEvent.Duplicate(id, name, trackersAdded));
+    public void OnSpaceLow(string volume, ulong free, uint waiting) => Notice(new NoticeEvent.SpaceLow(volume, free, waiting));
     public void OnAddRequest(AddRequestInfo request) => app.Dispatch(() => app.Prompts.AddRequest(request));
     // A request coming, answered (also by a chat reply) or expiring is an agent activity: the icon's dot and the request
     // toasts follow it at once (the Mac's).

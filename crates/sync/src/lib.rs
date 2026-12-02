@@ -9,6 +9,7 @@
 //! * [`store_redb`]: [`store_redb::RedbStore`], the index in one redb file per folder.
 //! * [`scan`], [`plan`], [`pull`]: disk → records, needs → steps, steps → disk.
 //! * [`conflict`], [`archive`]: conflict copy names, the archive and its retention.
+//! * [`guard`]: the mass-delete guard: deletes of most of a folder held for the user.
 //! * [`folder`]: [`folder::FolderCore`], one folder with all of the above.
 //! * [`ondemand`]: on-demand folders' items for a host (File Provider, Cloud Files), and their change feed.
 //! * [`clock`]: injected time.
@@ -35,6 +36,7 @@ pub mod conflict;
 pub mod folder;
 pub mod fs;
 pub mod global;
+pub mod guard;
 pub mod ignore;
 pub mod index;
 pub mod lazy;

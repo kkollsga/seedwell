@@ -377,6 +377,35 @@ pub fn resident_bytes() -> Option<u64> {
     }
 }
 
+/// The processor time the calling thread has used so far (user and system), or `None` when the system will not say.
+/// Unlike the wall clock it does not grow while the thread waits for a busy machine to run it: a test that bounds the
+/// cost of some work uses it, so other programs' load cannot fail it. Cheap: one system call.
+pub fn thread_cpu_time() -> Option<std::time::Duration> {
+    #[cfg(unix)]
+    {
+        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: clock_gettime only writes the timespec we pass, which lives for the call.
+        let ok = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) } == 0;
+        ok.then(|| std::time::Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32))
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+        let ticks = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+        // SAFETY: the pseudo handle of this thread needs no closing; every out-pointer is a local FILETIME.
+        unsafe {
+            let (mut created, mut exited, mut kernel, mut user) = std::mem::zeroed::<(FILETIME, FILETIME, FILETIME, FILETIME)>();
+            (GetThreadTimes(GetCurrentThread(), &mut created, &mut exited, &mut kernel, &mut user) != 0)
+                .then(|| std::time::Duration::from_nanos((ticks(kernel) + ticks(user)) * 100))
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        None
+    }
+}
+
 /// Measure this process. On Unix it runs `ps` once or twice (run it on a blocking thread); on
 /// Windows it asks the system directly.
 pub fn self_stats() -> SelfStats {
@@ -707,6 +736,26 @@ mod tests {
                 assert!(st.success());
             }
         }
+    }
+
+    /// The two ways a thread's processor time fails the tests that bound a cost with it: it grows while the thread
+    /// sleeps (it would be the wall clock again, and a busy machine would fail them), or it does not grow while the
+    /// thread works (every bound would pass).
+    #[test]
+    fn a_threads_cpu_time_grows_while_it_works_and_not_while_it_sleeps() {
+        let Some(start) = super::thread_cpu_time() else { panic!("no thread CPU time on this system") };
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let slept = super::thread_cpu_time().unwrap() - start;
+        assert!(slept < std::time::Duration::from_millis(100), "{slept:?} counted while asleep");
+        let before = super::thread_cpu_time().unwrap();
+        let t = std::time::Instant::now();
+        let mut x = 0u64;
+        while t.elapsed() < std::time::Duration::from_millis(300) {
+            x = std::hint::black_box(x.wrapping_mul(6364136223846793005).wrapping_add(1));
+        }
+        let worked = super::thread_cpu_time().unwrap() - before;
+        // Windows counts in clock ticks (about 16 ms); a busy machine may run the loop part of the time.
+        assert!(worked > std::time::Duration::from_millis(30), "{worked:?} counted for 300 ms of work");
     }
 
     /// A long-lived detached child does not keep the pipes of whoever reads our output open (Windows

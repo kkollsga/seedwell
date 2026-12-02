@@ -26,7 +26,8 @@ const RESTART_FALLBACK_SECS: u32 = 10;
 pub(crate) enum PendingAct {
     Pause,
     Resume,
-    StartNow,
+    /// `on_disk`: some of what it wants is at its destination already (`space::chosen_on_disk`).
+    StartNow { on_disk: bool },
     /// Cancel the countdown and keep the torrent held for the chooser.
     Choose,
 }
@@ -126,7 +127,49 @@ impl Session {
         if !over || !self.table.get(&id).is_some_and(|e| e.cold.pending()) {
             return;
         }
+        // What can never fit does not start by itself (the space rule, `space.rs`): it stays held, now for a choice;
+        // unless its data is at its destination already (cross-seeding), which is looked at apart first.
+        if self.space_alone(&id).is_err() {
+            self.look_for_data(id);
+            return;
+        }
         self.start_pending(id, true);
+    }
+
+    /// Whether the data of a pending torrent is at its destination, looked at off the session; the answer comes back
+    /// as [`super::SessionMsg::CountdownOnDisk`].
+    fn look_for_data(&mut self, id: TorrentId) {
+        let Some(e) = self.table.get(&id) else { return };
+        let (save, placed) = (self.save_path(&e.cold), e.cold.placed() != crate::persist::Placed::No);
+        let prios: Vec<u8> = e.cold.file_prios.as_deref().map(<[u8]>::to_vec).unwrap_or_default();
+        let sh = self.sh.clone();
+        tokio::task::spawn_blocking(move || {
+            let on_disk = crate::space::chosen_on_disk(&*sh.store, &id, &save, placed, &prios);
+            let _ = sh.session.blocking_send(super::SessionMsg::CountdownOnDisk { id, on_disk });
+        });
+    }
+
+    /// The answer of [`Session::look_for_data`], for a countdown that ended (and was not stopped meanwhile).
+    pub(super) fn countdown_on_disk(&mut self, id: TorrentId, on_disk: bool) {
+        let running = self.pending.get(&id).is_some_and(|c| c.stopped_with.is_none());
+        if self.shutting_down || !running || !self.table.get(&id).is_some_and(|e| e.cold.pending()) {
+            return;
+        }
+        match self.space_alone(&id) {
+            Err(s) if !on_disk => self.hold_for_space(id, s),
+            _ => self.start_pending(id, true),
+        }
+    }
+
+    /// A countdown that ends on a torrent that could never fit: the countdown goes, the torrent stays held for a
+    /// choice (its chooser opens with nothing ticked and says why).
+    fn hold_for_space(&mut self, id: TorrentId, s: crate::space::Shortfall) {
+        self.clear_pending(id);
+        self.sh.emit(EngineEvent::Pending { id, change: PendingChange::Chosen });
+        let name = self.table.get(&id).map(|e| e.cold.name.to_string()).unwrap_or_default();
+        let reasons = vec![ChoiceReason::NotEnoughSpace { needed: s.need, free: s.room.alone() }];
+        self.sh.emit(EngineEvent::ChoiceNeeded { id, name, reasons, origin: AddOrigin::User });
+        self.sh.emit(EngineEvent::StateChanged { id, state: TorrentState::AwaitingChoice });
     }
 
     /// The grace period is over (or the user said "start now"): release the torrent. What it does
@@ -184,8 +227,14 @@ impl Session {
                 self.mark_countdown_stopped(id, false);
                 Ok(false)
             }
-            PendingAct::StartNow => {
-                self.start_pending(id, true);
+            PendingAct::StartNow { on_disk } => {
+                // What can never fit does not start (the space rule, `space.rs`): it stays held for a choice, and the
+                // caller hears why. Data at its destination already (cross-seeding) starts: admission decides at `Ready`.
+                if let Err(s) = self.space_alone(&id).or_else(|e| if on_disk { Ok(()) } else { Err(e) }) {
+                    self.hold_for_space(id, s);
+                    return Err(EngineError::NoSpace(format!("{s}: pick what to download, or cancel the add")));
+                }
+                self.user_start(id, |s| s.start_pending(id, true));
                 Ok(false)
             }
             PendingAct::Choose => {

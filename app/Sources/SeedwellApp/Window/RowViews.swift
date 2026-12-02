@@ -280,7 +280,7 @@ struct RowCategoryPill: View {
     var body: some View {
         let active = pill.active
         let capsule = HStack(spacing: 3) {
-            Image(systemName: pill.category.symbol).font(Theme.micro)
+            Image(systemName: pill.icon.map(ContentIcon.symbol) ?? pill.category.symbol).font(Theme.micro)
             Text(pill.label).font(Theme.micro)
         }
         .foregroundStyle(active ? Color.accentColor : .secondary)

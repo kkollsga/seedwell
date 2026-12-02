@@ -315,18 +315,23 @@ mod tests {
         assert_eq!(*lock(&seen), (0..20).collect::<Vec<_>>());
     }
 
+    /// The failure: a call runs its job in place, on the caller's thread (a host's UI thread then waits for the core).
+    /// The job waits until the caller's first poll has returned: run in place, that poll could only return once the
+    /// job gave up waiting, with its result. No clock bound (a preempted test thread at utility priority took 160 ms
+    /// for a poll in the timing pass, 2026-11-29, past the 100 ms bound this test had).
     #[test]
     fn a_call_returns_at_once_and_its_result_comes_later() {
-        let f = apart(|| {
-            std::thread::sleep(Duration::from_millis(300));
-            7
+        let (go, wait_for_go) = std::sync::mpsc::channel::<()>();
+        let caller = std::thread::current().id();
+        let f = apart(move || {
+            let released = wait_for_go.recv_timeout(Duration::from_secs(30)).is_ok();
+            (released, std::thread::current().id() != caller)
         });
         let mut f = pin!(f);
-        let (took, p) = first_poll(f.as_mut());
-        // A call run in place would take the job's 300 ms; the bound leaves room for a preempted test thread at utility
-        // priority (it once took over 20 ms in the timing pass, 2026-11-11).
-        assert!(p.is_pending() && took < Duration::from_millis(100), "{took:?}");
-        assert_eq!(wait(f), 7);
+        let (_, p) = first_poll(f.as_mut());
+        assert!(p.is_pending(), "the first poll had the result: the job ran in place");
+        go.send(()).unwrap();
+        assert_eq!(wait(f), (true, true), "the job ran after the poll, off the caller's thread");
     }
 
     #[test]
@@ -338,12 +343,20 @@ mod tests {
         assert_eq!(wait(lane.run(|| 5)), 5, "the lane still runs");
     }
 
+    /// The failure: `within` waits for its job to end (joins its thread, or waits on the result past its wait) instead
+    /// of giving up when its wait is over, or gives up before it. The job is held until `within` has returned: had it
+    /// waited for the job, the job would have been let go by its own timeout first and said so. No clock upper bound
+    /// (the whole test process stalled for over a second in a timing pass under memory pressure, 2026-12-02, past the
+    /// 300 ms bound this test had).
     #[test]
     fn within_gives_up_after_its_wait() {
+        let (go, wait_for_go) = mpsc::channel::<()>();
         let at = Instant::now();
-        assert_eq!(within(Duration::from_millis(30), || std::thread::sleep(Duration::from_secs(1))), None);
-        assert!(at.elapsed() < Duration::from_millis(300));
-        assert_eq!(within(Duration::from_secs(1), || 3), Some(3));
+        let got = within(Duration::from_millis(30), move || wait_for_go.recv_timeout(Duration::from_secs(30)).is_ok());
+        assert!(at.elapsed() >= Duration::from_millis(30), "gave up before its wait: {:?}", at.elapsed());
+        assert_eq!(got, None, "waited for the job to end (it ran out of its own wait): {:?}", at.elapsed());
+        let _ = go.send(());
+        assert_eq!(within(Duration::from_secs(30), || 3), Some(3));
     }
 
     #[test]

@@ -24,6 +24,31 @@ pub enum FolderState {
     Missing,
     /// Something keeps failing (the reason is in `error`).
     Error,
+    /// Waiting for the user: more than 60 % of its files were deleted here at once, and those deletes are held
+    /// (`deletes_held`, SPEC §7G.2, *Mass deletes*). Everything else still syncs.
+    DeletesHeld,
+}
+
+/// What *Restore Files* did ([`crate::SyncHandle::restore_deleted`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Restored {
+    /// Files fetched again from the other devices.
+    pub fetching: u64,
+    /// Files no other device has: they cannot come back, and were recorded deleted (the user is told; they may be in
+    /// the Trash).
+    pub only_here: u64,
+}
+
+/// Deletes this device holds for its user (SPEC §7G.2, *Mass deletes*): `files` of the folder's `of` files were
+/// deleted here at once. None of them is recorded or sent until the user chooses: Delete Everywhere
+/// ([`crate::SyncHandle::confirm_deletes`]), Restore Files ([`crate::SyncHandle::restore_deleted`]) or Stop Syncing
+/// (the folder's removal).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeletesHeld {
+    /// Files deleted here.
+    pub files: u64,
+    /// Of the folder's files (when the hold began).
+    pub of: u64,
 }
 
 /// A folder's *Read only* (SPEC §7G.1) as a device has it ([`crate::SyncHandle::read_only_state`]).
@@ -128,6 +153,9 @@ pub struct FolderStatus {
     pub reshare: bool,
     /// While it scans (`state` is `Scanning`): the phase and how far it is, for the app's words and ring (SPEC §7G.2).
     pub scan: Option<seedwell_sync::scan::ScanProgress>,
+    /// Deletes held for the user (the state is `DeletesHeld` once the folder settles; this is set from the moment
+    /// they are held, whatever the folder does meanwhile).
+    pub deletes_held: Option<DeletesHeld>,
 }
 
 /// A member of a folder or channel that has not been connected for a day or more (or never here).

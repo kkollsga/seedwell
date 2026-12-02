@@ -155,7 +155,7 @@ struct RowList<Header: View>: View {
     private func hasList(_ row: ListRow) -> Bool {
         switch row.disclosure {
         case .files: true
-        case .choice: (ChoiceStore.shared.loaded(row.id)?.fileFlags().count ?? 0) > 1
+        case .choice: (ChoiceStore.shared.loaded(row.id)?.fileCount() ?? 0) > 1
         case nil: false
         }
     }

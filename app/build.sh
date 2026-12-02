@@ -315,7 +315,7 @@ cat > "$FPX/Contents/Info.plist" <<PLIST
     <key>CFBundleShortVersionString</key><string>$VERSION</string>
     <key>CFBundleVersion</key><string>$BUILD_NUMBER</string>
     <key>LSMinimumSystemVersion</key><string>15.0</string>
-    <key>NSHumanReadableDescription</key><string>Shows Seedwell's on-demand folders in Finder.</string>
+    <key>NSHumanReadableDescription</key><string>Shows Seedwell's synced folders in Finder.</string>
     <key>NSExtension</key>
     <dict>
         <key>NSExtensionPointIdentifier</key><string>com.apple.fileprovider-nonui</string>
@@ -328,7 +328,7 @@ cat > "$FPX/Contents/Info.plist" <<PLIST
                 <key>NSExtensionFileProviderActionIdentifier</key><string>io.github.kkollsga.Seedwell.keep</string>
                 <key>NSExtensionFileProviderActionName</key><string>Always Keep on This Mac</string>
                 <key>NSExtensionFileProviderActionActivationRule</key>
-                <string>SUBQUERY ( fileproviderItems, \$fileproviderItem, \$fileproviderItem.userInfo.keep == NO ).@count > 0</string>
+                <string>SUBQUERY ( fileproviderItems, \$fileproviderItem, \$fileproviderItem.userInfo.keep == NO AND \$fileproviderItem.userInfo.full != YES ).@count > 0</string>
             </dict>
             <dict>
                 <key>NSExtensionFileProviderActionIdentifier</key><string>io.github.kkollsga.Seedwell.unkeep</string>

@@ -144,7 +144,7 @@ fn other_value(control: &SettingsControl) -> Option<(SettingKey, SettingsValue)>
             let o = options.iter().find(|o| o.enabled && &o.id != selected)?;
             (key.clone(), SettingsValue::Choice { id: o.id.clone() })
         }
-        SettingsControl::Checklist { key, checks, .. } | SettingsControl::Chips { key, checks, .. } => {
+        SettingsControl::Checklist { key, checks, .. } | SettingsControl::Chips { key, checks, .. } | SettingsControl::IconGrid { key, icons: checks, .. } => {
             let c = checks.iter().find(|c| !c.checked).or(checks.first())?;
             (key.clone(), SettingsValue::Choice { id: c.id.clone() })
         }
@@ -339,8 +339,9 @@ fn every_settings_control_has_a_cli_path_that_ends_in_the_same_state() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
-    // The window was really walked: a setting of each kind of store, and the ones the user keeps.
-    for k in ["DownloadLimit", "ListenPort", "LaunchAtLogin", "UpdatesAutoInstall", "WatchMode { index: 0 }", "DefaultGoalRatio", "DeviceName", "SyncPort", "AgentPermission", "UpdatesDevBuilds", "TypeFinishedDir { category: Movie }", "SparkleCheck"] {
+    // The window was really walked: a setting of each kind of store, and the ones the user keeps. (The content types'
+    // folders are edited in Settings › Rules › Folders by content now, with the same keys: `settings_rules_tests`.)
+    for k in ["DownloadLimit", "ListenPort", "LaunchAtLogin", "UpdatesAutoInstall", "WatchMode { index: 0 }", "DefaultGoalRatio", "DeviceName", "SyncPort", "AgentPermission", "UpdatesDevBuilds", "SparkleCheck"] {
         assert!(seen.contains(k), "{k} was not found in the window: {seen:?}");
     }
     for p in ["seedwell proxy", "seedwell settings set --file rules|trackers", "seedwell log trackers --clear", "seedwell update now"] {

@@ -15,6 +15,19 @@ use seedwell_engine::*;
 
 const DELAY: u32 = 3;
 
+/// How long a test waits for the first announce of an AUTOMATIC start (a countdown that ran out, a launch). The
+/// tracker hub delays the first announce of an automatic session by a random 0 to 5 s (`MachineConfig::start_jitter`,
+/// so many torrents starting together do not reach a tracker at once), after the files' check. A 5 s bound failed when
+/// the draw was near the top on a loaded machine (2026-12-02, beside the scale tests); a torrent that never starts
+/// still fails it. A start the user asked for (Start now, `start_now`, the chooser) has no jitter: its first announce
+/// is bounded by `USER_ANNOUNCE_SECS`.
+const FIRST_ANNOUNCE_SECS: u64 = 15;
+
+/// Bound for the first announce of a start the user asked for: no jitter, only the gate's 1 s for a host's first
+/// request (`GateConfig::initial_tokens`) and a loaded machine. Well under the 5 s jitter, so a jittered start fails it
+/// often (a draw under 2 s alone passes).
+const USER_ANNOUNCE_SECS: u64 = 3;
+
 fn movie(announce: Option<String>, seed: u64) -> TestTorrent {
     make_torrent(&TorrentSpec {
         name: "Night.of.the.Living.Dead.1968.1080p.BluRay.x264-GRP",
@@ -101,7 +114,7 @@ async fn a_pending_torrent_is_silent_for_the_whole_wait_and_starts_at_the_deadli
     wait_for("start", 10, || async { (state_of(&n, &t.id).await != TorrentState::Pending).then_some(()) }).await;
     assert!(began.elapsed() >= Duration::from_millis(2900), "started after {:?}", began.elapsed());
     assert!(n.row(&t.id).await.unwrap().pending.is_none());
-    wait_for("announce", 10, || async { (!tracker.log_for(&t.id).is_empty()).then_some(()) }).await;
+    wait_for("announce", FIRST_ANNOUNCE_SECS, || async { (!tracker.log_for(&t.id).is_empty()).then_some(()) }).await;
     wait_done(&n, &t.id, 30).await;
     let log = tracker.log_for(&t.id);
     assert_eq!(log.first().and_then(|a| a.event.as_deref()), Some("started"), "{log:?}");
@@ -135,7 +148,7 @@ async fn pause_holds_the_torrent_until_resume_or_start_now() {
     assert!(!p.paused && p.remaining_ms >= 2500, "{p:?}");
     wait_event(&mut ev, 10, |e| matches!(e, EngineEvent::Pending { change: PendingChange::Started, .. })).await;
     assert_ne!(state_of(&n, &t.id).await, TorrentState::Pending);
-    wait_for("announce", 10, || async { (!tracker.log_for(&t.id).is_empty()).then_some(()) }).await;
+    wait_for("announce", FIRST_ANNOUNCE_SECS, || async { (!tracker.log_for(&t.id).is_empty()).then_some(()) }).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -147,9 +160,14 @@ async fn start_now_starts_at_once_even_from_a_paused_countdown() {
     n.h.pending_pause(t.id).await.unwrap();
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(tracker.log_for(&t.id).is_empty());
+    let asked = Instant::now();
     n.h.start_now(t.id).await.unwrap();
     assert_ne!(state_of(&n, &t.id).await, TorrentState::Pending);
-    wait_for("announce", 5, || async { (!tracker.log_for(&t.id).is_empty()).then_some(()) }).await;
+    // Failure caught: Start now waiting out the start jitter (a random 0 to 5 s) before the tracker hears of it.
+    wait_for("announce", USER_ANNOUNCE_SECS, || async { (!tracker.log_for(&t.id).is_empty()).then_some(()) }).await;
+    let log = tracker.log_for(&t.id);
+    assert_eq!(log[0].event.as_deref(), Some("started"), "{log:?}");
+    assert!(log[0].at.duration_since(asked) < Duration::from_secs(USER_ANNOUNCE_SECS), "{:?}", log[0].at.duration_since(asked));
     // It is not pending any more: a second call says so.
     assert!(matches!(n.h.start_now(t.id).await, Err(EngineError::Invalid(_))));
 }
@@ -162,14 +180,14 @@ async fn a_zero_delay_start_now_a_paused_add_and_a_chosen_selection_skip_the_wai
     let n = node(grace(0)).await;
     let a = n.h.add_torrent_file(t0.bytes.clone(), AddOptions::default()).await.unwrap();
     assert!(a.pending.is_none());
-    wait_for("immediate announce", 5, || async { (!tracker.log_for(&t0.id).is_empty()).then_some(()) }).await;
+    wait_for("immediate announce", FIRST_ANNOUNCE_SECS, || async { (!tracker.log_for(&t0.id).is_empty()).then_some(()) }).await;
 
     // A delay is set, but the caller says now (CLI `--now`).
     let n = node(grace(30)).await;
     let t1 = movie(Some(tracker.url()), 37);
     let a = n.h.add_torrent_file(t1.bytes.clone(), AddOptions { start_now: true, ..Default::default() }).await.unwrap();
     assert!(a.pending.is_none());
-    wait_for("announce", 5, || async { (!tracker.log_for(&t1.id).is_empty()).then_some(()) }).await;
+    wait_for("announce", USER_ANNOUNCE_SECS, || async { (!tracker.log_for(&t1.id).is_empty()).then_some(()) }).await;
 
     // Paused adds and adds with a file selection are the caller's decision already.
     let t2 = movie(Some(tracker.url()), 39);
@@ -204,7 +222,7 @@ async fn a_restart_keeps_the_torrent_held_with_a_fresh_countdown() {
     assert!(tracker.log_for(&t.id).is_empty());
     wait_for("start", 10, || async { (n.row(&t.id).await.unwrap().state != TorrentState::Pending).then_some(()) }).await;
     assert!(began.elapsed() >= Duration::from_millis(2800), "{:?}", began.elapsed());
-    wait_for("announce", 10, || async { (!tracker.log_for(&t.id).is_empty()).then_some(()) }).await;
+    wait_for("announce", FIRST_ANNOUNCE_SECS, || async { (!tracker.log_for(&t.id).is_empty()).then_some(()) }).await;
 }
 
 /// The user's pause of a torrent in its countdown (`pause`, as the CLI and agents do, or Pause All)
@@ -246,7 +264,7 @@ async fn a_paused_countdown_stays_paused_across_a_restart() {
         wait_for("started", 10, || async { (n.row(id).await?.state != TorrentState::Pending).then_some(()) }).await;
     }
     assert_ne!(n.row(&t.id).await.unwrap().state, TorrentState::Paused);
-    wait_for("announce", 10, || async { (!tracker.log_for(&u.id).is_empty()).then_some(()) }).await;
+    wait_for("announce", FIRST_ANNOUNCE_SECS, || async { (!tracker.log_for(&u.id).is_empty()).then_some(()) }).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -265,7 +283,7 @@ async fn choosing_files_cancels_the_countdown_and_keeps_the_torrent_held() {
     assert!(tracker.log_for(&t.id).is_empty());
     n.h.confirm_choice(t.id, ChoiceSelection::Default).await.unwrap();
     assert_ne!(state_of(&n, &t.id).await, TorrentState::AwaitingChoice);
-    wait_for("announce", 5, || async { (!tracker.log_for(&t.id).is_empty()).then_some(()) }).await;
+    wait_for("announce", FIRST_ANNOUNCE_SECS, || async { (!tracker.log_for(&t.id).is_empty()).then_some(()) }).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -336,4 +354,60 @@ async fn a_watch_folder_auto_add_waits_too() {
     assert_eq!(row.state, TorrentState::Pending);
     assert!(row.pending.is_some());
     wait_event(&mut ev, 10, |e| matches!(e, EngineEvent::Pending { change: PendingChange::Started, .. })).await;
+}
+
+/// Failure caught: a user's resume of a paused torrent waiting out the start jitter, in particular when the resume
+/// arrives while the pause's `stopped` is still being answered (the mock logs `stopped` before it answers, so a quick
+/// resume races it); the tracker set has to carry the user's mark over to the start that follows the answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_users_resume_announces_at_once() {
+    let tracker = MockTracker::start(60).await;
+    let t = movie(Some(tracker.url()), 41);
+    let n = node(grace(0)).await;
+    n.h.add_torrent_file(t.bytes.clone(), AddOptions::default()).await.unwrap();
+    wait_for("first announce", FIRST_ANNOUNCE_SECS, || async { (!tracker.log_for(&t.id).is_empty()).then_some(()) }).await;
+    n.h.pause(&[t.id]);
+    wait_for("stopped", FIRST_ANNOUNCE_SECS, || async {
+        tracker.log_for(&t.id).iter().any(|a| a.event.as_deref() == Some("stopped")).then_some(())
+    })
+    .await;
+    let asked = Instant::now();
+    n.h.resume(&[t.id]);
+    wait_for("started again", USER_ANNOUNCE_SECS, || async {
+        (tracker.log_for(&t.id).iter().filter(|a| a.event.as_deref() == Some("started")).count() == 2).then_some(())
+    })
+    .await;
+    let log = tracker.log_for(&t.id);
+    let at = log.iter().filter(|a| a.event.as_deref() == Some("started")).nth(1).unwrap().at;
+    assert!(at.duration_since(asked) < Duration::from_secs(USER_ANNOUNCE_SECS), "{:?}", at.duration_since(asked));
+    // The driver was told it is a user start (the first, automatic add was not one).
+    let d = n.h.diagnostics();
+    assert_eq!((d.tracker_starts_prompt, d.tracker_starts_jittered), (1, 1), "{d:?}");
+}
+
+/// Failure caught: the user's mark outliving a start that could not happen (Start now on a torrent that the queue
+/// holds back) and exempting the queue's later promotion from the start jitter. The promotion is an automatic start:
+/// the driver is told so (`tracker_starts_jittered`), and no user start was counted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_now_that_the_queue_holds_back_leaves_the_later_promotion_jittered() {
+    let tracker = MockTracker::start(60).await;
+    let a = movie(Some(tracker.url()), 51);
+    let b = movie(Some(tracker.url()), 52);
+    let n = node(|c| {
+        grace(0)(c);
+        c.max_active_downloads = 1;
+    })
+    .await;
+    n.h.add_torrent_file(a.bytes.clone(), AddOptions::default()).await.unwrap();
+    n.h.add_torrent_file(b.bytes.clone(), AddOptions { start_now: true, ..Default::default() }).await.unwrap();
+    wait_for("second queued", 10, || async { (state_of(&n, &b.id).await == TorrentState::Queued).then_some(()) }).await;
+    // The first torrent registers with its tracker once its check is done: an automatic start.
+    wait_for("first torrent's start", 10, || async { (n.h.diagnostics().tracker_starts_jittered == 1).then_some(()) }).await;
+    let d = n.h.diagnostics();
+    assert_eq!((d.tracker_starts_prompt, d.tracker_starts_jittered), (0, 1), "{d:?}");
+    // A slot frees up (the user pauses the first): the queue promotes the second by itself.
+    n.h.pause(&[a.id]);
+    wait_for("second promoted", 10, || async { (state_of(&n, &b.id).await != TorrentState::Queued).then_some(()) }).await;
+    wait_for("promotion told to the tracker", 10, || async { (n.h.diagnostics().tracker_starts_jittered == 2).then_some(()) }).await;
+    assert_eq!(n.h.diagnostics().tracker_starts_prompt, 0, "the queued start's mark lingered");
 }

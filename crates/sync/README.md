@@ -69,8 +69,9 @@ compares every read after random op sequences.
   derived tables always match their records.
 * **Durability:** `Immediate` (default) fsyncs before `apply` returns. `Eventual` commits without fsync; a crash
   rolls back to the last durable commit, losing those batches whole (for recomputable work: scans, remote batches,
-  whose `max_seq` rolls back with them). The puller commits finished steps in batches (every 64 steps and at the end
-  of a round), after `Fs::sync_dir` made the directories they changed durable, so a record is never ahead of the
+  whose `max_seq` rolls back with them). The puller commits finished steps in batches (every 1024 steps or 1 GB of
+  files, and at the end of a round), after the directories they changed were made durable (each synced without
+  order, then one full flush per drive), so a record is never ahead of the
   disk; if a crash comes between a file landing and its record, the scanner adopts the finished file as the version
   it was pulled for. `local_since` (what peers are sent from) flushes first, so a sequence a peer has seen is never
   reused.

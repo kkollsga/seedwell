@@ -251,6 +251,8 @@ import os
         statusMenu = StatusMenuController(core: core, commands: commands, settings: settings)
         let notifier = StartingNotifier(commands: commands, choices: choices) { [weak self] in self?.statusMenu?.statusButton }
         startingNotifier = notifier
+        // The chooser window's Pause puts the notifier's block away too (the torrent stays held).
+        ChoiceStore.shared.pause = { [weak notifier] id in notifier?.actions.pause(id) }
         statusMenu?.onWillOpen = { [weak notifier] in notifier?.stepAside() }
         commands.arrivals.onArrival = { [weak main] id in main?.newDownload(id) }
         commands.arrivals.note(core.snapshot())  // the baseline: what is downloading now is not new
@@ -319,7 +321,7 @@ import os
     /// A stall of the main thread over a second is noted (the developer log's `ui-stall`, with its length and the last UI
     /// action; stderr in debug builds and test runs), and so is a stutter (`ui-stutter`: shorter stalls holding it up for
     /// most of a few seconds). A snapshot render or QA run that hangs for two seconds, or stutters, fails; the renderer's
-    /// own captures (`RendererCaptures`) are not a stutter.
+    /// own captures (`RendererCaptures`, up to `capture_excused_ms` each) are neither a stall nor a stutter.
     private func startWatchdog() {
         let testRun = options.renderSnapshots != nil || options.qaControl != nil
         let log = self.log
@@ -427,6 +429,9 @@ import os
             statusMenu?.refreshIcon()
         case .duplicate(let id, let name, let added):
             notice(.duplicate(id: id, name: name, trackersAdded: UInt32(clamping: added)))
+        case .spaceLow(let volume, let free, let waiting):
+            notice(.spaceLow(volume: volume, free: free, waiting: waiting))
+            statusMenu?.refreshIcon()
         case .addRequest(let r):
             chooserWindows.showAddRequest(r, commands: commands)
         case .agent(let a):

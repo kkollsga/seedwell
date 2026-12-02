@@ -47,6 +47,51 @@ extension Category {
     }
 }
 
+/// The Mac's symbols for the icons of a content group (the core's ids, `contentIcons()`; SPEC §7.1). An id this build
+/// does not know is drawn as the tag.
+enum ContentIcon {
+    static func symbol(_ id: String) -> String {
+        switch id {
+        case "tv": "tv"
+        case "movie": "film"
+        case "reality": "person.2"
+        case "documentary": "video"
+        case "comedy": "theatermasks"
+        case "crime": "magnifyingglass"
+        case "kids": "teddybear"
+        case "anime": "sparkles"
+        case "cooking": "fork.knife"
+        case "home": "house"
+        case "sport": "sportscourt"
+        case "fitness": "figure.run"
+        case "cars": "car"
+        case "nature": "leaf"
+        case "animals": "pawprint"
+        case "travel": "airplane"
+        case "news": "newspaper"
+        case "science": "atom"
+        case "space": "moon.stars"
+        case "history": "building.columns"
+        case "education": "graduationcap"
+        case "music": "music.note"
+        case "concert": "music.mic"
+        case "podcast": "mic"
+        case "audiobook": "headphones"
+        case "book": "book"
+        case "comics": "text.bubble"
+        case "art": "paintpalette"
+        case "photo": "photo"
+        case "home-video": "video.circle"
+        case "games": "gamecontroller"
+        case "apps": "square.grid.2x2"
+        case "world": "globe"
+        case "star": "star"
+        case "heart": "heart"
+        default: "tag"
+        }
+    }
+}
+
 enum Windows {
     /// Every window is pinned to sRGB. With the display's own wide-gamut profile AppKit builds one
     /// colour conversion per colour-space pair (about 140 KB per tone curve) and never frees it;

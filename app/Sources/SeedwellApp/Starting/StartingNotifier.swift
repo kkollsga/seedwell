@@ -54,11 +54,13 @@ extension TransferRow {
         // The checklists the core loaded or forgot are the chooser window's and the window's list's too.
         if store.choices?.ids() != before { store.changed() }
         switch page.show {
-        case let .show(stays):
+        case .show:
+            // A click elsewhere may take it away: putting it away in any way is Pause for every block (`dismiss`).
             show(tickMs: page.tickMs)
-            // While someone has to choose, a click elsewhere must not take the popover away.
-            popover?.behavior = stays ? .applicationDefined : .transient
-        case .quiet: stopTicking()
+        case .quiet:
+            // Every torrent was put away (Pause on the last block): nothing left to show.
+            stopTicking()
+            if !pinned { close() }
         case .close: if !pinned { close() }
         }
         qaFit()
@@ -70,11 +72,19 @@ extension TransferRow {
         refresh()
     }
 
-    /// The menu bar menu opens on the same spot: the popover steps aside for it and stays put for these torrents.
+    /// The menu bar menu opens on the same spot: the popover steps aside for it, which is Pause for every block.
     func stepAside() {
         guard isShown else { return }
-        starting.dismissAll()
         close()
+        dismiss()
+    }
+
+    /// Put away in any way (the ×, a click elsewhere, Escape, the menu opening over it): Pause for every block it
+    /// shows, one core path (`Starting.dismissAll`). Each torrent stays held; a countdown stops. The core puts the
+    /// blocks away at once and answers within 40 ms (a busy engine's countdown stop goes on by itself).
+    private func dismiss() {
+        starting.dismissAll()
+        refresh()
     }
 
     func close() {
@@ -141,6 +151,10 @@ extension TransferRow {
             self?.refresh()
         },
         closePanel: { [weak self] in self?.stepAside() },
+        pause: { [weak self] id in
+            self?.starting.pause(id: id)
+            self?.refresh()
+        },
         toggleExpanded: { [weak self] id in
             self?.starting.toggleExpanded(id: id)
             self?.refresh()
@@ -154,9 +168,9 @@ extension TransferRow {
         guard popover == nil || popover?.isShown == false else { return }
         guard let button = anchor(), button.window != nil else { return }
         let p = NSPopover()
-        // Closes when the user clicks elsewhere; the countdown goes on and the menu has the same actions.
-        // Not while a choice is pending: then it stays until Start, Cancel or its ×.
-        p.behavior = model.page.show == .show(stays: true) ? .applicationDefined : .transient
+        // Closes when the user clicks elsewhere (or presses Escape where no block owns it): that is Pause for every
+        // block (`popoverDidClose`); the torrents wait in the menu and the main window.
+        p.behavior = .transient
         p.animates = true
         p.appearance = NSApp.appearance
         p.delegate = self
@@ -193,10 +207,10 @@ extension TransferRow {
     }
 
     func popoverDidClose(_ notification: Notification) {
-        // Closed by the user (a click elsewhere, Escape): not again for the torrents it showed.
-        starting.dismissAll()
+        // Closed by the user (a click elsewhere, Escape): Pause for every block it showed.
         stopTicking()
         popover = nil
+        dismiss()
     }
 
     private func startTicking(_ ms: UInt32) {
@@ -227,11 +241,18 @@ extension TransferRow {
         if case .choice = b.state { starting.toggleExpanded(id: id); refresh() } else { actions.chooseFiles(id) }
     }
 
+    /// QA: the popover put away as a click elsewhere or its × does (Pause for every block).
+    func qaDismiss() {
+        guard isShown else { return dismiss() }
+        stepAside()
+    }
+
     /// QA stand-ins for clicks in the checklist: `ok`, `cancel`, `all`, `none`, `fold` (opens or closes the block),
-    /// `open` (every group), `toggle <part of a row's title>`.
+    /// `open` (every folder), `toggle <part of a row's title>`, `later` (the block's Pause).
     func qaChoice(_ verb: String, id: String, arg: String) {
         let c = store.loaded(id)
         switch verb {
+        case "later": actions.pause(id)
         case "ok": actions.confirm(id)
         case "cancel": actions.cancel(id, arg.hasSuffix("keep"))
         case "title": actions.open(id)

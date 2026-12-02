@@ -76,6 +76,13 @@ pub trait FileHandle: Send {
     fn sync_barrier(&self) -> io::Result<()> {
         self.sync_all()
     }
+    /// Hands the file's data to the drive, neither ordered before what is written after it nor waiting for the medium
+    /// (macOS `fsync`, a fraction of a barrier's cost on a disk where a barrier is a full flush, as on a USB disk;
+    /// `fsync` elsewhere, which is durable at once). Durable, and ordered before what comes after, only from the next
+    /// [`Fs::full_flush`]: a file synced so is renamed into place only after one.
+    fn sync_unordered(&self) -> io::Result<()> {
+        self.sync_barrier()
+    }
 }
 
 /// The operations the scanner and the puller need.
@@ -115,6 +122,33 @@ pub trait Fs: Send + Sync {
     /// created, renamed into or out of it and removed from it since. Without it a crash can undo a rename even
     /// after the file's own data was synced.
     fn sync_dir(&self, rel: &str) -> io::Result<()>;
+    /// Hands a directory's entries to the drive as [`FileHandle::sync_unordered`] hands a file's data: neither ordered
+    /// before what is written after it nor waited for (macOS: a plain `fsync`, 0.2 ms where [`Self::sync_dir`] is a
+    /// full flush of 15 ms, as on a USB disk). Durable only from the next [`Self::full_flush`] on its drive (or
+    /// [`Self::sync_dir`]), so a round that changed many directories syncs each so and flushes once (`pull.rs`).
+    /// Elsewhere it is [`Self::sync_dir`] (Linux: `fsync`, durable at once; Windows: nothing to flush).
+    fn sync_dir_unordered(&self, rel: &str) -> io::Result<()> {
+        self.sync_dir(rel)
+    }
+    /// What [`Self::sync_dir_unordered`] and [`FileHandle::sync_barrier`] hand to the drive is durable only after a
+    /// [`Self::full_flush`] (macOS, and the in-memory model). `false` where each is durable on its own (Linux `fsync`)
+    /// or there is nothing to flush (Windows): the puller then makes no full flush after a commit's directories.
+    fn syncs_need_a_full_flush(&self) -> bool {
+        true
+    }
+    /// Empties the cache of the drive that holds `near` (a path in the folder): what was handed to that drive before
+    /// ([`FileHandle::sync_unordered`], [`FileHandle::sync_barrier`], [`Self::sync_dir_unordered`]) is on the medium. A folder can hold another disk
+    /// mounted below it, whose drive this leaves alone ([`Self::volume_of`] tells them apart). (macOS `F_FULLFSYNC` on
+    /// `near`'s directory; elsewhere the files' own `fsync` made them durable already.)
+    fn full_flush(&self, near: &str) -> io::Result<()> {
+        self.sync_dir(near.rsplit_once('/').map_or("", |(dir, _)| dir))
+    }
+    /// An id of the volume that holds `rel`, the same for two paths exactly when they are on one disk (`0` where a
+    /// filesystem is one volume): one [`Self::full_flush`] covers what was synced on that volume.
+    fn volume_of(&self, rel: &str) -> io::Result<u64> {
+        let _ = rel;
+        Ok(0)
+    }
     /// Why this filesystem cannot hold an item named `name` (one path component), or `None`: the
     /// puller does not try such a path (see [`crate::pull::Unsupported`]).
     fn name_problem(&self, name: &str) -> Option<&'static str> {

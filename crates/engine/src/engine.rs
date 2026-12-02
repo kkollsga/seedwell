@@ -631,6 +631,9 @@ impl EngineHandle {
                 let mut c = organize::plan(&mi, &job.opts, &ctx).choice.unwrap_or_default();
                 c.awaiting = true;
                 c.needs_choice = true;
+                // Held without a reason of its own (the caller asked for the hold) all the same.
+                crate::choice::nothing_when_too_big(&mut c, &mi);
+                c.file_list = crate::choice::file_list(&mi);
                 return Ok(c);
             }
             let placement = if job.placed { sh.store.load_placement(&id).ok().flatten() } else { None };
@@ -666,6 +669,7 @@ impl EngineHandle {
             preview.rule_name = organize::rule_name(sh.policy().as_deref(), job.rule.as_deref());
             preview.goal = job.goal;
             preview.private = mi.private;
+            preview.file_list = crate::choice::file_list(&mi);
             Ok(preview)
         })
         .await
@@ -688,10 +692,19 @@ impl EngineHandle {
             ChoiceSelection::Files(p) => p,
             ChoiceSelection::Default => {
                 let c = self.choice(id).await?;
+                // A torrent that does not fit has nothing ticked by default (padding aside): say why, not just
+                // "nothing is selected".
+                let wanted = c.file_list.iter().zip(&c.files).any(|(f, on)| *on && !f.padding);
+                let written: u64 = c.file_list.iter().filter(|f| !f.padding).map(|f| f.length).sum();
+                if let Some(free) = c.free_bytes.filter(|free| !wanted && written > *free) {
+                    return Err(EngineError::NoSpace(crate::space::not_enough_space_text(free)));
+                }
                 c.files.iter().map(|on| if *on { FilePriority::Normal } else { FilePriority::Skip }).collect()
             }
         };
-        self.call(|reply| Cmd::ConfirmChoice { id, prios, reply }).await?
+        let raw: Vec<u8> = prios.iter().map(|p| p.to_u8()).collect();
+        let on_disk = self.chosen_on_disk(id, Some(raw)).await;
+        self.call(|reply| Cmd::ConfirmChoice { id, prios, on_disk, reply }).await?
     }
 
     /// Cancel the chooser of a torrent in state `AwaitingChoice`: it is removed and leaves nothing
@@ -713,7 +726,8 @@ impl EngineHandle {
 
     /// Start a pending torrent now, as the add would have at once.
     pub async fn start_now(&self, id: TorrentId) -> Result<(), EngineError> {
-        self.pending_act(id, crate::session::pending::PendingAct::StartNow).await.map(|_| ())
+        let on_disk = self.chosen_on_disk(id, None).await;
+        self.pending_act(id, crate::session::pending::PendingAct::StartNow { on_disk }).await.map(|_| ())
     }
 
     /// Cancel the countdown of a pending torrent because the user wants to choose files: it stays
@@ -901,7 +915,22 @@ impl EngineHandle {
 
     /// Per-file priorities in file order (`Skip` = do not download).
     pub async fn set_file_priorities(&self, id: TorrentId, p: Vec<FilePriority>) -> Result<(), EngineError> {
-        self.call(|reply| Cmd::SetFilePriorities(id, p, reply)).await?
+        let on_disk = self.chosen_on_disk(id, Some(p.iter().map(|x| x.to_u8()).collect())).await;
+        self.call(|reply| Cmd::SetFilePriorities(id, p, on_disk, reply)).await?
+    }
+
+    /// For a torrent held for a choice or a countdown: is any of what `prios` (`None`: its current choice) chooses at
+    /// its destination already? Looked at off the session (`space::chosen_on_disk`); `false` for any other torrent.
+    async fn chosen_on_disk(&self, id: TorrentId, prios: Option<Vec<u8>>) -> bool {
+        let Ok(Ok(job)) = self.call(|reply| Cmd::ChoiceInfo(id, reply)).await else { return false };
+        if !job.awaiting {
+            return false;
+        }
+        let sh = self.sh.clone();
+        let prios = prios.unwrap_or(job.prios);
+        tokio::task::spawn_blocking(move || crate::space::chosen_on_disk(&*sh.store, &id, &job.save_path, job.placed, &prios))
+            .await
+            .unwrap_or(false)
     }
 
     /// Seeding goal.
@@ -913,6 +942,13 @@ impl EngineHandle {
     /// [`EngineHandle::set_seed_goal`]). The goal follows later edits of the rules again.
     pub fn clear_seed_goal(&self, ids: &[TorrentId]) {
         self.send(Cmd::ClearSeedGoal(ids.to_vec()));
+    }
+
+    /// Hand the seeding goal (`goal`) and/or the priority (`priority`) of these torrents back to their rules (Settings ›
+    /// Rules › Run on Existing): only the values named, set by hand, are dropped, and the rules in force apply at once.
+    /// The floor, the action at goal and the upload limit always follow the rules already.
+    pub fn follow_rules(&self, ids: &[TorrentId], goal: bool, priority: bool) {
+        self.send(Cmd::FollowRules(ids.to_vec(), goal, priority));
     }
 
     /// Choose the category (`None` hands the choice back to detection). The rule is
@@ -1235,6 +1271,8 @@ impl EngineHandle {
             promotions: g(&d.promotions),
             demotions: g(&d.demotions),
             wakeups: g(&d.wakeups),
+            tracker_starts_prompt: g(&d.tracker_starts_prompt),
+            tracker_starts_jittered: g(&d.tracker_starts_jittered),
             incoming_accepted: g(&d.incoming_accepted),
             incoming_refused: g(&d.incoming_refused),
             refused_busy: g(&d.refused[Refusal::Busy as usize]),

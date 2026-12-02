@@ -33,6 +33,8 @@ public struct FPRequest: Encodable, Equatable, Sendable {
     public var parent: String?
     public var name: String?
     public var kind: String?
+    /// A new link's target (`kind` `symlink`: a full folder in the hub syncs links).
+    public var symlinkTarget: String?
     /// The name of the content's file in the container's `u/` (the only place the app takes content from).
     public var contents: String?
     public var base: String?
@@ -88,6 +90,7 @@ public struct FPRequest: Encodable, Equatable, Sendable {
         try add("parent", parent)
         try add("name", name)
         try add("kind", kind)
+        try add("symlink_target", symlinkTarget)
         try add("contents", contents)
         try add("base", base)
         try add("on", on)
@@ -120,15 +123,19 @@ public struct FPItem: Decodable, Equatable, Sendable {
     public var pinned: Bool
     public var exec: Bool
     public var symlinkTarget: String?
-    /// `read`, `write`, `rename`, `reparent`, `delete`.
+    /// `read`, `write`, `rename`, `reparent`, `delete`, `trash`.
     public var caps: [String]
+    /// An item of a full folder in the hub: its content is a copy of the file at the folder's place (absent: not one).
+    public var full: Bool?
+
+    public var isFull: Bool { full == true }
 
     public init(id: String, parent: String, name: String, kind: String, size: UInt64 = 0, mtimeNs: Int64 = 0,
                 contentVersion: String = "", metadataVersion: String = "", state: String = "downloaded", keep: Bool = false,
-                pinned: Bool = false, exec: Bool = false, symlinkTarget: String? = nil, caps: [String] = ["read"]) {
+                pinned: Bool = false, exec: Bool = false, symlinkTarget: String? = nil, caps: [String] = ["read"], full: Bool = false) {
         (self.id, self.parent, self.name, self.kind, self.size, self.mtimeNs) = (id, parent, name, kind, size, mtimeNs)
         (self.contentVersion, self.metadataVersion, self.state, self.keep, self.pinned) = (contentVersion, metadataVersion, state, keep, pinned)
-        (self.exec, self.symlinkTarget, self.caps) = (exec, symlinkTarget, caps)
+        (self.exec, self.symlinkTarget, self.caps, self.full) = (exec, symlinkTarget, caps, full)
     }
 }
 
@@ -161,9 +168,10 @@ public struct FPItemAnswer: Decodable, Equatable, Sendable {
 }
 
 /// A change: the item now, whether the system should fetch its content again (the user's edit became a conflict
-/// copy, which arrives as a new item), and that copy.
+/// copy, which arrives as a new item), and that copy. No item: it left the domain (a full folder's item moved to the
+/// Trash, or renamed to a name Seedwell does not sync), and the system lets go of its copy.
 public struct FPModified: Decodable, Equatable, Sendable {
-    public var item: FPItem
+    public var item: FPItem?
     public var fetchContent: Bool
     public var conflictCopy: FPItem?
 }

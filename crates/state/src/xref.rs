@@ -43,6 +43,16 @@ pub fn cross_check(cfg: &Config, rules: &RuleSet, trackers: &TrackerProfiles) ->
             }
         }
     }
+    for (i, c) in rules.content.iter().enumerate() {
+        for t in &c.when.tracker {
+            if t != PUBLIC_TRACKER && trackers.get(t).is_none() {
+                warn(
+                    format!("rules.toml content[{i}].match.tracker"),
+                    format!("tracker profile `{t}` does not exist in trackers.toml; the group never matches it"),
+                );
+            }
+        }
+    }
     w
 }
 

@@ -830,3 +830,100 @@ async fn copy_throughput_report() {
     eprintln!("COPY {mib} MiB verified in {secs:.2} s = {:.0} MB/s", (mib as f64 * 1.048576) / secs);
     t.verify(&l.other, &[]);
 }
+
+fn reality_policy(folder: &Path) -> PolicyData {
+    let mut rules = seedwell_state::RuleSet::default();
+    rules
+        .add_content(seedwell_state::rules::ContentRule {
+            id: "reality".into(),
+            name: "Reality".into(),
+            terms: vec!["below deck".into()],
+            finished_dir: Some(folder.display().to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+    PolicyData { rules, profiles: seedwell_state::TrackerProfiles::default(), private_min_seed: None, idle: None }
+}
+
+/// Run on Existing for a content group (SPEC §7.6): the proposal holds exactly the group's torrents that sit elsewhere
+/// (not the torrent of another name), and moving the proposal queues exactly those and puts them in the group's folder.
+/// Failure: the count the question gives differs from what the run queues, or a torrent outside the group moves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_content_groups_folder_is_proposed_for_its_torrents_and_the_run_moves_exactly_them() {
+    let deck = bundle("Below.Deck.S01", 913, 20_000);
+    let other = bundle("Other.Show.S01", 914, 20_000);
+    let l = lab();
+    let s = seeding_node(&l, &deck, plain(&l)).await;
+    other.write_to(&l.dl);
+    s.h.add_torrent_file(other.bytes.clone(), AddOptions::default()).await.unwrap();
+    wait_done_h(&s.h, &other.id, 30).await;
+    let mut ev = s.h.subscribe();
+    assert!(s.h.location_moves().await.unwrap().items.is_empty());
+    s.h.apply_policy(reality_policy(&l.other));
+    let p = s.h.location_moves().await.unwrap();
+    assert_eq!(p.items.iter().map(|i| i.id).collect::<Vec<_>>(), [deck.id], "{p:?}");
+    assert_eq!(p.items[0].to, l.other.join("Below.Deck.S01"));
+    assert!(p.skipped.is_empty(), "{:?}", p.skipped);
+    let ids: Vec<TorrentId> = p.items.iter().map(|i| i.id).collect();
+    let rep = s.h.move_torrents(&ids).await.unwrap();
+    assert_eq!((rep.queued, rep.refused.len()), (ids, 0), "the run does what the question said");
+    assert!(matches!(wait_move_end(&mut ev, deck.id, 30).await, EngineEvent::MoveFinished { .. }));
+    deck.verify(&l.other, &[]);
+    other.verify(&l.dl, &[]);
+    assert!(s.h.location_moves().await.unwrap().items.is_empty(), "now it is where its group puts it");
+}
+
+/// A torrent whose files are gone is not planned for a move: the proposal names it with the reason, so Run on
+/// Existing says why it leaves it. Failure: it was dropped silently, or a move was planned from a place that is not
+/// there. (Files removed while the app is closed, as `lifecycle.rs` does: Windows refuses to rename a folder whose
+/// files a running torrent holds open.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_torrent_whose_files_are_missing_is_skipped_with_the_reason() {
+    let t = standard_named("Below.Deck.S02", 0, None, false, 915);
+    let seeder = node(|_| {}).await;
+    t.write_to(seeder.dir.path());
+    seeder.h.add_torrent_file(t.bytes.clone(), AddOptions::default()).await.unwrap();
+    wait_done(&seeder, &t.id, 30).await;
+    let mut a = node(|_| {}).await;
+    a.h.add_torrent_file(t.bytes.clone(), AddOptions { peers: vec![seeder.addr()], ..Default::default() }).await.unwrap();
+    wait_done(&a, &t.id, 30).await;
+    wait_for("fingerprints stored", 10, || async {
+        a.h.flush().await.ok()?;
+        let r = a.store.resume(&t.id)?;
+        (r.complete && !r.fingerprints.is_empty()).then_some(())
+    })
+    .await;
+    a.shutdown(Duration::from_secs(3)).await;
+    std::fs::remove_file(t.file_path(a.dir.path(), 2)).unwrap();
+    let store = a.store.clone();
+    let b = node_in(a.dir, store, |_| {}).await;
+    let elsewhere = tempfile::tempdir().unwrap();
+    b.h.apply_policy(reality_policy(elsewhere.path()));
+    b.h.add_peers(t.id, vec![seeder.addr()]);
+    wait_for("missing data", 20, || async { (b.state(&t.id).await? == TorrentState::MissingData).then_some(()) }).await;
+    let p = b.h.location_moves().await.unwrap();
+    assert!(p.items.iter().all(|i| i.id != t.id), "{p:?}");
+    assert_eq!(p.skipped, [(t.id, "its files are missing".to_string())]);
+}
+
+/// A torrent placed by hand ("Move to…", a folder chosen at add) is never moved by the rules; the proposal names it
+/// only when the rules would put it elsewhere. Failure: every placed torrent was listed, already where it is (a
+/// library of them filled Run on Existing's question with names).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_torrent_placed_by_hand_is_named_only_when_the_rules_would_move_it() {
+    let deck = bundle("Below.Deck.S03", 916, 20_000);
+    let l = lab();
+    let s = seeding_node(&l, &deck, plain(&l)).await;
+    let mut ev = s.h.subscribe();
+    s.h.move_to(&[deck.id], &l.other).await.unwrap();
+    assert!(matches!(wait_move_end(&mut ev, deck.id, 30).await, EngineEvent::MoveFinished { .. }));
+    // Its group's folder is where the user put it: nothing to say.
+    s.h.apply_policy(reality_policy(&l.other));
+    let p = s.h.location_moves().await.unwrap();
+    assert!(p.items.is_empty() && p.skipped.is_empty(), "placed where the rules put it too: not listed: {p:?}");
+    let group = tempfile::tempdir().unwrap();
+    s.h.apply_policy(reality_policy(group.path()));
+    let p = s.h.location_moves().await.unwrap();
+    assert!(p.items.is_empty(), "never moved by the rules");
+    assert_eq!(p.skipped.len(), 1, "named: the rules would put it in the group's folder: {p:?}");
+}

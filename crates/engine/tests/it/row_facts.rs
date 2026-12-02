@@ -316,35 +316,27 @@ async fn goal_words_and_the_rule_summary_come_from_the_engine() {
     );
 }
 
+/// A download that does not fit says so on its row, in the engine's words (what it still needs and the free space),
+/// as the row's grey note and not as an error; with room it goes on by itself. Fails when the row has no reason, or
+/// the reason lacks the figures.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_resumed_download_that_does_not_fit_says_so_on_its_row() {
+async fn a_download_that_does_not_fit_says_so_on_its_row() {
     let t = standard_torrent(300_000, None, false, 15);
-    let n = node(|c| c.smart_add.free_space_override = Some(50_000)).await;
-    n.h.add_torrent_file(t.bytes.clone(), AddOptions::default())
-        .await
-        .unwrap();
-    let row = wait_for("space error", 20, || async {
-        n.row(&t.id)
-            .await
-            .filter(|r| r.state == TorrentState::Error)
+    let n = node(|c| {
+        c.space_check = Duration::from_millis(100);
+        c.smart_add.free_space_override = Some(space::RESERVE + 50_000);
     })
     .await;
-    let msg = row.error.unwrap();
-    assert!(
-        msg.starts_with("Not enough space:")
-            && msg.contains("still to download")
-            && msg.contains("free"),
-        "{msg}"
-    );
+    n.h.add_torrent_file(t.bytes.clone(), AddOptions::default()).await.unwrap();
+    let row = wait_for("the reason", 20, || async { n.row(&t.id).await.filter(|r| r.state == TorrentState::Queued && r.hold_note.is_some()) }).await;
+    let msg = row.waiting_note().map(|n| n.text).unwrap_or_default();
+    assert!(msg.starts_with("Not enough space:") && msg.contains("still to download") && msg.contains("free"), "{msg}");
+    assert!(row.error.is_none(), "{:?}", row.error);
 
-    // Space is back: Resume starts it (no seeder here, so it just downloads from nobody).
+    // Room again: it starts (no seeder here, so it just downloads from nobody).
     n.h.update_config(|c| c.smart_add.free_space_override = None);
-    n.h.resume(&[t.id]);
     wait_for("running again", 20, || async {
-        n.row(&t.id)
-            .await
-            .filter(|r| r.state != TorrentState::Error && r.error.is_none())
-            .map(|_| ())
+        n.row(&t.id).await.filter(|r| r.state == TorrentState::Downloading && r.hold_note.is_none()).map(|_| ())
     })
     .await;
 }

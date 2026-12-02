@@ -153,6 +153,9 @@ fn fail_text(e: &StorageError, dest: &Path, layout: Option<&seedwell_storage::La
     }
 }
 
+/// Why a torrent the user placed is not moved by a change of the settings or the rules.
+pub(crate) const PINNED: &str = "placed by hand (a folder chosen when it was added, or Move to…), so it stays there";
+
 impl Session {
     /// The torrent's actor must not (re)start now: its files are being moved.
     pub(crate) fn mover_blocks(&self, id: &TorrentId) -> bool {
@@ -305,29 +308,45 @@ impl Session {
     /// The torrents the current settings would move, planned without moving anything.
     pub(super) fn propose_moves(&mut self, reply: oneshot::Sender<MoveProposal>) {
         let mut srcs = Vec::new();
+        let mut skipped = Vec::new();
         for id in self.table.keys().copied().collect::<Vec<_>>() {
-            if let Ok(s) = self.move_src(&id)
-                && !s.pinned {
-                    srcs.push(s);
-                }
+            match self.move_src(&id) {
+                Ok(s) => srcs.push(s),
+                Err(why) => skipped.push((id, why)),
+            }
         }
         let sh = self.sh.clone();
         tokio::task::spawn_blocking(move || {
-            let mut p = MoveProposal::default();
+            let mut p = MoveProposal { skipped, ..MoveProposal::default() };
             for s in &srcs {
-                if let Ok(Some(plan)) = plan_move(&sh, s, &MoveTarget::Config) {
-                    p.total_bytes = p.total_bytes.saturating_add(plan.bytes);
-                    p.cross_volume += u32::from(plan.cross_volume);
-                    p.items.push(MoveItem {
-                        id: plan.id,
-                        name: plan.name.clone(),
-                        bytes: plan.bytes,
-                        from: plan.from_display.clone(),
-                        to: plan.to_display.clone(),
-                        cross_volume: plan.cross_volume,
-                        kind: plan.kind,
-                    });
+                // The user placed it: it stays. Said only when the settings would put it elsewhere (one already where
+                // they put it is no news, and a library of placed torrents would fill the list).
+                if s.pinned {
+                    let free = MoveSrc { pinned: false, ..s.clone() };
+                    if let Ok(Some(_)) = plan_move(&sh, &free, &MoveTarget::Config) {
+                        p.skipped.push((s.id, PINNED.to_string()));
+                    }
+                    continue;
                 }
+                let plan = match plan_move(&sh, s, &MoveTarget::Config) {
+                    Ok(Some(plan)) => plan,
+                    Ok(None) => continue,
+                    Err(why) => {
+                        p.skipped.push((s.id, why));
+                        continue;
+                    }
+                };
+                p.total_bytes = p.total_bytes.saturating_add(plan.bytes);
+                p.cross_volume += u32::from(plan.cross_volume);
+                p.items.push(MoveItem {
+                    id: plan.id,
+                    name: plan.name.clone(),
+                    bytes: plan.bytes,
+                    from: plan.from_display.clone(),
+                    to: plan.to_display.clone(),
+                    cross_volume: plan.cross_volume,
+                    kind: plan.kind,
+                });
             }
             p.items.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
             let _ = reply.send(p);

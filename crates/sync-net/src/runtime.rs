@@ -20,7 +20,7 @@ use seedwell_sync::pull::PullReport;
 use seedwell_sync::scan::{ScanError, ScanJob, ScanReport};
 use seedwell_sync_proto::ids::ShortId;
 
-use crate::shared::{Ctx, FolderShared, PENDING_SAMPLE, lock};
+use crate::shared::{Ctx, FolderShared, PENDING_SAMPLE, PullKind, lock};
 use crate::source::NetSource;
 use crate::status::FolderState;
 
@@ -38,6 +38,8 @@ const PULL_WINDOW: u64 = 64 << 20;
 const MAX_ROUNDS: usize = 64;
 /// A scan step holds the folder's core about this long at most (plus the one file it is on), then commits and lets go.
 const SCAN_STEP: Duration = Duration::from_millis(100);
+/// The longest a folder's deletes wait to be decided over while the watcher keeps holding removes back.
+const SETTLE_WAIT: Duration = Duration::from_secs(600);
 /// Files this big and bigger are hashed with the core let go (a few ms of reading and more).
 const HASH_APART: u64 = 4 << 20;
 
@@ -94,15 +96,17 @@ pub async fn run(ctx: Arc<Ctx>, f: Arc<FolderShared>, mut stop: watch::Receiver<
     let seed = u64::from_be_bytes(f.id.0[..8].try_into().unwrap_or([0; 8]));
     let mut next_full = Instant::now() + jitter(FULL_SCAN, seed);
     let mut retry: Option<(Instant, Duration)> = None;
+    let mut last_settle = Instant::now();
 
     let f2 = f.clone();
     let _ = tokio::task::spawn_blocking(move || lock(&f2.live).ignore_file = has_ignore_file(&f2)).await;
     // A stop while starting (a folder renamed right after it was added) is noticed between the steps.
     scan(&ctx, &f, "").await;
+    settle_deletes(&f).await;
     if *stop.borrow() {
         return;
     }
-    pull(&ctx, &f, &mut retry).await;
+    pull(&ctx, &f, &mut retry, PullKind::Full).await;
     if *stop.borrow() {
         return;
     }
@@ -131,16 +135,23 @@ pub async fn run(ctx: Arc<Ctx>, f: Arc<FolderShared>, mut stop: watch::Receiver<
                 // The watcher thread ended (an error): the hourly scan still keeps the folder right.
                 None => events = None,
             },
-            _ = f.remote_changed.notified() => {
-                retry = None;
-                pull(&ctx, &f, &mut retry).await;
-            }
+            _ = f.remote_changed.notified() => match f.remote_changed.take() {
+                Some(PullKind::Full) => {
+                    retry = None;
+                    pull(&ctx, &f, &mut retry, PullKind::Full).await;
+                }
+                // Only jobs ended since: their files are placed, nothing else is read (the retry stays as it was).
+                Some(PullKind::Placing) => pull(&ctx, &f, &mut retry, PullKind::Placing).await,
+                // A pass that began since took it.
+                None => {}
+            },
             _ = f.rescan.notified() => {
                 // (Off the async workers: a pull or a scan step may hold the core.)
                 let f2 = f.clone();
                 let _ = tokio::task::spawn_blocking(move || lock(&f2.core).retry_unsupported()).await;
                 scan(&ctx, &f, "").await;
-                pull(&ctx, &f, &mut retry).await;
+                settle_deletes(&f).await;
+                pull(&ctx, &f, &mut retry, PullKind::Full).await;
             }
             _ = tokio::time::sleep_until(wake.into()) => {}
         }
@@ -150,8 +161,11 @@ pub async fn run(ctx: Arc<Ctx>, f: Arc<FolderShared>, mut stop: watch::Receiver<
         }
         let now = Instant::now();
         let mut changed = false;
-        if std::mem::take(&mut catch_up) || watcher.is_some() {
+        let mut scanned = false;
+        let caught_up = std::mem::take(&mut catch_up);
+        if caught_up || watcher.is_some() {
             changed |= scan(&ctx, &f, "").await;
+            scanned = true;
         }
         for batch in agg.poll(ms(now)) {
             let scopes: Vec<String> = match batch {
@@ -161,15 +175,28 @@ pub async fn run(ctx: Arc<Ctx>, f: Arc<FolderShared>, mut stop: watch::Receiver<
             };
             for s in scopes {
                 changed |= scan(&ctx, &f, &s).await;
+                scanned = true;
             }
         }
         if now >= next_full {
             next_full = now + jitter(FULL_SCAN, seed ^ now_s());
             changed |= scan(&ctx, &f, "").await;
+            scanned = true;
             housekeeping(&f).await;
         }
+        // The deletes this pass's scans found are decided over together (the watcher hands removes over at once,
+        // however many scans they take): recorded, or held for the user when they are most of the folder.
+        // (Not while the watcher still holds removes back: they belong to the same delete. Never longer than
+        // SETTLE_WAIT, though: a folder whose removes never stop is decided over anyway, and the window counts on.)
+        if scanned && (!agg.holds_removes() || last_settle.elapsed() >= SETTLE_WAIT) {
+            changed |= settle_deletes(&f).await;
+            last_settle = Instant::now();
+        }
+        if caught_up {
+            lock(&f.live).watching = true;
+        }
         if changed || retry.is_some_and(|(t, _)| now >= t) {
-            pull(&ctx, &f, &mut retry).await;
+            pull(&ctx, &f, &mut retry, PullKind::Full).await;
         }
     }
 }
@@ -292,7 +319,8 @@ async fn scan(ctx: &Arc<Ctx>, f: &Arc<FolderShared>, scope: &str) -> bool {
     match res {
         Ok(report) => {
             record_issues(f, &report);
-            let changed = report.changed + report.deleted > 0;
+            // (Deletes found are not recorded yet: they are decided over after the pass, `settle_deletes`.)
+            let changed = report.changed + report.deleted + report.gone > 0;
             settle(f).await;
             changed
         }
@@ -307,13 +335,65 @@ async fn scan(ctx: &Arc<Ctx>, f: &Arc<FolderShared>, scope: &str) -> bool {
     }
 }
 
+/// Decides over the deletes the scans found since it was last asked ([`FolderCore::settle_deletes`], SPEC §7G.2,
+/// *Mass deletes*): records them, or holds them for the user. Called after a pass's scans, never after the scans a pull
+/// asks for (a path the puller found missing is decided over with the watcher's pass that reports its delete, not
+/// alone). True when the index changed.
+async fn settle_deletes(f: &Arc<FolderShared>) -> bool {
+    let f2 = f.clone();
+    let done = tokio::task::spawn_blocking(move || {
+        let mut core = lock(&f2.core);
+        let r = core.settle_deletes();
+        // (Written while the core is held: a status between the decision and here would show the old hold.)
+        let held = core.deletes_held().ok().flatten();
+        let local = core.local_totals().ok();
+        {
+            let mut live = lock(&f2.live);
+            live.deletes = held;
+            if let Some(local) = local {
+                live.local = local;
+            }
+        }
+        let seq = core.index_state().map(|(_, s)| s).unwrap_or(0);
+        (r, seq)
+    })
+    .await;
+    let Ok((r, seq)) = done else { return false };
+    match r {
+        Ok(s) => {
+            // What was recorded, or made wanted again (a restore a restart cut off), goes out now.
+            let changed = s.recorded + s.restored > 0;
+            if changed {
+                f.local_seq.send_replace(seq);
+            }
+            changed
+        }
+        Err(ScanError::FolderMissing) => {
+            set_state(f, FolderState::Missing);
+            false
+        }
+        Err(ScanError::Io(e)) => {
+            set_error(f, format!("scan: {e}"));
+            false
+        }
+    }
+}
+
 /// Pull rounds until nothing more can be done now; paths that changed under the puller are scanned and
-/// pulled again.
-async fn pull(ctx: &Arc<Ctx>, f: &Arc<FolderShared>, retry: &mut Option<(Instant, Duration)>) {
+/// pulled again. `kind`: full rounds over every need, or placing rounds over the downloads that finished
+/// ([`seedwell_sync::folder::FolderCore::place`]: asked for only when jobs ended and nothing else changed, see
+/// [`crate::shared::PullWake`]). A full pass takes what was asked for before it began: it covers both. After a rescan
+/// the next pass is a full one (the scan may have changed any need).
+async fn pull(ctx: &Arc<Ctx>, f: &Arc<FolderShared>, retry: &mut Option<(Instant, Duration)>, kind: PullKind) {
     if f.paused.load(Ordering::Relaxed) || lock(&f.live).state == FolderState::Missing {
         return;
     }
+    let mut kind = kind;
     for _ in 0..3 {
+        if kind == PullKind::Full {
+            f.remote_changed.take();
+        }
+        let full = kind == PullKind::Full;
         set_state(f, FolderState::Syncing);
         let (ctx2, f2) = (ctx.clone(), f.clone());
         let rt = tokio::runtime::Handle::current();
@@ -329,7 +409,10 @@ async fn pull(ctx: &Arc<Ctx>, f: &Arc<FolderShared>, retry: &mut Option<(Instant
                     .or_else(|| ctx2.registry.peers().into_iter().find(|p| p.device.short() == id).map(|p| p.name.clone()))
                     .unwrap_or_else(|| if id == ctx2.me.short() { lock(&ctx2.device_name).clone() } else { "another device".into() })
             };
-            lock(&f2.live).pending = sample_pending(&lock(&f2.core));
+            // (A placing pass changes nothing it would show before its first round.)
+            if full {
+                lock(&f2.live).pending = sample_pending(&lock(&f2.core));
+            }
             let mut total = PullReport::default();
             for _ in 0..MAX_ROUNDS {
                 // (Tests: a round late under load, a finished download waiting for it.)
@@ -340,7 +423,7 @@ async fn pull(ctx: &Arc<Ctx>, f: &Arc<FolderShared>, retry: &mut Option<(Instant
                 // The core is held for one round at a time (each round's records are committed at its end): a peer's
                 // index batches, the file provider's changes and a scan step get their turn between rounds.
                 let mut core = lock(&f2.core);
-                let r = core.pull(&source, &names, PULL_WINDOW)?;
+                let r = if full { core.pull(&source, &names, PULL_WINDOW)? } else { core.place(&source, &names, PULL_WINDOW)? };
                 // A `.seedwellignore` arrived: what it no longer ignores was never scanned (a whole scan follows).
                 if core.take_ignore_changed() {
                     f2.rescan.notify_one();
@@ -354,16 +437,37 @@ async fn pull(ctx: &Arc<Ctx>, f: &Arc<FolderShared>, retry: &mut Option<(Instant
                     if let Ok((_, seq)) = core.index_state() {
                         f2.local_seq.send_replace(seq);
                     }
+                    // The counts the app shows move as files arrive, not only when the pull settles: the store's own
+                    // counters, less what the folder leaves out of what is needed (unsupported steps, versions no
+                    // device can give) as of when it last settled, which works that out exactly. Two counters read.
+                    // The bytes of the files placed leave what is needed here, and their downloads' bytes left what
+                    // counts as here already with the round (`FolderCore::pull`), so the time left (needed less here)
+                    // counts them neither twice nor not at all.
+                    let now = core.store().need_totals().ok();
+                    let local = core.local_totals().ok();
+                    let mut live = lock(&f2.live);
+                    if let Some(local) = local {
+                        live.local = local;
+                    }
+                    if let Some(now) = now {
+                        live.need = (now.0.saturating_sub(live.need_left_out.0), now.1.saturating_sub(live.need_left_out.1));
+                    }
                 }
-                lock(&f2.live).pending = sample_pending(&core);
+                // (A placing pass leaves it to settling: its rounds are many and each places a few files.)
+                if full {
+                    lock(&f2.live).pending = sample_pending(&core);
+                }
                 drop(core);
                 if done == 0 || *f2.stopped.borrow() {
                     break;
                 }
             }
             let mut core = lock(&f2.core);
+            // A hold that other devices' deletes released (or that a round changed) shows as it is now.
+            lock(&f2.live).deletes = core.deletes_held().ok().flatten();
             // The streams and the peers' chunks the rounds want, fetched with the core let go (below).
-            let jobs = core.take_jobs();
+            // (After placing rounds, without the look at every download kept: see `take_noted_jobs`.)
+            let jobs = if full { core.take_jobs() } else { core.take_noted_jobs() };
             if !jobs.is_empty() {
                 enqueue_jobs(&ctx2, &f2, jobs, &rt);
             }
@@ -402,33 +506,56 @@ async fn pull(ctx: &Arc<Ctx>, f: &Arc<FolderShared>, retry: &mut Option<(Instant
         // An unsupported path is not retried on a timer: it would fail the same way until its version
         // changes (a pull follows that) or a rescan is asked for.
         let stuck = report.waiting > 0 || !report.failed.is_empty();
-        *retry = if stuck {
-            let next = retry.map_or(RETRY_FIRST, |(_, d)| (d * 2).min(RETRY_MAX));
-            Some((Instant::now() + next, next))
-        } else {
-            None
-        };
+        if full {
+            *retry = if stuck {
+                let next = retry.map_or(RETRY_FIRST, |(_, d)| (d * 2).min(RETRY_MAX));
+                Some((Instant::now() + next, next))
+            } else {
+                None
+            };
+        } else if stuck && retry.is_none() {
+            // A placing pass saw only its own paths: it never clears a retry the last full pass set for the others,
+            // and makes sure one comes for what it left waiting or failed.
+            *retry = Some((Instant::now() + RETRY_FIRST, RETRY_FIRST));
+        }
         if report.rescan.is_empty() {
             break;
         }
         for p in &report.rescan {
             scan(ctx, f, p).await;
         }
+        kind = PullKind::Full;
     }
     settle(f).await;
 }
 
 /// Queues the jobs the pull rounds want done with the folder's core let go ([`seedwell_sync::lazy::Job`]: streams of
-/// unhashed files, SPEC §7G.11, and the builds of hashed files, §7G.2) in the folder's two lanes, each running its jobs
-/// one at a time: a piece or a chunk can take minutes on a slow link, and nothing (the hosts' calls, a scan step, a
-/// peer's index) may wait for it. A later job for a path replaces a queued one. Returns at once.
+/// unhashed files, SPEC §7G.11, and the builds of hashed files, §7G.2) in the folder's two lanes ([`run_lane`]): a
+/// piece or a chunk can take minutes on a slow link, and nothing (the hosts' calls, a scan step, a peer's index) may
+/// wait for it. A later job for a path replaces a queued one. Returns at once.
 fn enqueue_jobs(ctx: &Arc<Ctx>, f: &Arc<FolderShared>, jobs: Vec<seedwell_sync::lazy::Job>, rt: &tokio::runtime::Handle) {
-    for job in jobs {
-        let stream = matches!(job, seedwell_sync::lazy::Job::Stream(_));
+    // The folder's ignore file waits behind no lane: while its job runs, the rounds place nothing (what it ignores is
+    // never placed), and a lane can be minutes into a film. It runs at once, alone (a small file: one request).
+    let (rules, jobs): (Vec<_>, Vec<_>) = jobs.into_iter().partition(|j| j.path() == seedwell_sync::ignore::FILE);
+    for job in rules {
+        let (ctx, f) = (ctx.clone(), Arc::downgrade(f));
+        let (stream, paths) = (matches!(job, seedwell_sync::lazy::Job::Stream(_)), vec![job.path().to_string()]);
+        rt.spawn(async move { run_batch(&ctx, &f, vec![job], paths, stream, false).await });
+    }
+    let (streams, builds): (Vec<_>, Vec<_>) = jobs.into_iter().partition(|j| matches!(j, seedwell_sync::lazy::Job::Stream(_)));
+    for (stream, jobs) in [(true, streams), (false, builds)] {
+        if jobs.is_empty() {
+            continue;
+        }
+        // All of them at once: a lane that starts meanwhile finds a whole batch, not the first job alone.
         let start = {
             let mut s = lock(lane(f, stream));
-            if let Some(replaced) = s.push(job) {
-                seedwell_sync::lazy::lock(&f.jobs).cancelled(replaced.path());
+            let replaced: Vec<_> = jobs.into_iter().filter_map(|j| s.push(j)).collect();
+            if !replaced.is_empty() {
+                let mut core = seedwell_sync::lazy::lock(&f.jobs);
+                for r in &replaced {
+                    core.cancelled(r.path());
+                }
             }
             !std::mem::replace(&mut s.running, true)
         };
@@ -446,78 +573,112 @@ fn lane(f: &FolderShared, stream: bool) -> &std::sync::Mutex<crate::shared::Stre
     if stream { &f.streamer } else { &f.fetcher }
 }
 
-/// One lane of the folder's jobs: each queued job in turn, on a blocking thread, holding nothing of the folder but
-/// its files and a read-only view of its index (only a weak handle between jobs, so a folder that stops is let go
-/// of); each end handed to the core's job state (never the core), and a pull asked for when one came to its end (it
-/// places the file) or failed (it says why). A running job keeps the folder's `closed` flag down
-/// ([`crate::shared::Closed::hold`]): whoever waits for the folder to close (a stop, a move, a switch) waits until its
-/// index is let go here too, and opening it again finds it free.
+/// One lane of the folder's jobs, on a blocking thread, holding nothing of the folder but its files and a read-only
+/// view of its index (only a weak handle between jobs, so a folder that stops is let go of): in the hashed files' lane
+/// the jobs waiting are taken in batches ([`crate::shared::Streamer::take_batch`], at most
+/// [`seedwell_sync::lazy::BATCH_FILES`] files and [`seedwell_sync::lazy::BATCH_BYTES`]) and run together, their chunks
+/// asked in one stream of requests ([`seedwell_sync::lazy::build_chunks_many`]: many small files cost no round trip
+/// each), each file ending alone; in the streams' lane one at a time. Each end is handed to the core's job state (never
+/// the core), and a pull asked for, once per batch, when one came to its end (it places the file) or failed (it says
+/// why). A running batch keeps the folder's `closed` flag down ([`crate::shared::Closed::hold`]): whoever waits for the
+/// folder to close (a stop, a move, a switch) waits until its index is let go here too, and opening it again finds it
+/// free.
 async fn run_lane(ctx: Arc<Ctx>, f: std::sync::Weak<FolderShared>, stream: bool) {
+    use seedwell_sync::lazy::{BATCH_BYTES, BATCH_FILES};
     loop {
         let Some(sh) = f.upgrade() else { return };
-        let job = {
+        let (batch, paths) = {
             let mut s = lock(lane(&sh, stream));
-            match s.queue.pop_front() {
-                Some(j) => {
-                    s.current = Some(j.path().to_string());
-                    j
-                }
-                None => {
-                    s.running = false;
-                    s.current = None;
-                    return;
-                }
+            let batch = s.take_batch(BATCH_FILES, BATCH_BYTES);
+            if batch.is_empty() {
+                s.running = false;
+                s.current.clear();
+                return;
             }
+            let paths: Vec<String> = batch.iter().map(|j| j.path().to_string()).collect();
+            s.current = paths.clone();
+            (batch, paths)
         };
-        let path = job.path().to_string();
-        let (fs, id, stop, index) = (sh.fs(), sh.id, sh.stopped.subscribe(), sh.index.view());
-        let paused = sh.space.clone();
-        let open = sh.closed.hold();
         drop(sh);
-        let (ctx2, rt) = (ctx.clone(), tokio::runtime::Handle::current());
-        let pause = *lock(&ctx.job_hold);
-        let ran = tokio::task::spawn_blocking(move || {
-            let tests = ctx2.clone();
-            let source = NetSource::new(ctx2, id, rt);
-            let stop = || *stop.borrow() || paused.paused.load(Ordering::Relaxed);
-            let mut fetched = 0;
-            let end = seedwell_sync::lazy::run_job(&*fs, &source, &index, job, &stop, PULL_WINDOW, &mut fetched);
-            if !pause.is_zero() {
-                tests.jobs_held.fetch_add(1, Ordering::SeqCst);
-                std::thread::sleep(pause);
-                tests.jobs_held.fetch_sub(1, Ordering::SeqCst);
-            }
-            // The index and the files let go of, then the folder may count as closed.
-            drop((index, fs, source));
-            drop(open);
-            (end, fetched)
-        })
-        .await;
-        let Some(sh) = f.upgrade() else { return };
-        use seedwell_sync::lazy::{ChunksEnd, JobEnd, StreamEnd};
-        let failed = |why: String| if stream { JobEnd::Stream(StreamEnd::Failed(why)) } else { JobEnd::Chunks(ChunksEnd::Failed(why)) };
-        let end = match ran {
-            Ok((end, n)) => {
-                lock(&sh.live).fetched += n;
-                end.unwrap_or_else(|e| failed(format!("the download could not be written: {e}")))
-            }
-            Err(e) => failed(format!("the download stopped: {e}")),
-        };
-        let settled = match &end {
-            JobEnd::Stream(e) => !matches!(e, StreamEnd::Waiting(_)),
-            JobEnd::Chunks(ChunksEnd::Fetched(c)) => c.remaining.is_empty(),
-            JobEnd::Chunks(_) => true,
-        };
-        // No longer this lane's current job before the core hears of its end: a job for the path taken right after is
-        // queued, never taken for this one.
-        lock(lane(&sh, stream)).current = None;
-        // (Without the core: a round holding it never holds up a job's end.)
-        seedwell_sync::lazy::lock(&sh.jobs).job_ended(&path, end, seedwell_sync::clock::Clock::now_ns(&SystemClock));
-        // Done or failed: a pull places it, or says why. Cut off: the pull's own retry comes back to it.
-        if settled {
-            sh.remote_changed.notify_one();
+        if !run_batch(&ctx, &f, batch, paths, stream, true).await {
+            return;
         }
     }
+}
+
+/// Runs `batch` (jobs of one kind: streams when `stream`) with the folder's core let go, hands each end to the core's
+/// job state and asks for a placing pass when one settled. `in_lane`: the jobs came from the folder's lane, which
+/// names them as its current ones until their ends are handed in. False when the folder is gone.
+async fn run_batch(
+    ctx: &Arc<Ctx>,
+    f: &std::sync::Weak<FolderShared>,
+    batch: Vec<seedwell_sync::lazy::Job>,
+    paths: Vec<String>,
+    stream: bool,
+    in_lane: bool,
+) -> bool {
+    use seedwell_sync::lazy::{ChunksEnd, JobEnd, StreamEnd};
+    let Some(sh) = f.upgrade() else { return false };
+    let (fs, id, stop, index) = (sh.fs(), sh.id, sh.stopped.subscribe(), sh.index.view());
+    let paused = sh.space.clone();
+    let open = sh.closed.hold();
+    // (The jobs' state alone, for a job to say how far it is: never the folder's core.)
+    let jobs = sh.jobs.clone();
+    drop(sh);
+    let (ctx2, rt) = (ctx.clone(), tokio::runtime::Handle::current());
+    let pause = *lock(&ctx.job_hold);
+    let ran = tokio::task::spawn_blocking(move || {
+        let tests = ctx2.clone();
+        let source = NetSource::new(ctx2, id, rt);
+        let stop = || *stop.borrow() || paused.paused.load(Ordering::Relaxed);
+        let mut fetched = 0;
+        // How far each file is, and when all of one is here (finished from then on, while its last flush runs: a
+        // fetch waiting on it says coming), straight to the jobs' state.
+        let ends = seedwell_sync::lazy::run_jobs(&*fs, &source, &index, batch, &stop, PULL_WINDOW, &mut fetched, &*jobs);
+        if !pause.is_zero() {
+            tests.jobs_held.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(pause);
+            tests.jobs_held.fetch_sub(1, Ordering::SeqCst);
+        }
+        // The index and the files let go of, then the folder may count as closed.
+        drop((index, fs, source));
+        drop(open);
+        (ends, fetched)
+    })
+    .await;
+    let Some(sh) = f.upgrade() else { return false };
+    let failed = |why: String| if stream { JobEnd::Stream(StreamEnd::Failed(why)) } else { JobEnd::Chunks(ChunksEnd::Failed(why)) };
+    let ends: Vec<(String, JobEnd)> = match ran {
+        Ok((ends, n)) => {
+            lock(&sh.live).fetched += n;
+            ends.into_iter().map(|(p, e)| (p, e.unwrap_or_else(|e| failed(format!("the download could not be written: {e}"))))).collect()
+        }
+        Err(e) => paths.into_iter().map(|p| (p, failed(format!("the download stopped: {e}")))).collect(),
+    };
+    let settled = ends.iter().any(|(_, e)| match e {
+        JobEnd::Stream(e) => !matches!(e, StreamEnd::Waiting(_)),
+        JobEnd::Chunks(ChunksEnd::Fetched(c)) => c.remaining.is_empty(),
+        JobEnd::Chunks(_) => true,
+    });
+    // No longer this lane's current jobs before the core hears of their ends: a job for one of the paths taken right
+    // after is queued, never taken for this one.
+    if in_lane {
+        lock(lane(&sh, stream)).current.clear();
+    }
+    // (Without the core: a round holding it never holds up a job's end. One lock for the batch.)
+    {
+        let now = seedwell_sync::clock::Clock::now_ns(&SystemClock);
+        let mut jobs = seedwell_sync::lazy::lock(&sh.jobs);
+        for (path, end) in ends {
+            jobs.job_ended(&path, end, now);
+        }
+    }
+    // Done or failed: a placing pass places them, or says why (it reads only what ended), once for the batch. Cut
+    // off: the pull's own retry comes back to them.
+    if settled {
+        sh.remote_changed.jobs_settled();
+    }
+    true
 }
 
 /// This device's status in each pass folder (SPEC §7G.10), `.status-<this device>`: `receiving` while something
@@ -607,16 +768,24 @@ async fn settle(f: &Arc<FolderShared>) {
         let core = lock(&f2.core);
         // Worked out before the needs: what no device can give is not needed (counted apart).
         let unavailable = core.unavailable().map_or(0, |u| u.len() as u64);
-        (core.need_totals().unwrap_or((0, 0)), core.local_totals().unwrap_or((0, 0)), gone, sample_pending(&core), unavailable, ignore_file)
+        // The downloads' bytes here count for the time left only while their version is still needed (placed, or
+        // replaced by another version, they are not): worked out with the need, from the same records.
+        let store = core.store();
+        seedwell_sync::lazy::lock(&f2.jobs).keep_here(|p, v| store.need(p).ok().flatten().is_some_and(|n| n.file.info.version == *v));
+        let need = core.need_totals().unwrap_or((0, 0));
+        // What the store counts as needed and the folder leaves out (the rounds move the count from the store's).
+        let all = core.store().need_totals().unwrap_or(need);
+        let left_out = (all.0.saturating_sub(need.0), all.1.saturating_sub(need.1));
+        (need, left_out, core.local_totals().unwrap_or((0, 0)), gone, sample_pending(&core), unavailable, ignore_file)
     })
     .await;
-    let Ok((need, local, gone, pending, unavailable, ignore_file)) = totals else { return };
+    let Ok((need, left_out, local, gone, pending, unavailable, ignore_file)) = totals else { return };
     // A stream on its way (with the core let go, after the rounds): syncing, not waiting.
     let streaming = lock(&f.streamer).running || lock(&f.fetcher).running;
     let mut live = lock(&f.live);
     live.ignore_file = ignore_file;
     live.need = need;
-    live.need_mark = f.fetched.total();
+    live.need_left_out = left_out;
     live.unavailable = unavailable;
     live.pending = pending;
     live.local = local;
@@ -627,7 +796,10 @@ async fn settle(f: &Arc<FolderShared>) {
         return;
     }
     live.error = None;
-    if need.0 == 0 {
+    if live.deletes.is_some() {
+        // The user's answer comes first: the rest still syncs meanwhile.
+        live.state = FolderState::DeletesHeld;
+    } else if need.0 == 0 {
         live.state = FolderState::UpToDate;
         live.last_synced_s = Some(now_s());
     } else if streaming {

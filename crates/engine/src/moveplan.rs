@@ -32,6 +32,7 @@ pub(crate) enum MoveTarget {
 }
 
 /// What the session knows about the torrent; enough to plan without touching the table.
+#[derive(Clone)]
 pub(crate) struct MoveSrc {
     pub id: TorrentId,
     pub name: String,

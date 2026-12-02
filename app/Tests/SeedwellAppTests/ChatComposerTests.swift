@@ -67,19 +67,20 @@ import Testing
     }
 
     /// The same, made off the main actor: a test that lays out windows keeps the main actor free for the suites that
-    /// run beside it (their timing waits on it).
+    /// run beside it (their timing waits on it). Off the cooperative pool too (`offPool`).
     nonisolated static func coreOffMain(_ name: String) async throws -> (Core, String) {
-        try await Task.detached {
+        try await offPool {
             let dir = NSTemporaryDirectory() + "seedwell-composer-\(name)-\(getpid())"
             try? FileManager.default.removeItem(atPath: dir)
             try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
             return (try Core(options: CoreOptions(configDir: dir, mock: true, allowLoopbackTrackers: false, forbiddenRoot: nil)), dir)
-        }.value
+        }
     }
 
-    /// The image samples of the layout tests (pictures drawn by the core), made off the main actor.
+    /// The image samples of the layout tests (pictures drawn by the core), made off the main actor and off the
+    /// cooperative pool (`offPool`): drawing them takes seconds in a debug build.
     nonisolated static func samples() async -> [ChatImageSample] {
-        await Task.detached { chatImageLayoutSamples(maxSide: ChatImageLayout.side) }.value
+        await offPool { chatImageLayoutSamples(maxSide: ChatImageLayout.side) }
     }
 
     /// A small PNG file in `dir`.

@@ -48,11 +48,33 @@ import Observation
         return choices?.loaded(id: id)
     }
 
-    /// The chooser of `id` as drawn now (read again after every change).
+    /// The chooser of `id` as drawn now, without its rows (read again after every change): the rows come from
+    /// `row(_:at:revision:)` as the lazy list draws them, so a look costs the same for 3 files and for 200 000.
     func page(_ id: String) -> ChooserPage? {
         guard let c = loaded(id) else { return nil }
-        return c.view(hasSourceFile: hasSource(id))
+        return c.page(hasSourceFile: hasSource(id), offset: 0, limit: 0)
     }
+
+    /// Rows of the open lists, fetched from the core in windows (`Chooser.rows`) as the lazy lists ask for them and
+    /// read again once the chooser's `revision` moved. By torrent and revision: the core's revisions are never shared
+    /// between choosers (a `Chooser` object is a new wrapper on every look, so its address says nothing).
+    @ObservationIgnored private var rowWindows: [String: (revision: UInt64, windows: [Int: [ChooserRow]])] = [:]
+    private static let window = 64
+
+    /// Row `index` of the list of `page` (its torrent, at its revision) read from `chooser`, nil past its end.
+    func row(_ chooser: Chooser, of page: ChooserPage, at index: Int) -> ChooserRow? {
+        let key = page.torrentId
+        var kept = rowWindows[key].flatMap { $0.revision == page.revision ? $0 : nil } ?? (revision: page.revision, windows: [:])
+        let w = index / Self.window
+        let rows = kept.windows[w] ?? chooser.rows(offset: UInt32(w * Self.window), limit: UInt32(Self.window))
+        kept.windows[w] = rows
+        rowWindows[key] = kept
+        let i = index - w * Self.window
+        return rows.indices.contains(i) ? rows[i] : nil
+    }
+
+    /// Pause (the chooser window's): decide later. The app puts the notifier's block away too (`Starting.pause`).
+    @ObservationIgnored var pause: (String) -> Void = { _ in }
 
     /// Cancel would move a `.torrent` file to the Trash (so ⇧ has something to keep).
     func hasSource(_ id: String) -> Bool { choices?.hasSource(id: id) ?? false }
@@ -102,9 +124,17 @@ import Observation
     }
 
     func drop(_ id: String) {
+        rowWindows[id] = nil
         choices?.forget(id: id)
         changed()
     }
 
-    func changed() { revision &+= 1 }
+    func changed() {
+        revision &+= 1
+        // The windows of choosers no longer loaded (resolved, pruned) go.
+        if rowWindows.count > 4, let choices {
+            let live = Set(choices.ids())
+            rowWindows = rowWindows.filter { live.contains($0.key) }
+        }
+    }
 }

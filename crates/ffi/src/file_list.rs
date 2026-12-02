@@ -30,9 +30,9 @@ const FLUSH_MS: u32 = 250;
 /// The window's list scrolls inside after this many rows (about 280 pt), unless Show All is on.
 const WINDOW_ROWS: u32 = 13;
 /// A long list gets a filter field.
-const FILTER_FROM: u32 = 20;
+pub(crate) const FILTER_FROM: u32 = 20;
 /// The menu opens every folder of a torrent with at most this many files and folders.
-const MENU_OPEN_LIMIT: u32 = 14;
+pub(crate) const MENU_OPEN_LIMIT: u32 = 14;
 
 /// Which list a [`FileLists`] keeps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]

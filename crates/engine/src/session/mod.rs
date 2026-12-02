@@ -19,6 +19,7 @@ mod settings;
 mod sharing;
 mod titles;
 mod snapshot;
+mod space;
 mod status;
 pub(crate) mod streams;
 
@@ -103,6 +104,8 @@ pub(crate) enum SessionMsg {
     EdgeRetry { id: TorrentId, tries: u8 },
     /// The journal of an interrupted move was resolved at start-up.
     MoveRecovered { id: TorrentId, result: Result<String, String> },
+    /// A countdown ended on a torrent that does not fit: whether its data is at its destination already.
+    CountdownOnDisk { id: TorrentId, on_disk: bool },
 }
 
 /// Everything the chooser computation needs from the session (it runs off the actor).
@@ -146,14 +149,17 @@ pub(crate) enum Cmd {
     Recheck(Vec<TorrentId>),
     MoveToTop(Vec<TorrentId>),
     SetPriority(Vec<TorrentId>, Priority),
-    SetFilePriorities(TorrentId, Vec<FilePriority>, oneshot::Sender<Result<(), EngineError>>),
+    /// The last field: some of what is chosen is at its destination already (`space::chosen_on_disk`).
+    SetFilePriorities(TorrentId, Vec<FilePriority>, bool, oneshot::Sender<Result<(), EngineError>>),
     SetSeedGoal(Vec<TorrentId>, SeedGoal),
     ClearSeedGoal(Vec<TorrentId>),
+    /// The goal and/or the priority of these torrents follow their rules again (Run on Existing).
+    FollowRules(Vec<TorrentId>, bool, bool),
     SetCategory(Vec<TorrentId>, Option<Category>),
     /// What the chooser needs to know about a torrent (smart add).
     ChoiceInfo(TorrentId, oneshot::Sender<Result<ChoiceJob, EngineError>>),
     /// Answer a chooser: set the priorities, and start the torrent if it was held.
-    ConfirmChoice { id: TorrentId, prios: Vec<FilePriority>, reply: oneshot::Sender<Result<(), EngineError>> },
+    ConfirmChoice { id: TorrentId, prios: Vec<FilePriority>, on_disk: bool, reply: oneshot::Sender<Result<(), EngineError>> },
     /// Queue moves of torrents to the configured location or below a folder (SPEC 7A.5).
     MoveTorrents { ids: Vec<TorrentId>, target: crate::moveplan::MoveTarget, reply: oneshot::Sender<MoveReport> },
     /// Which torrents would move if the settings were applied to them (nothing is moved).
@@ -229,6 +235,8 @@ enum Job {
     BootStep,
     /// Look at the rate of every running download (`recover.rs`).
     StallCheck,
+    /// Look at the free space of the volumes downloads write to (`space.rs`).
+    SpaceCheck,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -274,6 +282,10 @@ pub(crate) struct Live {
     pub epoch: u64,
     pub stopping: bool,
     pub after: After,
+    /// The actor reported `Ready`: what it still needs is known (`space.rs`).
+    pub ready: bool,
+    /// The actor has leave to download (the space rule, `space.rs`); every actor starts without.
+    pub admitted: bool,
 }
 
 pub(crate) struct Entry {
@@ -370,6 +382,11 @@ pub(crate) struct Session {
     pub mover: moves::Mover,
     /// Torrents somebody is watching: they bypass the queue (empty unless someone streams).
     pub streaming: HashSet<TorrentId>,
+    /// Torrents whose start the user asked for and whose `started` has not gone out yet:
+    /// `sync_tracker` sends it without the start jitter and drops the mark. A .torrent file
+    /// registers with the tracker only when its check is done, so the mark can wait for that, but
+    /// never for anything else: see `Session::user_start`.
+    prompt_start: HashSet<TorrentId>,
     /// Countdowns of the torrents held for the grace period (SPEC 7A.7).
     pub pending: HashMap<TorrentId, pending::Countdown>,
     /// Torrents that need an actor after start-up, in the order they will be brought up.
@@ -384,6 +401,12 @@ pub(crate) struct Session {
     pub stall_clock: Instant,
     /// Whether a save folder was there when last looked at (`recover.rs`).
     pub root_seen: HashMap<u32, (bool, Instant)>,
+    /// Downloads that wait for room, with the reason (`space.rs`); empty unless something does not fit.
+    pub space_held: HashMap<TorrentId, crate::space::Shortfall>,
+    /// Volumes and their free space, cached (`space.rs`).
+    pub vols: crate::space::Volumes,
+    /// When each volume was last told about downloads stopped for room (`space.rs`).
+    pub space_told: HashMap<crate::space::VolKey, Instant>,
 }
 
 impl Session {
@@ -437,6 +460,7 @@ impl Session {
             trim_followups: 0,
             mover: moves::Mover::default(),
             streaming: HashSet::new(),
+            prompt_start: HashSet::new(),
             pending: HashMap::new(),
             boot: boot::BootQueue::default(),
             retries: HashMap::new(),
@@ -444,6 +468,9 @@ impl Session {
             reopened_at: HashMap::new(),
             stall_clock: Instant::now(),
             root_seen: HashMap::new(),
+            space_held: HashMap::new(),
+            space_told: HashMap::new(),
+            vols: crate::space::Volumes::default(),
         }
     }
 
@@ -498,7 +525,7 @@ impl Session {
 
     fn schedule_after(&mut self, d: Duration, job: Job) {
         // Only one pending copy of the singleton jobs.
-        if matches!(job, Job::Persist | Job::CountersTick | Job::GoalCheck | Job::AltCheck | Job::DirectTick | Job::RoleCheck | Job::StatusCheck | Job::Trim | Job::BootStep | Job::StallCheck)
+        if matches!(job, Job::Persist | Job::CountersTick | Job::GoalCheck | Job::AltCheck | Job::DirectTick | Job::RoleCheck | Job::StatusCheck | Job::Trim | Job::BootStep | Job::StallCheck | Job::SpaceCheck)
             && self.jobs.iter().any(|(_, j)| *j == job)
         {
             return;
@@ -526,6 +553,7 @@ impl Session {
                 Job::Trim => self.trim_memory(),
                 Job::BootStep => self.boot_step(),
                 Job::StallCheck => self.stall_check(),
+                Job::SpaceCheck => self.space_check(),
             }
         }
     }
@@ -605,6 +633,7 @@ impl Session {
             SessionMsg::EdgeApplied { id, placement, result, tries } => self.on_edge_applied(id, *placement, result, tries),
             SessionMsg::EdgeRetry { id, tries } => self.edge_policy(id, tries),
             SessionMsg::MoveRecovered { id, result } => self.on_move_recovered(id, result),
+            SessionMsg::CountdownOnDisk { id, on_disk } => self.countdown_on_disk(id, on_disk),
         }
         false
     }

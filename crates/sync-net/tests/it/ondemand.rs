@@ -233,7 +233,10 @@ async fn a_folder_switches_to_on_demand_and_back_without_losing_anything() {
     let back = fb.path().join("Back");
     b.h.set_on_demand(&id, false, Some(back.clone())).await.unwrap();
     until(30, "B has both files again", || read(&back.join("two.txt")).map(|v| v.len()) == Some(100_000) && read(&back.join("one.txt")).as_deref() == Some(b"one")).await;
-    assert!(b.h.od_item_at(&id, "one.txt").is_err(), "not on demand any more");
+    // Full again: its items are served from its place now (the Mac's hub shows it as a full folder).
+    assert_eq!(b.h.od_cache_path(&id, "one.txt").unwrap(), back.join("one.txt"));
+    assert!(b.h.od_item_at(&id, "one.txt").unwrap().is_some_and(|i| i.state != ItemState::OnlineOnly));
+    assert!(b.h.od_evict(&id, "one.txt").await.is_err(), "nothing of it is freed: it is not on demand any more");
     a.h.shutdown().await;
     b.h.shutdown().await;
 }
@@ -3142,4 +3145,69 @@ async fn a_program_saving_a_file_is_never_refused_while_the_core_copies_it() {
     assert!(saves > 0);
     assert!(refused.is_empty(), "{} of {} saves refused: {:?}", refused.len(), saves + refused.len(), refused.first());
     d.h.shutdown().await;
+}
+
+/// The failures of fetching many small files in batches (the hashed files' lane runs up to
+/// `seedwell_sync::lazy::BATCH_FILES` builds together, one stream of requests for all of them): a fetch of a file whose
+/// bytes are all here, in a batch that has not ended yet (its other files still coming, its last flushes slow under
+/// load), gives up with "not here yet" (its device sends nothing more of it, or went away), or the files come one
+/// job, one round trip, one end at a time. Asked as Finder asks (a short wait, again and again) for a folder of 100
+/// small files and for one file in it, with every batch's end held 3 s and a second without a byte a stall: both answer
+/// coming until they are here, and all of them come in a few batches (one job each would take 100 holds, 300 s).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_folder_of_small_files_comes_in_batches_and_each_file_of_a_batch_is_coming_until_it_is_here() {
+    use seedwell_sync_net::service::FetchWait;
+    let n = 100;
+    for maker_leaves in [false, true] {
+        let (a, b) = (device("Alpha").await, device("Beta").await);
+        let (fa, fb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::create_dir_all(fa.path().join("docs")).unwrap();
+        let body = |i: usize| format!("note {i}: {}", "x".repeat(i * 37)).into_bytes();
+        for i in 0..n {
+            std::fs::write(fa.path().join(format!("docs/n{i:03}.txt")), body(i)).unwrap();
+        }
+        let id: FolderId = a.h.add_folder(fa.path().to_path_buf()).await.unwrap().id.parse().unwrap();
+        let link = a.h.create_invite(&id, Role::ReadWrite, 1, 1).unwrap().link;
+        b.h.join_folder_on_demand(&link, fb.path().join("Shared")).await.unwrap();
+        b.h.add_address(&id, addr(&a)).unwrap();
+        let last = format!("docs/n{:03}.txt", n - 1);
+        until(30, "B lists A's files", || b.h.od_item_at(&id, &last).ok().flatten().is_some()).await;
+        b.h.test_fetch_times(Duration::ZERO, Duration::from_secs(1));
+        b.h.test_job_hold(Duration::from_secs(3));
+        let end = Instant::now() + Duration::from_secs(60);
+        let (mut held, mut left) = (0, false);
+        let (mut folder_here, mut file_here) = (false, false);
+        while !(folder_here && file_here) {
+            assert!(Instant::now() < end, "not here in a minute: one job a file? (the maker left: {maker_leaves})");
+            for (path, here) in [("docs", &mut folder_here), ("docs/n050.txt", &mut file_here)] {
+                if *here {
+                    continue;
+                }
+                match b.h.od_fetch_wait(&id, path, Duration::from_millis(300)).await {
+                    Ok(FetchWait::Here(_)) => *here = true,
+                    Ok(FetchWait::Coming { .. }) => {}
+                    Err(e) => panic!("{path}: the fetch gave up while its batch was ending: {e} (the maker left: {maker_leaves})"),
+                }
+            }
+            if b.h.test_jobs_held() > 0 {
+                held += 1;
+                // (Once every byte is here: what is still to come of a later batch could not come without it.)
+                let all = (0..n).all(|i| b.h.od_progress(&id, &format!("docs/n{i:03}.txt")).is_ok_and(|p| p.done == p.total));
+                if maker_leaves && !left && all {
+                    a.h.shutdown().await;
+                    left = true;
+                }
+            }
+        }
+        assert_eq!(left, maker_leaves, "the maker left once all of it was here");
+        for i in 0..n {
+            let at = b.h.od_cache_path(&id, &format!("docs/n{i:03}.txt")).unwrap();
+            assert_eq!(read(&at), Some(body(i)), "docs/n{i:03}.txt");
+        }
+        assert!(held >= 2, "asked only {held} times while a batch was ending");
+        if !left {
+            a.h.shutdown().await;
+        }
+        b.h.shutdown().await;
+    }
 }

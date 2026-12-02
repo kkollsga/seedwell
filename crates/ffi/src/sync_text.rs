@@ -63,7 +63,14 @@ fn scan_fraction(f: &SyncFolder) -> Option<f64> {
 pub(crate) fn subtitle(f: &SyncFolder) -> String {
     let conflicts = (f.conflicts > 0).then(|| d::count(u64::from(f.conflicts), "conflict"));
     let after_conflicts = |parts: Vec<String>| conflicts.iter().cloned().chain(parts).collect::<Vec<_>>().join(" · ");
+    // Held deletes wait for the user whatever else the folder does (it scans and syncs meanwhile).
+    if let Some(h) = &f.deletes_held
+        && !matches!(f.state, SyncState::Missing | SyncState::Paused | SyncState::Error)
+    {
+        return d::deletes_held(h.files, h.of);
+    }
     match f.state {
+        SyncState::DeletesHeld => f.deletes_held.map_or_else(|| "Waiting for you".into(), |h| d::deletes_held(h.files, h.of)),
         SyncState::Missing => "Folder missing".into(),
         SyncState::Paused => "Paused".into(),
         SyncState::Error => f.error.as_ref().map_or_else(|| "Can't sync".into(), |e| format!("Can't sync · {e}")),
@@ -145,8 +152,8 @@ pub(crate) fn badge(f: &SyncFolder) -> SyncBadge {
     match f.state {
         SyncState::Missing => SyncBadge::Missing,
         SyncState::Paused => SyncBadge::Paused,
-        SyncState::Error => SyncBadge::Attention,
-        _ if f.conflicts > 0 => SyncBadge::Attention,
+        SyncState::Error | SyncState::DeletesHeld => SyncBadge::Attention,
+        _ if f.conflicts > 0 || f.deletes_held.is_some() => SyncBadge::Attention,
         SyncState::Syncing => SyncBadge::Progress { fraction: fraction(f).unwrap_or(0.0) },
         // Waiting is not progress: a ring would read as "almost done" (or done) while nothing moves (the user,
         // 2026-10-28). The subtitle says what is still to fetch.
@@ -197,6 +204,8 @@ pub fn sync_file_badge(folder: SyncFolder) -> SyncFileBadge {
     let b = match f.state {
         SyncState::Paused => return B::Paused,
         SyncState::Missing | SyncState::Error => return B::Error,
+        // Waits for the user, as a conflict does.
+        SyncState::DeletesHeld => return B::Conflict,
         SyncState::Starting | SyncState::Scanning => B::Syncing,
         SyncState::WaitingForDevices | SyncState::WaitingForAdmin => B::Offline,
         SyncState::Syncing => match (f.rate_in > 0 || f.need_files > 0, f.rate_out > 0) {
@@ -877,6 +886,21 @@ pub fn sync_resolve_failed(original: String, error: String) -> SyncAlert {
     SyncAlert { title: format!("Couldn't resolve the conflict in “{original}”"), text: error }
 }
 
+/// What Restore Files says when some of the files only this computer had cannot come back (`None`: every one comes back
+/// from the other devices, nothing to tell).
+pub(crate) fn sync_restore_alert(fetching: u64, only_here: u64) -> Option<SyncAlert> {
+    (only_here > 0).then(|| SyncAlert {
+        title: if only_here == 1 { "1 file can't come back".into() } else { format!("{only_here} files can't come back") },
+        text: d::restored(fetching, only_here, computer!()),
+    })
+}
+
+/// Answering the deletes held in the folder `name` failed (Delete Everywhere or Restore Files).
+#[uniffi::export]
+pub fn sync_deletes_failed(name: String, error: String) -> SyncAlert {
+    SyncAlert { title: format!("Couldn't change the deleted files in “{name}”"), text: error }
+}
+
 /// Giving the device `device` another role failed.
 #[uniffi::export]
 pub fn sync_set_role_failed(device: String, error: String) -> SyncAlert {
@@ -1146,6 +1170,7 @@ pub(crate) mod tests {
             removes_everywhere: false,
             scan: None,
             eta_secs: None,
+            deletes_held: None,
         }
     }
 

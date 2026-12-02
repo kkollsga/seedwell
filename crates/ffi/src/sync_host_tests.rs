@@ -264,7 +264,7 @@ fn an_item_on_the_wire() {
     let w = serde_json::to_string(&wire_item(&i, true, false)).unwrap();
     assert_eq!(
         w,
-        r#"{"id":"a","parent":"d","name":"a.txt","kind":"file","size":5,"mtime_ns":1792000000000000000,"content_version":"c-a","metadata_version":"m-a","state":"online_only","keep":true,"pinned":true,"exec":false,"symlink_target":null,"caps":["read","write","rename","reparent","delete"]}"#
+        r#"{"id":"a","parent":"d","name":"a.txt","kind":"file","size":5,"mtime_ns":1792000000000000000,"content_version":"c-a","metadata_version":"m-a","state":"online_only","keep":true,"pinned":true,"exec":false,"symlink_target":null,"caps":["read","write","rename","reparent","delete"],"full":false}"#
     );
 }
 

@@ -705,6 +705,22 @@ impl Fs for PlaceFs {
         self.cache.sync_dir(rel)
     }
 
+    fn sync_dir_unordered(&self, rel: &str) -> io::Result<()> {
+        self.cache.sync_dir_unordered(rel)
+    }
+
+    fn syncs_need_a_full_flush(&self) -> bool {
+        self.cache.syncs_need_a_full_flush()
+    }
+
+    fn full_flush(&self, near: &str) -> io::Result<()> {
+        self.cache.full_flush(near)
+    }
+
+    fn volume_of(&self, rel: &str) -> io::Result<u64> {
+        self.cache.volume_of(rel)
+    }
+
     fn name_problem(&self, name: &str) -> Option<&'static str> {
         self.cache.name_problem(name)
     }

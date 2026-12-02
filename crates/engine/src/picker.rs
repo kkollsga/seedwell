@@ -139,8 +139,10 @@ pub struct Picker {
     partial: BTreeMap<u32, Partial>,
     exclusive: HashMap<u32, Owner>,
     wanted_missing: u32,
-    /// Bytes of the wanted, missing pieces.
+    /// Bytes of the wanted, missing pieces, padding aside (BEP 47 padding is never written).
     wanted_missing_bytes: u64,
+    /// Padding inside the pieces that hold some.
+    pad: PiecePadding,
     max_open: usize,
     rng: Rng,
     /// Per-stream hints; empty unless somebody streams.
@@ -173,6 +175,7 @@ impl Picker {
             exclusive: HashMap::new(),
             wanted_missing: 0,
             wanted_missing_bytes: 0,
+            pad: PiecePadding::default(),
             max_open: max_open.max(1),
             rng: Rng::seeded(seed),
             hints: Vec::new(),
@@ -183,6 +186,12 @@ impl Picker {
         p.prio.resize(piece_count as usize, 2);
         p.recount();
         p
+    }
+
+    /// The padding files of the torrent: their bytes never count as left to download.
+    pub fn set_padding(&mut self, pad: PiecePadding) {
+        self.pad = pad;
+        self.recount();
     }
 
     /// Override the random-first threshold (tests; 0 disables it).
@@ -197,8 +206,13 @@ impl Picker {
             .count() as u32;
         self.wanted_missing_bytes = (0..self.piece_count)
             .filter(|&i| !self.have.has(i) && self.prio_of(i) > 0)
-            .map(|i| u64::from(self.piece_size(i)))
+            .map(|i| u64::from(self.written_size(i)))
             .sum();
+    }
+
+    /// Bytes of piece `i` that are written: its size without the padding in it.
+    fn written_size(&self, i: u32) -> u32 {
+        self.piece_size(i).saturating_sub(self.pad.of(i))
     }
 
     fn prio_of(&self, i: u32) -> u8 {
@@ -243,7 +257,7 @@ impl Picker {
         self.wanted_missing
     }
 
-    /// Bytes of the wanted pieces that are still missing (piece granularity).
+    /// Bytes of the wanted pieces that are still missing (piece granularity), padding aside.
     pub fn wanted_missing_bytes(&self) -> u64 {
         self.wanted_missing_bytes
     }
@@ -733,7 +747,7 @@ impl Picker {
             self.verified_bytes += u64::from(self.piece_size(piece));
             if self.prio_of(piece) > 0 {
                 self.wanted_missing = self.wanted_missing.saturating_sub(1);
-                self.wanted_missing_bytes = self.wanted_missing_bytes.saturating_sub(u64::from(self.piece_size(piece)));
+                self.wanted_missing_bytes = self.wanted_missing_bytes.saturating_sub(u64::from(self.written_size(piece)));
             }
         }
         self.partial.remove(&piece);
@@ -791,6 +805,51 @@ pub fn piece_priorities(
         }
     }
     prio
+}
+
+/// The BEP 47 padding inside each piece that holds some: padding is never written, so it never counts as left to
+/// download (progress, the space rule). Empty for a torrent without padding files.
+#[derive(Clone, Debug, Default)]
+pub struct PiecePadding(HashMap<u32, u32>);
+
+impl PiecePadding {
+    /// From the files as `(offset, length, is_padding)`.
+    pub fn new(piece_len: u32, files: impl Iterator<Item = (u64, u64, bool)>) -> Self {
+        let mut m: HashMap<u32, u32> = HashMap::new();
+        let pl = u64::from(piece_len.max(1));
+        for (offset, len, padding) in files {
+            if !padding || len == 0 {
+                continue;
+            }
+            let end = offset + len;
+            let mut at = offset;
+            while at < end {
+                let piece = at / pl;
+                let stop = ((piece + 1) * pl).min(end);
+                *m.entry(piece as u32).or_default() += (stop - at) as u32;
+                at = stop;
+            }
+        }
+        Self(m)
+    }
+
+    /// Padding bytes in piece `i`.
+    pub fn of(&self, i: u32) -> u32 {
+        self.0.get(&i).copied().unwrap_or(0)
+    }
+}
+
+/// Bytes still to be written for the wanted pieces that `has` says are missing, padding aside: what a download still
+/// needs on disk. `prio` is per piece ([`piece_priorities`]); the last piece may be short.
+pub fn missing_written(piece_len: u32, total: u64, prio: &[u8], pad: &PiecePadding, has: impl Fn(u32) -> bool) -> u64 {
+    let pl = u64::from(piece_len);
+    (0..prio.len() as u32)
+        .filter(|&i| prio[i as usize] != 0 && !has(i))
+        .map(|i| {
+            let size = total.saturating_sub(u64::from(i) * pl).min(pl);
+            size.saturating_sub(u64::from(pad.of(i)))
+        })
+        .sum()
 }
 
 #[cfg(test)]
@@ -1095,6 +1154,34 @@ mod tests {
         let p = piece_priorities(10, 4, files.into_iter());
         // piece 0: file0; piece 1: file0 (2) + file1 (0) -> 2; piece 2: file1 only -> 0; piece 3: file3
         assert_eq!(p, vec![2, 2, 0, 1]);
+    }
+
+    /// A torrent with BEP 47 padding counted its padding as left to download: with files of a fifth of a piece padded
+    /// to the piece, the wanted bytes still missing were five times the files, so progress stood at 0 until the last
+    /// file and the space rule asked for room the padding never takes. Fails when padding counts.
+    #[test]
+    fn padding_is_never_left_to_download() {
+        // Four pieces; each holds a 20% file and 80% padding, but the last (a short piece of the file alone).
+        let file = u64::from(PL) / 5;
+        let pad_len = u64::from(PL) - file;
+        let mut files = Vec::new();
+        for k in 0..3u64 {
+            files.push((k * u64::from(PL), file, false));
+            files.push((k * u64::from(PL) + file, pad_len, true));
+        }
+        files.push((3 * u64::from(PL), file, false));
+        let total = 3 * u64::from(PL) + file;
+        let pad = PiecePadding::new(PL, files.iter().copied());
+        assert_eq!((pad.of(0), pad.of(3)), (pad_len as u32, 0));
+        let mut p = Picker::new(PL, total, Bitfield::new(4), vec![2; 4], 64, 1);
+        p.set_padding(pad.clone());
+        assert_eq!(p.wanted_missing_bytes(), 4 * file, "the files, not the pieces");
+        p.piece_verified(0);
+        assert_eq!(p.wanted_missing_bytes(), 3 * file);
+        assert_eq!(missing_written(PL, total, &[2; 4], &pad, |i| i == 0), 3 * file, "the same count from a bitfield");
+        // A padding file that spans pieces is split between them.
+        let wide = PiecePadding::new(10, [(5u64, 20u64, true)].into_iter());
+        assert_eq!((wide.of(0), wide.of(1), wide.of(2)), (5, 10, 5));
     }
 
     // ---- deadline mode ----------------------------------------------------------------------

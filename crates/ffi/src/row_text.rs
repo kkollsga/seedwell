@@ -48,6 +48,12 @@ pub fn category_label(category: Category) -> String {
     .into()
 }
 
+/// What a torrent is, as its pill and lines name it: its content group's name ("Reality") when it is in one, else
+/// its category's label ("TV").
+pub(crate) fn kind_label(category: Category, content: Option<&crate::content::ContentTag>) -> String {
+    content.map_or_else(|| category_label(category), |g| g.name.clone())
+}
+
 /// "Movies", "TV", "Apps": a category as its folder is named (a Recently Finished row's line).
 pub(crate) fn category_plural(category: Category) -> &'static str {
     match category {
@@ -302,6 +308,7 @@ pub(crate) mod tests {
             held_bytes: 0,
             session_done: 0,
             session_size: 0,
+            content: None,
         }
     }
 

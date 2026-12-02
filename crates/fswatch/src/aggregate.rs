@@ -129,6 +129,11 @@ impl Aggregator {
         self.pending() == 0
     }
 
+    /// A remove or rename is pending (held back with its group): a delete is still going on.
+    pub fn holds_removes(&self) -> bool {
+        self.entries().any(|e| e.held)
+    }
+
     /// Takes one event. [`RawEvent::RootChanged`] counts as a full rescan; [`RawEvent::HistoryDone`] is
     /// ignored (it is for the caller); [`RawEvent::Resume`] is held for [`Aggregator::take_resume`].
     pub fn push(&mut self, ev: RawEvent, now: Millis) {
@@ -407,6 +412,21 @@ mod tests {
         assert_eq!(a.next_deadline(), Some(10_000));
         assert!(a.poll(9_999).is_empty());
         assert_eq!(a.poll(10_000), vec![paths(&["gone"])]);
+    }
+
+    /// The failure: the folder deciding over a slow delete's first minute while the rest of it is still held back
+    /// here, because nothing said removes were pending (only an edit is not one).
+    #[test]
+    fn it_says_while_removes_are_held_back() {
+        let mut a = Aggregator::new();
+        a.push(path("edited", Hint::Modified), 0);
+        assert!(!a.holds_removes());
+        a.push(path("gone", Hint::Removed), 0);
+        assert!(a.holds_removes());
+        a.poll(2_000);
+        assert!(a.holds_removes(), "the edit went out, the remove waits");
+        a.poll(10_000);
+        assert!(!a.holds_removes());
     }
 
     #[test]

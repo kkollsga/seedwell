@@ -180,6 +180,8 @@ pub enum Cmd {
     Stats { tracker: Option<String>, days: Option<u32> },
     /// `rules`
     Rules,
+    /// `rules run <id> [--dry-run]`: Run on Existing (SPEC §7.6).
+    RulesRun { id: String, dry_run: bool },
     /// `settings get [key...]`, or `settings get --file rules|trackers`
     SettingsGet { keys: Vec<String>, file: Option<String> },
     /// `settings set key=value...`
@@ -483,8 +485,13 @@ pub fn parse(args: Vec<String>) -> Result<Cmd, Usage> {
             Cmd::Stats { tracker, days }
         }
         "rules" => {
-            no_more(&o.finish()?)?;
-            Cmd::Rules
+            let dry_run = o.flag(&["--dry-run", "-n"]);
+            let pos = o.finish()?;
+            match pos.first().map(String::as_str) {
+                None if !dry_run => Cmd::Rules,
+                Some("run") if pos.len() == 2 => Cmd::RulesRun { id: pos[1].clone(), dry_run },
+                _ => return Err(Usage("usage: seedwell rules | rules run <id> [--dry-run]".into())),
+            }
         }
         "settings" => {
             let file = o.value(&["--file"])?;
@@ -670,6 +677,9 @@ mod tests {
         assert!(p("seedwell tracker tl pex maybe").is_err());
         assert!(matches!(p("seedwell stats tl --days 14").unwrap(), Cmd::Stats { days: Some(14), .. }));
         assert_eq!(p("seedwell rules").unwrap(), Cmd::Rules);
+        assert_eq!(p("seedwell rules run reality --dry-run").unwrap(), Cmd::RulesRun { id: "reality".into(), dry_run: true });
+        assert_eq!(p("seedwell rules run type.tv").unwrap(), Cmd::RulesRun { id: "type.tv".into(), dry_run: false });
+        assert!(p("seedwell rules run").is_err() && p("seedwell rules --dry-run").is_err() && p("seedwell rules nope").is_err());
         assert!(matches!(p("seedwell settings get a.b").unwrap(), Cmd::SettingsGet { keys, file: None } if keys == vec!["a.b"]));
         assert!(matches!(p("seedwell settings get --file rules").unwrap(), Cmd::SettingsGet { keys, file: Some(f) } if keys.is_empty() && f == "rules"));
         assert!(matches!(p("seedwell settings set --file trackers -").unwrap(), Cmd::SettingsSetFile { file, doc } if file == "trackers" && doc == "-"));

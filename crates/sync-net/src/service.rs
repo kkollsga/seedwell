@@ -206,6 +206,19 @@ impl std::fmt::Display for SyncError {
 
 impl std::error::Error for SyncError {}
 
+/// An answer to held deletes refused because nothing is held (answered already, elsewhere or by an agent, or released by
+/// other devices' deletes).
+pub const NOTHING_HELD: &str = "No deletes are held in this folder any more.";
+/// An answer refused while the scan after a start has not found which files are held yet.
+pub const STILL_SCANNING: &str = "Seedwell is still going through this folder after starting. Answer again once it has finished.";
+
+/// What an answer to held deletes did: files deleted everywhere or fetched again, and (Restore Files) files only this
+/// device had.
+struct Answered {
+    files: u64,
+    only_here: u64,
+}
+
 /// What the host saw of an item it deletes (SPEC 7G.11): the delete is refused when that moved on.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DeleteSeen {
@@ -855,6 +868,13 @@ impl SyncHandle {
         self.inner.queued_save_wait_ms.store(wait.as_millis() as u64, Ordering::SeqCst);
     }
 
+    /// **Tests only:** whether folder `id`'s watcher runs and the scan that caught up once it did is decided over (until
+    /// then the folder looks for changes with whole scans every few seconds, each decided over at once).
+    #[doc(hidden)]
+    pub fn test_watching(&self, id: &FolderId) -> bool {
+        self.inner.ctx.registry.folder(id).is_some_and(|f| lock(&f.live).watching)
+    }
+
     /// **Tests only:** a save of the configuration is queued and not taken yet.
     #[doc(hidden)]
     pub fn test_save_queued(&self) -> bool {
@@ -1038,6 +1058,8 @@ impl SyncHandle {
         }
 
         let (seq_tx, _) = watch::channel(core.index_state().map(|(_, s)| s).unwrap_or(0));
+        // Deletes held for the user before a restart: shown from the start (the first scan finds them again).
+        let deletes = core.deletes_held().ok().flatten();
         let name = e.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let space = Space::new(id, SpaceKind::Folder, FolderKey::Member(pk), secret, membership, members_path, invite, links, name);
         space.paused.store(e.paused, Ordering::Relaxed);
@@ -1064,8 +1086,8 @@ impl SyncHandle {
             core: Mutex::new(core),
             index: reader,
             local_seq: seq_tx,
-            remote_changed: Notify::new(),
-            live: Mutex::new(Live::default()),
+            remote_changed: crate::shared::PullWake::default(),
+            live: Mutex::new(Live { deletes, ..Live::default() }),
             listed,
             rescan: Notify::new(),
             stopped: watch::channel(false).0,
@@ -2114,6 +2136,48 @@ impl SyncHandle {
         Ok(())
     }
 
+    /// *Delete Everywhere* for the deletes held in a folder (SPEC §7G.2, *Mass deletes*): they are recorded and go to
+    /// every device. The choice is kept in the folder's index before anything is recorded, so a restart in between
+    /// carries it out at the first scan. Returns how many deletes were recorded; refused when nothing is held.
+    pub async fn confirm_deletes(&self, id: &FolderId) -> Result<u64, SyncError> {
+        self.decide_deletes(id, true).await.map(|r| r.files)
+    }
+
+    /// *Restore Files* for the deletes held in a folder: this device fetches those files again from the devices that
+    /// have them; nothing changes on the others. Files only this device had cannot come back: they are recorded deleted,
+    /// and counted apart (`only_here`) so the user is told. Kept in the index first, as [`Self::confirm_deletes`].
+    /// Refused when nothing is held, or while the scan after a start is still finding the held files.
+    pub async fn restore_deleted(&self, id: &FolderId) -> Result<crate::status::Restored, SyncError> {
+        self.decide_deletes(id, false).await.map(|r| crate::status::Restored { fetching: r.files, only_here: r.only_here })
+    }
+
+    async fn decide_deletes(&self, id: &FolderId, delete: bool) -> Result<Answered, SyncError> {
+        use seedwell_sync::guard::Decided;
+        let f = self.inner.ctx.registry.folder(id).ok_or(SyncError::NotFound)?;
+        let f2 = f.clone();
+        let (answered, seq) = tokio::task::spawn_blocking(move || -> Result<(Answered, u64), SyncError> {
+            let mut core = lock(&f2.core);
+            let r = if delete { core.confirm_deletes() } else { core.restore_deleted() }.map_err(|e| match e {
+                seedwell_sync::scan::ScanError::FolderMissing => invalid("the folder is missing"),
+                seedwell_sync::scan::ScanError::Io(e) => SyncError::Io(e),
+            });
+            // (Written while the core is held, whatever came of it: a status read meanwhile shows the hold as it is.)
+            lock(&f2.live).deletes = core.deletes_held()?;
+            let answered = match r? {
+                Decided::NotHeld => return Err(invalid(NOTHING_HELD)),
+                Decided::Busy => return Err(invalid(STILL_SCANNING)),
+                Decided::Done { files, only_here } => Answered { files, only_here },
+            };
+            Ok((answered, core.index_state()?.1))
+        })
+        .await
+        .map_err(io::Error::other)??;
+        // What was recorded goes out now; what is needed again is fetched now.
+        f.local_seq.send_replace(seq);
+        f.remote_changed.notify_one();
+        Ok(answered)
+    }
+
     /// [`Self::resolve_conflict`] in an on-demand folder: through the core's host changes (the cache is no folder a
     /// scan reads changes from), with both versions here; what goes is kept in the cache's archive, as a full folder
     /// keeps it.
@@ -2895,9 +2959,10 @@ impl SyncHandle {
         let scanning = state == FolderState::Scanning;
         let share_until = f.membership.read().unwrap_or_else(|e| e.into_inner()).share_until();
         let (need_files, need_bytes) = live.need;
-        // The time left: what was needed when the last pull settled, less what came since.
+        // The time left: what was needed when the last pull settled, less what the downloads of those versions have
+        // in their temp files by now.
         let fetched = f.fetched.total();
-        let remaining = need_bytes.saturating_sub(fetched.saturating_sub(live.need_mark));
+        let remaining = need_bytes.saturating_sub(seedwell_sync::lazy::lock(&f.jobs).here_total());
         let eta_secs = lock(&f.eta).sample(std::time::Instant::now(), fetched, remaining, state == FolderState::Syncing);
         let connected = self.inner.ctx.registry.peers().iter().filter(|p| p.access(&f.id).is_some()).count() as u32;
         let members = f.members.read().unwrap_or_else(|e| e.into_inner()).len() as u32;
@@ -2940,6 +3005,7 @@ impl SyncHandle {
             gone: away.removable(),
             reshare,
             scan: live.scan.filter(|_| scanning),
+            deletes_held: live.deletes.map(|(files, of)| crate::status::DeletesHeld { files, of }),
         }
     }
 
@@ -3048,6 +3114,7 @@ impl SyncHandle {
             gone: Vec::new(),
             reshare: false,
             scan: None,
+            deletes_held: None,
         })
     }
 

@@ -1,6 +1,7 @@
 //! The Mac's hub (one File Provider domain for every synced folder) against a fake core of several folders, as the
 //! system and the host use it, and once through the real core.
 
+use std::collections::BTreeSet;
 use std::os::unix::net::UnixStream;
 use std::sync::OnceLock;
 
@@ -98,6 +99,8 @@ struct Fakes {
     calls: Mutex<Vec<(String, String, String)>>,
     /// Run at every listing of an item's children, with its id (something the user does meanwhile).
     on_children: Mutex<Option<Hook>>,
+    /// What a change of content is refused with, if it is (a name the folder no longer syncs: `Ignored`).
+    refuse_content: Mutex<Option<OdKind>>,
 }
 
 fn od_err(kind: OdKind, m: &str) -> OdError {
@@ -105,16 +108,24 @@ fn od_err(kind: OdKind, m: &str) -> OdError {
 }
 
 impl Fakes {
+    /// Folder `f`, on demand or full (the core serves a full folder's items, its content, its writes and its renames
+    /// as an on-demand folder's: [`Self::on_demand`] for what only an on-demand folder has).
     fn with<T>(&self, f: &str, g: impl FnOnce(&mut Folder) -> Result<T, OdError>) -> Result<T, OdError> {
         let mut all = self.folders.lock().unwrap();
         let x = all.get_mut(f).ok_or_else(|| od_err(OdKind::Gone, "gone"))?;
-        if !x.on_demand {
-            return Err(od_err(OdKind::NotOnDemand, NOT_ON_DEMAND));
-        }
         if x.broken {
             return Err(od_err(OdKind::NotRunning, "not running"));
         }
         g(x)
+    }
+
+    /// [`Self::with`] for what only an on-demand folder has (pins, freeing, a delete the core records itself): refused
+    /// for a full folder, as the core refuses it.
+    fn on_demand<T>(&self, f: &str, g: impl FnOnce(&mut Folder) -> Result<T, OdError>) -> Result<T, OdError> {
+        if self.folders.lock().unwrap().get(f).is_some_and(|x| !x.on_demand) {
+            return Err(od_err(OdKind::NotOnDemand, NOT_ON_DEMAND));
+        }
+        self.with(f, g)
     }
 
     fn add(&self, id: &str, f: Folder) {
@@ -200,7 +211,7 @@ impl HostCore for Fakes {
         Ok(())
     }
     fn pin(&self, f: &str, id: &str, on: bool) -> Result<SyncItem, OdError> {
-        self.with(f, |x| {
+        self.on_demand(f, |x| {
             let i = x.items.get_mut(id).ok_or_else(|| od_err(OdKind::NoItem, "no item"))?;
             i.pinned = on;
             Ok(i.clone())
@@ -217,7 +228,12 @@ impl HostCore for Fakes {
             Ok(i)
         })
     }
-    fn modify(&self, f: &str, id: &str, parent: Option<&str>, name: Option<&str>, _: Option<&str>, _: Option<&str>) -> Result<SyncItem, OdError> {
+    fn modify(&self, f: &str, id: &str, parent: Option<&str>, name: Option<&str>, contents: Option<&str>, _: Option<&str>) -> Result<SyncItem, OdError> {
+        if contents.is_some()
+            && let Some(k) = *self.refuse_content.lock().unwrap()
+        {
+            return Err(od_err(k, "not synced"));
+        }
         self.calls.lock().unwrap().push(("modify".into(), f.into(), format!("{id}->{}", parent.unwrap_or("-"))));
         self.with(f, |x| {
             let mut i = x.items.get(id).cloned().ok_or_else(|| od_err(OdKind::NoItem, "no item"))?;
@@ -236,7 +252,7 @@ impl HostCore for Fakes {
     }
     fn delete(&self, f: &str, id: &str, _: Option<seedwell_sync_net::DeleteSeen>) -> Result<SyncDeleted, OdError> {
         self.calls.lock().unwrap().push(("delete".into(), f.into(), id.into()));
-        self.with(f, |x| {
+        self.on_demand(f, |x| {
             x.remove(id);
             Ok(SyncDeleted { deleted: 1, ..SyncDeleted::default() })
         })
@@ -244,7 +260,7 @@ impl HostCore for Fakes {
 }
 
 /// Folders `F` (Team, on demand: a folder `d` "Docs" with `a` "a.txt", and `b` "b.txt" at the top), `G` (Notes, on
-/// demand: the same core ids as F's) and `L` (Music, full, at an absolute place).
+/// demand: the same core ids as F's) and `L` (Music, full, at an absolute place, with `s` "song.mp3").
 fn three() -> Arc<Fakes> {
     let fakes = Arc::new(Fakes::default());
     let mut f = Folder::new("Team", "/Users/me/Seedwell/Team", true, 1);
@@ -256,7 +272,9 @@ fn three() -> Arc<Fakes> {
     g.put(file("d", "root", "Inbox", SyncItemKind::Dir));
     g.put(file("a", "d", "idea.md", SyncItemKind::File));
     fakes.add("G", g);
-    fakes.add("L", Folder::new("Music", "/Volumes/Disk/Music", false, 3));
+    let mut l = Folder::new("Music", "/Volumes/Disk/Music", false, 3);
+    l.put(file("s", "root", "song.mp3", SyncItemKind::File));
+    fakes.add("L", l);
     fakes
 }
 
@@ -296,7 +314,7 @@ fn the_hub_lists_every_folder_with_its_kind_in_name_order() {
     let h = hub_host(&fakes, d.path());
     let top = kids(&h, "root");
     let shown: Vec<(&str, &str, &str)> = top.iter().map(|i| (i["name"].as_str().unwrap(), i["kind"].as_str().unwrap(), i["id"].as_str().unwrap())).collect();
-    assert_eq!(shown, [("alpha", "symlink", "Z"), ("Music", "symlink", "L"), ("Notes", "dir", "G:root"), ("Team", "dir", "F:root")]);
+    assert_eq!(shown, [("alpha", "dir", "Z:root"), ("Music", "dir", "L:root"), ("Notes", "dir", "G:root"), ("Team", "dir", "F:root")]);
     assert!(top.iter().all(|i| i["parent"] == "root"));
     // The hub's root itself: nothing is made at the top level.
     assert_eq!(ok(&h, json!({"op":"item","item":"root"}))["caps"], json!(["read"]));
@@ -324,20 +342,39 @@ fn the_hub_has_no_name_of_its_own_so_the_sidebar_says_seedwell() {
     assert!(top.iter().all(|i| i["name"] != "Seedwell" && !i["name"].as_str().unwrap().is_empty()), "{top:?}");
 }
 
-/// Fails if a full folder's item is anything but a link to its absolute place (a relative target would point inside
-/// the hub; content served for it would copy files that are on this Mac already), or if the Finder may change it.
+/// A full folder in the hub (the user's decision, 2026-12-02: "Do like OneDrive"): fails if it is not a real folder
+/// whose items are its index's under the hub's ids (a link kept the Finder from copying it out: locked, the copy failed
+/// with "you don't have permission"), if anything of it is locked (an item with no capability to change it, which
+/// fileproviderd marks read only and immutable, and the Finder's copy then fails setting the copy's dates), if its top
+/// item may be renamed or moved, or if the Finder may keep a copy of it on this Mac (its files are here: a second
+/// copy for nothing).
 #[test]
-fn a_full_folder_is_a_link_to_its_absolute_place() {
+fn a_full_folder_is_a_real_folder_whose_items_can_be_changed() {
     let d = tempfile::tempdir().unwrap();
-    let h = hub_host(&three(), d.path());
-    let l = ok(&h, json!({"op":"item","item":"L"}));
-    assert_eq!((l["kind"].as_str(), l["symlink_target"].as_str()), (Some("symlink"), Some("/Volumes/Disk/Music")));
-    assert!(Path::new(l["symlink_target"].as_str().unwrap()).is_absolute());
-    assert_eq!(l["caps"], json!(["read"]));
-    assert_eq!(kids(&h, "L"), Vec::<Value>::new());
-    assert_eq!(ask(&h, json!({"op":"fetch","item":"L"})).unwrap_err().kind, ErrKind::Failed, "nothing is copied for it");
-    // Keeping it is no change: its files are here.
-    assert_eq!(ok(&h, json!({"op":"pin","item":"L","on":true}))["item"]["id"], "L");
+    let fakes = three();
+    let h = hub_host(&fakes, d.path());
+    let l = ok(&h, json!({"op":"item","item":"L:root"}));
+    assert_eq!((l["kind"].as_str(), l["parent"].as_str(), l["name"].as_str(), l["full"].as_bool()), (Some("dir"), Some("root"), Some("Music"), Some(true)));
+    assert_eq!(l["symlink_target"], Value::Null);
+    assert_eq!(l["caps"], json!(["read", "write", "delete", "trash"]), "added to, deleted, trashed; never renamed or moved");
+    let song = kids(&h, "L:root");
+    assert_eq!(song.len(), 1);
+    assert_eq!((song[0]["id"].as_str(), song[0]["parent"].as_str(), song[0]["kind"].as_str()), (Some("L:s"), Some("L:root"), Some("file")));
+    assert_eq!(song[0]["caps"], json!(["read", "write", "rename", "reparent", "delete", "trash"]));
+    assert_eq!((song[0]["full"].as_bool(), song[0]["keep"].as_bool(), song[0]["pinned"].as_bool()), (Some(true), Some(false), Some(false)));
+    // An on-demand folder's items are none of that: no Trash, kept as pinned.
+    let b = ok(&h, json!({"op":"item","item":"F:b"}));
+    assert_eq!((b["full"].as_bool(), b["caps"].as_array().unwrap().contains(&json!("trash"))), (Some(false), false));
+    // Kept on this Mac: there is nothing to keep, every file is here.
+    assert_eq!(ask(&h, json!({"op":"pin","item":"L:s","on":true})).unwrap_err().kind, ErrKind::Failed);
+    // A read-only member's full folder: read and delete (in the Trash, its own copy), so nothing is locked either.
+    fakes.edit("L", |x| x.writable = false);
+    for i in [ok(&h, json!({"op":"item","item":"L:root"})), ok(&h, json!({"op":"item","item":"L:s"}))] {
+        assert_eq!(i["caps"], json!(["read", "delete", "trash"]), "{i}");
+    }
+    // An id of up to 0.1.x (the link, the folder's id alone) names nothing any more.
+    assert_eq!(ask(&h, json!({"op":"item","item":"L"})).unwrap_err().kind, ErrKind::NoSuchItem);
+    assert_eq!(ask(&h, json!({"op":"children","item":"L"})).unwrap_err().kind, ErrKind::NoSuchItem);
 }
 
 /// Fails if an item of one folder could be taken for another's (the same core ids in two folders), or if two folders
@@ -425,16 +462,13 @@ impl System {
     }
 }
 
-/// What the hub holds now, as the system should have it: every top item, and every item of every on-demand folder.
+/// What the hub holds now, as the system should have it: every top item, and every item of every folder.
 fn truth(h: &Host, fakes: &Fakes) -> BTreeMap<String, (String, String)> {
     let mut out = BTreeMap::new();
     for t in kids(h, "root") {
         out.insert(t["id"].as_str().unwrap().to_string(), (t["name"].as_str().unwrap().to_string(), t["metadata_version"].as_str().unwrap().to_string()));
     }
     for (f, x) in fakes.folders.lock().unwrap().iter() {
-        if !x.on_demand {
-            continue;
-        }
         for i in x.items.values().filter(|i| i.id != "root") {
             out.insert(hub_id(f, &i.id), (i.name.clone(), i.metadata_version.clone()));
         }
@@ -442,10 +476,10 @@ fn truth(h: &Host, fakes: &Fakes) -> BTreeMap<String, (String, String)> {
     out
 }
 
-/// Fails if the one anchor of the hub loses a change of any folder: a page cut by the limit in the middle of a folder,
-/// a folder that cannot be read for a while, a folder added (listed from the start), switched to full or removed (its
-/// top item and everything below go), a top-level rename, or one folder's index made anew. After every read the
-/// system's copy is exactly what the hub holds.
+/// Fails if the one anchor of the hub loses a change of any folder, on demand or full: a page cut by the limit in the
+/// middle of a folder, a folder that cannot be read for a while, a folder added (listed from the start), switched to
+/// full and back (the same folder, its items as they are) or removed (its top item and everything below go), a
+/// top-level rename, or one folder's index made anew. After every read the system's copy is exactly what the hub holds.
 #[test]
 fn the_combined_anchor_never_loses_a_change_from_any_folder() {
     let d = tempfile::tempdir().unwrap();
@@ -458,9 +492,9 @@ fn the_combined_anchor_never_loses_a_change_from_any_folder() {
     for step in 0..600 {
         match rng.next(10) {
             0..=4 => {
-                // A change in a folder: new, renamed or deleted items.
+                // A change in a folder (on demand or full): new, renamed or deleted items.
                 let f = ids[rng.next(3) as usize];
-                if !fakes.folders.lock().unwrap().get(f).is_some_and(|x| x.on_demand) {
+                if !fakes.folders.lock().unwrap().contains_key(f) {
                     continue;
                 }
                 n += 1;
@@ -564,10 +598,11 @@ fn a_folder_that_cannot_be_read_keeps_its_place_in_the_feed() {
     assert!(sys.items.contains_key("F:late"), "the change made while it could not be read came");
 }
 
-/// Fails if the Finder could rename, move, delete or trash a top-level item (a synced folder is renamed and removed in
-/// Seedwell; a delete there would delete the folder's files on every device), make something at the top level, or
-/// move an item from one folder into another (each folder is its own index: the move would be a delete in one and a
-/// file without its content in the other). Nothing reaches the core for any of them.
+/// Fails if the Finder could rename or move a top-level item (a synced folder is renamed and moved in Seedwell),
+/// delete or trash an on-demand folder's (or the hub's root), make something at the top level, or move an item from one
+/// folder into another (each folder is its own index: the move would be a delete in one and a file without its content
+/// in the other). Nothing reaches the core for any of them. (A full folder's top item may be deleted:
+/// [`a_full_folders_top_item_deleted_goes_to_the_trash_and_the_folder_stays`].)
 #[test]
 fn top_level_items_refuse_rename_move_and_delete() {
     let d = tempfile::tempdir().unwrap();
@@ -575,15 +610,23 @@ fn top_level_items_refuse_rename_move_and_delete() {
     let h = hub_host(&fakes, d.path());
     for t in kids(&h, "root") {
         let caps: Vec<&str> = t["caps"].as_array().unwrap().iter().map(|c| c.as_str().unwrap()).collect();
-        assert!(!caps.iter().any(|c| matches!(*c, "rename" | "reparent" | "delete" | "trash")), "{t}");
+        assert!(!caps.iter().any(|c| matches!(*c, "rename" | "reparent")), "{t}");
+        if t["full"] != true {
+            assert!(!caps.iter().any(|c| matches!(*c, "delete" | "trash")), "{t}");
+        }
     }
-    for id in ["F:root", "L", "root"] {
+    for id in ["F:root", "L:root", "root"] {
         assert_eq!(ask(&h, json!({"op":"modify","item":id,"name":"New"})).unwrap_err().kind, ErrKind::Failed, "{id}");
         assert_eq!(ask(&h, json!({"op":"modify","item":id,"parent":"G:d"})).unwrap_err().kind, ErrKind::Failed, "{id}");
-        assert_eq!(ask(&h, json!({"op":"delete","item":id,"recursive":true})).unwrap_err().kind, ErrKind::DeletionRejected, "{id}");
+        if id != "L:root" {
+            assert_eq!(ask(&h, json!({"op":"delete","item":id,"recursive":true})).unwrap_err().kind, ErrKind::DeletionRejected, "{id}");
+        }
         // A change of nothing Seedwell keeps (a tag): the item as it is.
         assert!(ask(&h, json!({"op":"modify","item":id})).is_ok(), "{id}");
     }
+    // The Trash, for an on-demand folder's item: refused (the Finder offers it only for a full folder's).
+    assert_eq!(ask(&h, json!({"op":"modify","item":"F:b","parent":"trash"})).unwrap_err().kind, ErrKind::Failed);
+    assert_eq!(ask(&h, json!({"op":"modify","item":"F:root","parent":"trash"})).unwrap_err().kind, ErrKind::Failed);
     assert_eq!(ask(&h, json!({"op":"create","parent":"root","name":"x","kind":"dir"})).unwrap_err().kind, ErrKind::Failed);
     assert_eq!(ask(&h, json!({"op":"create","parent":"L","name":"x","kind":"dir"})).unwrap_err().kind, ErrKind::Failed);
     // Across folders: refused.
@@ -608,7 +651,7 @@ fn read_only_roles_carry_through() {
     fakes.edit("G", |g| g.writable = false);
     let h = hub_host(&fakes, d.path());
     let g = kids(&h, "root").into_iter().find(|t| t["id"] == "G:root").unwrap();
-    assert_eq!(g["caps"], json!(["read"]));
+    assert_eq!(g["caps"], json!(["read", "delete"]), "never read alone: a_read_only_folder_is_never_locked");
     let f = kids(&h, "root").into_iter().find(|t| t["id"] == "F:root").unwrap();
     assert_eq!(f["caps"], json!(["read", "write"]));
     for i in kids(&h, "G:root").into_iter().chain(kids(&h, "G:d")) {
@@ -864,9 +907,9 @@ fn the_migration_runs_once_and_resumes_after_an_interruption() {
     assert_eq!(migration_plan(&fresh, vec![hub_domain(), SyncHostDomain { id: "F".into(), name: "Team".into() }]).len(), 1);
 }
 
-/// The hub through the real core and the socket, as the extension asks: fails if a full folder is not a link to its
-/// real place, an on-demand folder's items do not come from its own index under the hub's ids, or the host is told of
-/// more than the one domain; and if removing or switching a folder in hub mode does not ask the host first.
+/// The hub through the real core and the socket, as the extension asks: fails if a full folder is not a folder of its
+/// own, an on-demand folder's items do not come from its own index under the hub's ids, or the host is told of more
+/// than the one domain; and if removing or switching a folder in hub mode does not ask the host first.
 #[test]
 fn the_hub_is_served_from_the_real_core() {
     let home = tempfile::tempdir().unwrap();
@@ -912,9 +955,8 @@ fn the_hub_is_served_from_the_real_core() {
     let docs_top = top.iter().find(|t| t["name"] == "Docs").unwrap();
     assert_eq!((docs_top["kind"].as_str(), docs_top["id"].as_str()), (Some("dir"), Some(c.sync_host_hub_item(f.id.clone()).as_str())));
     let full_top = top.iter().find(|t| t["name"] == "Full").unwrap();
-    assert_eq!(full_top["kind"], "symlink");
-    assert_eq!(full_top["symlink_target"].as_str(), Some(full.path.as_str()));
-    assert!(Path::new(&full.path).is_absolute());
+    assert_eq!((full_top["kind"].as_str(), full_top["full"].as_bool()), (Some("dir"), Some(true)));
+    assert_eq!(full_top["symlink_target"], Value::Null);
     assert_eq!(full_top["id"].as_str(), Some(c.sync_host_hub_item(full.id.clone()).as_str()));
     let kids = ask(json!({"v":1,"op":"children","folder":HUB_ID,"item":docs_top["id"]}));
     let a = &kids["ok"]["items"][0];
@@ -929,12 +971,12 @@ fn the_hub_is_served_from_the_real_core() {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert_eq!(told.domains.lock().unwrap()[0], [c.sync_host_hub_domain()]);
-    // Switched to full in hub mode: the host is asked first (Told lets go at once), and the folder is a link after.
+    // Switched to full in hub mode: the host is asked first (Told lets go at once), and the folder is a full one after.
     c.sync_set_on_demand(f.id.clone(), false, None).unwrap();
     assert_eq!(std::fs::read(docs.join("a.txt")).unwrap(), b"hello", "full again, at its place");
     let top = ask(json!({"v":1,"op":"children","folder":HUB_ID,"item":"root"}));
     let docs_top = top["ok"]["items"].as_array().unwrap().iter().find(|t| t["name"] == "Docs").unwrap().clone();
-    assert_eq!(docs_top["kind"], "symlink");
+    assert_eq!((docs_top["kind"].as_str(), docs_top["full"].as_bool()), (Some("dir"), Some(true)));
     c.sync_host_stop();
 }
 
@@ -1170,13 +1212,16 @@ fn the_anchor_is_short_whatever_the_folders_and_survives_a_start() {
     assert!(a.len() <= hub::ANCHOR_MAX && sys.longest_anchor <= 40, "{a}");
     let now = ok(&first, json!({"op":"anchor"}))["anchor"].as_str().unwrap().to_string();
     assert!(now.len() <= 40);
-    // The app starts again: the system's anchor still reads, and what changed since comes.
+    // The app starts again: the system's anchor still reads, and what changed since comes (with the top level again,
+    // which each run counts anew: a_top_item_deleted_before_a_restart_still_comes_back).
     fakes.edit(&format!("{:0>63}", "ABCDEFG-1"), |f| f.put(file("b", "root", "b.txt", SyncItemKind::File)));
     let mut again = Host::new(fakes.clone(), &d.path().join("group"));
     again.hub = true;
     again.hub_state = Some(state.clone());
-    let p = ok(&again, json!({"op":"changes","anchor":a}));
-    assert_eq!(p["items"].as_array().unwrap().len(), 1, "{p}");
+    let p = ok(&again, json!({"op":"changes","anchor":a,"limit":1000}));
+    let items = p["items"].as_array().unwrap();
+    assert_eq!(items.iter().filter(|i| i["parent"] != "root").count(), 1, "{p}");
+    assert_eq!(items.iter().filter(|i| i["parent"] == "root").count(), 50);
     // Its file lost: another store, so the token is expired (the system lists everything again).
     std::fs::remove_file(state.join("file-provider-hub-anchors.json")).unwrap();
     let mut fresh = Host::new(fakes.clone(), &d.path().join("group"));
@@ -1243,9 +1288,9 @@ fn the_host_hears_again_when_a_folder_becomes_on_demand() {
     assert_eq!(told.domains.lock().unwrap().len(), 2, "one fewer: nothing to show");
 }
 
-/// Fails if a top item comes in the same page as a top item that goes (a folder switched to full: its folder goes and
-/// its link comes under the same name; "Team 2" becoming "Team"): the extension reports the page's updates first, so
-/// the new one would collide with the old name. The goes come alone, the top level in the next page.
+/// Fails if a top item comes in the same page as a top item that goes (a folder switched to full: its items go, to
+/// come again as a full folder's; "Team 2" becoming "Team"): the extension reports the page's updates first, so the
+/// new one would collide with the old name. The goes come alone, the top level in the next page.
 #[test]
 fn top_items_that_go_come_alone_in_their_page() {
     let d = tempfile::tempdir().unwrap();
@@ -1255,7 +1300,7 @@ fn top_items_that_go_come_alone_in_their_page() {
     let mut sys = System::default();
     sys.catch_up(&h, 100);
     assert_eq!(sys.items["H:root"]["name"], "Team 2");
-    // F goes (H is "Team" now), and G is switched to full (its folder goes, its link comes as "Notes").
+    // F goes (H is "Team" now), and G is switched to full (its items go, to come again as a full folder's).
     fakes.folders.lock().unwrap().remove("F");
     fakes.edit("G", |g| g.on_demand = false);
     let p = ok(&h, json!({"op":"changes","anchor":sys.anchor.clone().unwrap()}));
@@ -1265,5 +1310,719 @@ fn top_items_that_go_come_alone_in_their_page() {
     assert!(p["items"].as_array().unwrap().is_empty() && p["more"] == true, "{p}");
     sys.catch_up(&h, 100);
     assert_eq!(sys.items["H:root"]["name"], "Team");
-    assert_eq!(sys.items["G"]["kind"], "symlink");
+    assert_eq!((sys.items["G:root"]["kind"].as_str(), sys.items["G:root"]["full"].as_bool()), (Some("dir"), Some(true)));
+    assert_eq!(sys.items["G:a"]["full"], true, "its items listed again, as a full folder's");
+}
+
+/// A hub whose full folder `L` ("Music") is at a real place in `d`: `song.mp3` (`s`), `Live/` (`v`) with
+/// `Live/set.mp3` (`t`), and the folder's state (`.seedwell`); deletes go to `d/Trash`.
+fn full_at(d: &Path) -> (Arc<Fakes>, Arc<Host>, PathBuf) {
+    let place = d.join("Music");
+    touch(&place.join("song.mp3"), b"song", None);
+    touch(&place.join("Live/set.mp3"), b"set", None);
+    touch(&place.join(".seedwell/state"), b"index", None);
+    let fakes = three();
+    let mut l = Folder::new("Music", place.to_str().unwrap(), false, 3);
+    l.put(file("s", "root", "song.mp3", SyncItemKind::File));
+    l.put(file("v", "root", "Live", SyncItemKind::Dir));
+    let mut t = file("t", "v", "set.mp3", SyncItemKind::File);
+    t.path = "Live/set.mp3".into();
+    l.put(t);
+    fakes.add("L", l);
+    std::fs::create_dir_all(d.join("Trash")).unwrap();
+    let mut h = Host::new(fakes.clone(), &d.join("group"));
+    h.hub = true;
+    h.trash_dir = Some(d.join("Trash"));
+    (fakes, Arc::new(h), place)
+}
+
+/// Fails if a full folder's item deleted or trashed from the Finder is deleted for good, recorded by the core straight
+/// away (a delete that skips the folder's scan, which the guard against mass deletes watches), or kept from the
+/// Trash: it goes to the Trash from its place (Put Back takes it home), and the folder's scan finds it gone. A file
+/// whose content moved on since the system saw it is not deleted (the system shows the new version instead), and a
+/// Trash that refuses the item leaves it where it is, the delete refused (the system puts the item back).
+#[test]
+fn a_full_folders_delete_and_trash_go_to_the_trash_and_never_to_the_core() {
+    let d = tempfile::tempdir().unwrap();
+    let (fakes, h, place) = full_at(d.path());
+    let trash = d.path().join("Trash");
+    // Deleted (the Finder's Delete Immediately, `rm`, a move out of the hub): to the Trash.
+    assert!(ask(&h, json!({"op":"delete","item":"L:s","base":"c-s"})).is_ok());
+    assert!(!place.join("song.mp3").exists());
+    assert_eq!(std::fs::read(trash.join("song.mp3")).unwrap(), b"song");
+    // Trashed (Move to Trash): the folder with what is in it, and the system lets go of its copy (no item).
+    let m = ok(&h, json!({"op":"modify","item":"L:v","parent":"trash"}));
+    assert_eq!(m["item"], Value::Null);
+    assert!(!place.join("Live").exists());
+    assert_eq!(std::fs::read(trash.join("Live/set.mp3")).unwrap(), b"set");
+    assert!(!fakes.calls.lock().unwrap().iter().any(|c| c.0 == "delete"), "the core recorded nothing: {:?}", fakes.calls.lock().unwrap());
+    // Already gone (the system asks again): done.
+    assert!(ask(&h, json!({"op":"delete","item":"L:s"})).is_ok());
+
+    // Another device's version arrived since the system saw it: not deleted.
+    let (fakes, h, place) = full_at(&d.path().join("again"));
+    let e = ask(&h, json!({"op":"delete","item":"L:s","base":"an older version"})).unwrap_err();
+    assert_eq!(e.kind, ErrKind::DeletionRejected);
+    assert!(place.join("song.mp3").exists());
+    // A Trash that refuses it (under test the system's own is refused): never deleted for good.
+    let mut no_trash = Host::new(fakes.clone(), &d.path().join("group2"));
+    no_trash.hub = true;
+    let e = ask(&no_trash, json!({"op":"delete","item":"L:s","base":"c-s"})).unwrap_err();
+    assert_eq!(e.kind, ErrKind::DeletionRejected, "{e:?}");
+    assert!(e.message.contains("song.mp3") && e.message.contains("stays"), "{}", e.message);
+    assert_eq!(std::fs::read(place.join("song.mp3")).unwrap(), b"song");
+}
+
+/// Fails if deleting or trashing a full folder's top item deletes the folder itself, its state or its sync (the
+/// folder would be missing, or gone from Seedwell, by a side effect), keeps any of its files from the Trash, or
+/// leaves the hub without the folder: its files go to the Trash (its scan then records the deletes, which the guard
+/// against mass deletes sees), the folder stays at its place, and the system hears of it again: deleted, as a new
+/// top level; trashed, as the item the answer puts back.
+#[test]
+fn a_full_folders_top_item_deleted_goes_to_the_trash_and_the_folder_stays() {
+    let d = tempfile::tempdir().unwrap();
+    let (fakes, h, place) = full_at(d.path());
+    let trash = d.path().join("Trash");
+    let mut sys = System::default();
+    sys.catch_up(&h, 100);
+    assert!(sys.items.contains_key("L:root"));
+    assert_eq!(ok(&h, json!({"op":"delete","item":"L:root","recursive":true}))["deleted"], 2);
+    assert!(place.is_dir() && place.join(".seedwell/state").exists(), "the folder and its state stay");
+    assert!(!place.join("song.mp3").exists() && !place.join("Live").exists());
+    assert_eq!(std::fs::read(trash.join("Live/set.mp3")).unwrap(), b"set");
+    assert!(!fakes.calls.lock().unwrap().iter().any(|c| c.0 == "delete"));
+    // The system deleted its copy of the folder: the next changes bring it back (empty once the scan recorded it).
+    sys.items.retain(|k, _| !k.starts_with("L:"));
+    sys.catch_up(&h, 100);
+    assert!(sys.items.contains_key("L:root"), "the folder came back to the hub");
+    assert!(kids(&h, "root").iter().any(|t| t["id"] == "L:root"), "still synced");
+
+    // Trashed: the same, and the answer is the folder where it is (the system takes it out of its Trash).
+    touch(&place.join("again.txt"), b"again", None);
+    fakes.edit("L", |l| l.put(file("g", "root", "again.txt", SyncItemKind::File)));
+    let m = ok(&h, json!({"op":"modify","item":"L:root","parent":"trash"}));
+    assert_eq!((m["item"]["id"].as_str(), m["item"]["parent"].as_str()), (Some("L:root"), Some("root")));
+    assert!(!place.join("again.txt").exists() && trash.join("again.txt").exists());
+    assert!(place.join(".seedwell/state").exists());
+}
+
+/// An update from 0.1.x, where a full folder was a link (`L`) at the hub's top: fails if the system, reading changes
+/// from the anchor it holds, keeps the link, meets the folder under the link's name in the same page (the names would
+/// collide), or misses any of the folder's items. The link goes alone, then the folder comes, listed from the start.
+#[test]
+fn an_update_from_links_hands_out_their_deletes_then_the_folders() {
+    let d = tempfile::tempdir().unwrap();
+    let fakes = three();
+    let h = hub_host(&fakes, d.path());
+    // The system's anchor of 0.1.x: the on-demand folders' feeds, and the full one as a link.
+    let old = HubAnchor {
+        tops: 12345,
+        folders: [("F".to_string(), fakes.anchor("F").unwrap()), ("G".to_string(), fakes.anchor("G").unwrap())].into(),
+        full: BTreeSet::new(),
+        links: ["L".to_string()].into(),
+    };
+    let token = h.with_anchors(|a| a.mint(old));
+    let mut sys = System { anchor: Some(token.clone()), ..System::default() };
+    for t in ["F:root", "G:root"] {
+        sys.items.insert(t.into(), json!({"name":"x","metadata_version":"old"}));
+    }
+    sys.items.insert("L".into(), json!({"name":"Music","kind":"symlink","metadata_version":"l"}));
+    let first = ok(&h, json!({"op":"changes","anchor":token}));
+    assert_eq!(first["deleted"], json!(["L"]));
+    assert!(first["items"].as_array().unwrap().is_empty() && first["more"] == true, "{first}");
+    sys.catch_up(&h, 100);
+    assert!(!sys.items.contains_key("L"), "the link went");
+    assert_eq!((sys.items["L:root"]["kind"].as_str(), sys.items["L:root"]["full"].as_bool()), (Some("dir"), Some(true)));
+    assert!(sys.items.contains_key("L:s"), "listed from the start");
+    // An anchor file of 0.1.x (no `full`) reads.
+    let a: HubAnchor = serde_json::from_str(r#"{"tops":1,"folders":{"F":2},"links":["L"]}"#).unwrap();
+    assert!(a.full.is_empty() && a.links.contains("L"));
+}
+
+/// Fails if a change in a full folder (at its place, recorded by its scan) is not signalled to the system (the Finder's
+/// Seedwell location would show the folder as it was), or if a look with nothing new signals again (a loop: every
+/// signal makes the system read the feed).
+#[test]
+fn a_full_folders_change_signals_the_hub_once() {
+    let d = tempfile::tempdir().unwrap();
+    let fakes = three();
+    let h = hub_host(&fakes, d.path());
+    let told = Told::default();
+    let (mut anchors, mut shown) = (HashMap::new(), None);
+    h.watch_once(&told, &mut anchors, &mut shown);
+    h.watch_once(&told, &mut anchors, &mut shown);
+    assert_eq!(*told.moved.lock().unwrap(), [HUB_ID], "the first look, then nothing");
+    fakes.edit("L", |l| l.put(file("n", "root", "new.mp3", SyncItemKind::File)));
+    h.watch_once(&told, &mut anchors, &mut shown);
+    h.watch_once(&told, &mut anchors, &mut shown);
+    assert_eq!(*told.moved.lock().unwrap(), [HUB_ID, HUB_ID], "once for the change");
+    let mut sys = System::default();
+    sys.catch_up(&h, 100);
+    assert!(sys.items.contains_key("L:n"));
+}
+
+/// Fails if a signal the system never answers is the last one: the hub's first-look signal after a start went to a
+/// fileproviderd that was starting again (the app updated, 2026-12-02: the system kept the 0.1.x links for good, its
+/// anchor never read), and nothing moved after it, so the Finder's Seedwell location never changed. Until the system
+/// has read the changes to the end (the last page, not only the links' deletes), the watch signals again, at growing
+/// waits (never on every look); once it has, a look with nothing new is quiet again, and the next move is signalled.
+#[test]
+fn a_signal_the_system_does_not_answer_is_sent_again_until_it_reads_the_changes() {
+    let d = tempfile::tempdir().unwrap();
+    let fakes = three();
+    let mut h = Host::new(fakes.clone(), d.path());
+    h.hub = true;
+    h.resignal_first = Duration::from_millis(40);
+    h.resignal_max = Duration::from_secs(60);
+    let h = Arc::new(h);
+    // The system holds the anchor of 0.1.x, where `L` was a link.
+    let old = HubAnchor {
+        tops: 12345,
+        folders: [("F".to_string(), fakes.anchor("F").unwrap()), ("G".to_string(), fakes.anchor("G").unwrap())].into(),
+        full: BTreeSet::new(),
+        links: ["L".to_string()].into(),
+    };
+    let token = h.with_anchors(|a| a.mint(old));
+    let mut sys = System { anchor: Some(token.clone()), ..System::default() };
+    sys.items.insert("L".into(), json!({"name":"Music","kind":"symlink","metadata_version":"l"}));
+    let told = Told::default();
+    let signals = || told.moved.lock().unwrap().len();
+    let (mut anchors, mut shown) = (HashMap::new(), None);
+    // The first look's signal is lost: the system does not ask.
+    h.watch_once(&told, &mut anchors, &mut shown);
+    h.watch_once(&told, &mut anchors, &mut shown);
+    assert_eq!(signals(), 1, "the first look, and not again at once");
+    let mut passes = 0;
+    while passes < 20 {
+        std::thread::sleep(Duration::from_millis(15));
+        h.watch_once(&told, &mut anchors, &mut shown);
+        passes += 1;
+    }
+    let again = signals() - 1;
+    assert!(again >= 1, "signalled again: the system never read the changes");
+    assert!(again < passes / 2, "{again} signals in {passes} looks: the waits grow");
+    // The system reads one page only (the links' deletes) and is gone again: not caught up, so signalled again.
+    let first = ok(&h, json!({"op":"changes","anchor":token,"limit":100}));
+    assert_eq!((first["deleted"].clone(), first["more"].as_bool()), (json!(["L"]), Some(true)), "{first}");
+    let before = signals();
+    within(5, "a signal after a read that stopped at the links' deletes", || {
+        std::thread::sleep(Duration::from_millis(10));
+        h.watch_once(&told, &mut anchors, &mut shown);
+        (signals() > before).then_some(())
+    });
+    // It reads to the end: the links went, the folders came, and the watch is quiet.
+    sys.catch_up(&h, 100);
+    assert!(!sys.items.contains_key("L") && sys.items["L:root"]["kind"] == "dir" && sys.items.contains_key("L:s"));
+    let caught = signals();
+    for _ in 0..10 {
+        std::thread::sleep(Duration::from_millis(15));
+        h.watch_once(&told, &mut anchors, &mut shown);
+    }
+    assert_eq!(signals(), caught, "caught up: nothing to signal");
+    // The next move is signalled, and again until it is read.
+    fakes.edit("L", |l| l.put(file("n", "root", "new.mp3", SyncItemKind::File)));
+    h.watch_once(&told, &mut anchors, &mut shown);
+    assert_eq!(signals(), caught + 1);
+    within(5, "the move's signal again", || {
+        std::thread::sleep(Duration::from_millis(10));
+        h.watch_once(&told, &mut anchors, &mut shown);
+        (signals() > caught + 1).then_some(())
+    });
+    sys.catch_up(&h, 100);
+    assert!(sys.items.contains_key("L:n"));
+}
+
+/// A real core (folder sync running) in `work`, its home in `home`.
+fn real_core(home: &Path, work: &Path) -> Arc<crate::Core> {
+    // SAFETY: set before the core starts any thread; nothing else here reads the environment.
+    unsafe { std::env::set_var("HOME", home) };
+    let state = work.join("state");
+    let store = crate::SettingsStore::new(&state);
+    let mut st = store.load_settings();
+    st.folders.download_dir = work.join("done").display().to_string();
+    st.folders.incomplete_dir = work.join("incomplete").display().to_string();
+    st.folders.watch.clear();
+    st.network.port_mapping = false;
+    st.network.dht = false;
+    store.save_settings(&st).unwrap();
+    let c = crate::Core::new(crate::CoreOptions { config_dir: state.display().to_string(), mock: false, allow_loopback_trackers: false, forbidden_root: None }).unwrap();
+    let t0 = Instant::now();
+    while !c.sync_snapshot().running {
+        assert!(t0.elapsed().as_secs() < 20, "sync did not start");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    c
+}
+
+/// The hub's server over a real core, as `sync_host_start` makes it, its Trash `work/Trash`.
+fn real_hub(c: &crate::Core, work: &Path) -> Host {
+    std::fs::create_dir_all(work.join("group")).unwrap();
+    let mut h = Host::new(Arc::new(BackendCore(c.backend.sync(), None)), &work.join("group"));
+    h.hub = true;
+    h.trash_dir = Some(work.join("Trash"));
+    std::fs::create_dir_all(work.join("Trash")).unwrap();
+    h
+}
+
+/// Polls `f` until it gives something, at most `secs`.
+fn within<T>(secs: u64, what: &str, mut f: impl FnMut() -> Option<T>) -> T {
+    let t0 = Instant::now();
+    loop {
+        if let Some(x) = f() {
+            return x;
+        }
+        assert!(t0.elapsed().as_secs() < secs, "timed out waiting for: {what}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// A full folder in the hub through the real core, as the extension asks: fails if opening a file asks a device or
+/// hands over anything but the file at its place (a copy for the system to own, a clone on APFS: a regular file, so a
+/// Finder copy out of the hub gives the real file), if a new file, an edit or a rename made in the Finder does not land
+/// at the place (the rename keeping the item's identifier), if a delete is recorded by anything but the folder's scan
+/// (it goes to the Trash, and the feed names it once the scan found it gone), if a change made at the place does not
+/// reach the system, or if a change made through the hub comes back to the system as a new version (an echo: it would
+/// fetch the file again).
+#[test]
+fn the_hub_serves_a_full_folder_from_the_real_core() {
+    let home = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let c = real_core(home.path(), work.path());
+    let place = work.path().join("Music");
+    touch(&place.join("a.txt"), b"alpha", None);
+    touch(&place.join("Sub/b.txt"), b"bravo", None);
+    let f = c.sync_add_folder(place.display().to_string()).unwrap();
+    let h = real_hub(&c, work.path());
+    let top = c.sync_host_hub_item(f.id.clone());
+    assert_eq!(top, format!("{}:root", f.id));
+    let kids = within(20, "the folder's files are listed", || {
+        let k = kids(&h, &top);
+        (k.len() == 2).then_some(k)
+    });
+    let a = kids.iter().find(|i| i["name"] == "a.txt").unwrap().clone();
+    let sub = kids.iter().find(|i| i["name"] == "Sub").unwrap().clone();
+    assert_eq!((a["full"].as_bool(), a["parent"].as_str()), (Some(true), Some(top.as_str())));
+    let t = ok(&h, json!({"op":"item","item":top}));
+    assert_eq!((t["kind"].as_str(), t["name"].as_str()), (Some("dir"), Some("Music")));
+
+    // Opened: the file at its place, handed over as a copy of the system's own (a regular file, never a link).
+    let got = ok(&h, json!({"op":"fetch","item":a["id"]}));
+    let path = PathBuf::from(got["path"].as_str().unwrap());
+    assert!(path.starts_with(work.path().join("group").join(CLONES)), "{path:?}");
+    assert!(std::fs::symlink_metadata(&path).unwrap().file_type().is_file());
+    assert_eq!(std::fs::read(&path).unwrap(), b"alpha");
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(std::fs::read(place.join("a.txt")).unwrap(), b"alpha", "the place's file is untouched");
+
+    let mut sys = System::default();
+    sys.catch_up(&h, 100);
+    // A new file, then an edit of it, made in the Finder.
+    let u = work.path().join("group").join(UPLOADS);
+    std::fs::create_dir_all(&u).unwrap();
+    std::fs::write(u.join("one"), b"new in the Finder").unwrap();
+    let made = ok(&h, json!({"op":"create","parent":top,"name":"new.txt","kind":"file","contents":"one"}))["item"].clone();
+    assert_eq!(std::fs::read(place.join("new.txt")).unwrap(), b"new in the Finder");
+    std::fs::write(u.join("two"), b"edited in the Finder").unwrap();
+    let edited = ok(&h, json!({"op":"modify","item":made["id"],"contents":"two","base":made["content_version"]}));
+    assert_eq!((edited["item"]["id"].clone(), edited["fetch_content"].as_bool()), (made["id"].clone(), Some(false)));
+    assert_eq!(std::fs::read(place.join("new.txt")).unwrap(), b"edited in the Finder");
+    // Moved into Sub and renamed: the same item.
+    let moved = ok(&h, json!({"op":"modify","item":made["id"],"parent":sub["id"],"name":"renamed.txt"}))["item"].clone();
+    assert_eq!((moved["id"].clone(), moved["parent"].clone()), (made["id"].clone(), sub["id"].clone()));
+    assert_eq!(std::fs::read(place.join("Sub/renamed.txt")).unwrap(), b"edited in the Finder");
+    assert!(!place.join("new.txt").exists());
+    // What the system reads next is what the answers said: no new version of it.
+    sys.catch_up(&h, 100);
+    assert_eq!(sys.items[moved["id"].as_str().unwrap()]["metadata_version"], moved["metadata_version"]);
+
+    // Deleted in the Finder: to the Trash; the scan records it, and the feed names it.
+    let b = kids_of(&h, &sub, "b.txt");
+    assert!(ask(&h, json!({"op":"delete","item":b["id"],"base":b["content_version"]})).is_ok());
+    assert!(!place.join("Sub/b.txt").exists());
+    assert_eq!(std::fs::read(work.path().join("Trash/b.txt")).unwrap(), b"bravo");
+    within(20, "the scan found it gone and the feed says so", || {
+        let p = ok(&h, json!({"op":"changes","anchor":sys.anchor.clone().unwrap()}));
+        p["deleted"].as_array().unwrap().iter().any(|d| *d == b["id"]).then_some(())
+    });
+    // A change at the place reaches the system.
+    touch(&place.join("Sub/at-its-place.txt"), b"made at its place", None);
+    within(20, "the change at the place is in the feed", || {
+        sys.catch_up(&h, 100);
+        sys.items.values().any(|i| i["name"] == "at-its-place.txt").then_some(())
+    });
+    // Nothing made through the hub came back as a new version: the scans of it changed no record.
+    assert_eq!(sys.items[moved["id"].as_str().unwrap()]["metadata_version"], moved["metadata_version"]);
+}
+
+/// The children of `dir` (a hub item) called `name`.
+fn kids_of(h: &Host, dir: &Value, name: &str) -> Value {
+    kids(h, dir["id"].as_str().unwrap()).into_iter().find(|i| i["name"] == name).unwrap()
+}
+
+/// The system lists a full folder of 10 000 files in the hub, page by page (its folder's children, and the working
+/// set from the start): fails if a page costs work that grows with where it is in the folder (a page that reads the
+/// folder from its start, or every record), which makes listing a big folder quadratic. Each page's time is printed.
+#[test]
+fn listing_a_full_folder_of_ten_thousand_files_costs_each_page_the_same() {
+    const FILES: usize = 10_000;
+    let home = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let c = real_core(home.path(), work.path());
+    let place = work.path().join("Many");
+    std::fs::create_dir_all(place.join("all")).unwrap();
+    for n in 0..FILES {
+        std::fs::write(place.join(format!("all/{n:05}.txt")), n.to_string()).unwrap();
+    }
+    let t0 = Instant::now();
+    let f = c.sync_add_folder(place.display().to_string()).unwrap();
+    let h = real_hub(&c, work.path());
+    let all = within(300, "the folder is scanned", || {
+        let top = kids(&h, &format!("{}:root", f.id));
+        let all = top.into_iter().find(|i| i["name"] == "all")?;
+        let last = ask(&h, json!({"op":"children","item":all["id"],"cursor":format!("all/{:05}.txt", FILES - 2),"limit":5})).ok()?;
+        (last["items"].as_array().is_some_and(|i| i.len() == 1)).then_some(all)
+    });
+    eprintln!("scanned {FILES} files in {:?}", t0.elapsed());
+    let median = |v: &[Duration]| {
+        let mut v = v.to_vec();
+        v.sort();
+        v[v.len() / 2]
+    };
+    // The folder's children, as the Finder lists it: pages of 500.
+    let mut times = Vec::new();
+    let (mut cursor, mut n) = (Value::Null, 0);
+    let t0 = Instant::now();
+    loop {
+        let t = Instant::now();
+        let p = ok(&h, json!({"op":"children","item":all["id"],"cursor":cursor,"limit":500}));
+        times.push(t.elapsed());
+        n += p["items"].as_array().unwrap().len();
+        cursor = p["next"].clone();
+        if cursor.is_null() {
+            break;
+        }
+    }
+    assert_eq!(n, FILES);
+    eprintln!("children: {n} items in {} pages, {:?} in all; per page {times:?}", times.len(), t0.elapsed());
+    let (early, late) = (median(&times[..times.len() / 3]), median(&times[times.len() * 2 / 3..]));
+    assert!(late <= early * 4 + Duration::from_millis(50), "the late pages cost {late:?}, the early ones {early:?}");
+    // The working set from the start, as the system lists it at first: pages of 500 from the hub's feed.
+    let mut times = Vec::new();
+    let (mut anchor, mut n) = (String::new(), 0);
+    let t0 = Instant::now();
+    loop {
+        let t = Instant::now();
+        let p = ok(&h, json!({"op":"changes","anchor":anchor,"limit":500}));
+        times.push(t.elapsed());
+        n += p["items"].as_array().unwrap().len();
+        anchor = p["anchor"].as_str().unwrap().to_string();
+        if p["more"] != true {
+            break;
+        }
+    }
+    assert!(n >= FILES, "{n}");
+    eprintln!("working set: {n} items in {} pages, {:?} in all; per page {times:?}", times.len(), t0.elapsed());
+    let (early, late) = (median(&times[..times.len() / 3]), median(&times[times.len() * 2 / 3..]));
+    assert!(late <= early * 4 + Duration::from_millis(50), "the late pages cost {late:?}, the early ones {early:?}");
+}
+
+/// Fails if content the system sends for a full folder's item is lost: with a rename onto a name the folder does not
+/// sync (the file moved at its place, the system told to let go of its copy before the content was written there), or
+/// alone, refused by the folder (a name it no longer syncs) and answered as gone, so the system deleted its copy. The
+/// first is written at the new name at the place before the system lets go; the second is excluded, and the system
+/// keeps its copy.
+#[test]
+fn content_sent_with_a_full_folders_change_is_never_dropped() {
+    let home = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let c = real_core(home.path(), work.path());
+    let place = work.path().join("Music");
+    touch(&place.join("a.txt"), b"alpha", None);
+    let f = c.sync_add_folder(place.display().to_string()).unwrap();
+    let h = real_hub(&c, work.path());
+    let top = format!("{}:root", f.id);
+    let a = within(20, "listed", || kids(&h, &top).into_iter().find(|i| i["name"] == "a.txt"));
+    let u = work.path().join("group").join(UPLOADS);
+    std::fs::create_dir_all(&u).unwrap();
+    std::fs::write(u.join("one"), b"the last edit").unwrap();
+    let m = ok(&h, json!({"op":"modify","item":a["id"],"name":"~$a.txt","contents":"one","base":a["content_version"]}));
+    assert_eq!(m["item"], Value::Null, "it left the hub's view");
+    assert_eq!(std::fs::read(place.join("~$a.txt")).unwrap(), b"the last edit", "with the content the system sent");
+    assert!(!place.join("a.txt").exists());
+
+    // Content alone, refused by the folder: excluded (the system keeps its copy), never answered as gone.
+    let d = tempfile::tempdir().unwrap();
+    let (fakes, h, _) = full_at(d.path());
+    *fakes.refuse_content.lock().unwrap() = Some(OdKind::Ignored);
+    let up = d.path().join("group").join(UPLOADS);
+    std::fs::create_dir_all(&up).unwrap();
+    std::fs::write(up.join("two"), b"edit").unwrap();
+    let e = ask(&h, json!({"op":"modify","item":"L:s","contents":"two","base":"c-s"})).unwrap_err();
+    assert_eq!(e.kind, ErrKind::Excluded, "{e:?}");
+}
+
+/// Through the hub, a save by replace (the file deleted, a new one written at its name) and the Finder's Replace (the
+/// file there deleted, another moved onto its name), at once, before the folder's scan: fails if the new file becomes a
+/// conflict copy, or the move is refused as taken (the record of the file that went to the Trash still lives). The new
+/// file takes the name.
+#[test]
+fn a_save_by_replace_and_the_finders_replace_take_the_name() {
+    let home = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let c = real_core(home.path(), work.path());
+    let place = work.path().join("Music");
+    touch(&place.join("a.txt"), b"alpha", None);
+    touch(&place.join("b.txt"), b"bravo", None);
+    let f = c.sync_add_folder(place.display().to_string()).unwrap();
+    let h = real_hub(&c, work.path());
+    let top = format!("{}:root", f.id);
+    let k = within(20, "listed", || {
+        let k = kids(&h, &top);
+        (k.len() == 2).then_some(k)
+    });
+    let (a, b) = (k.iter().find(|i| i["name"] == "a.txt").unwrap().clone(), k.iter().find(|i| i["name"] == "b.txt").unwrap().clone());
+    let u = work.path().join("group").join(UPLOADS);
+    std::fs::create_dir_all(&u).unwrap();
+    std::fs::write(u.join("new"), b"saved anew").unwrap();
+    assert!(ask(&h, json!({"op":"delete","item":a["id"],"base":a["content_version"]})).is_ok());
+    let made = ok(&h, json!({"op":"create","parent":top,"name":"a.txt","kind":"file","contents":"new"}))["item"].clone();
+    // (The same item, edited; a new one at the name when the folder's watcher recorded the delete first.)
+    assert_eq!(made["name"].as_str(), Some("a.txt"), "{made}");
+    assert_eq!(std::fs::read(place.join("a.txt")).unwrap(), b"saved anew");
+    // Replace: a.txt goes, b.txt takes its name.
+    assert!(ask(&h, json!({"op":"delete","item":a["id"],"base":made["content_version"]})).is_ok());
+    let moved = ok(&h, json!({"op":"modify","item":b["id"],"name":"a.txt"}))["item"].clone();
+    assert_eq!((moved["name"].as_str(), moved["id"].clone()), (Some("a.txt"), b["id"].clone()));
+    assert_eq!(std::fs::read(place.join("a.txt")).unwrap(), b"bravo");
+    assert_eq!(std::fs::read_dir(&place).unwrap().filter_map(Result::ok).filter(|e| e.file_name() != ".seedwell").count(), 1, "no conflict copy");
+}
+
+/// Fails if a link made in a full folder through the Finder lives only in the system's copy (a domain reset would lose
+/// it, and the other devices never get it): a full folder syncs links, so it is made at the place and recorded.
+#[test]
+fn a_link_made_in_a_full_folder_is_made_at_its_place() {
+    let home = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let c = real_core(home.path(), work.path());
+    let place = work.path().join("Music");
+    touch(&place.join("a.txt"), b"alpha", None);
+    let f = c.sync_add_folder(place.display().to_string()).unwrap();
+    let h = real_hub(&c, work.path());
+    let top = format!("{}:root", f.id);
+    within(20, "listed", || kids(&h, &top).into_iter().find(|i| i["name"] == "a.txt"));
+    let l = ok(&h, json!({"op":"create","parent":top,"name":"to-a","kind":"symlink","symlink_target":"a.txt"}))["item"].clone();
+    assert_eq!((l["kind"].as_str(), l["symlink_target"].as_str()), (Some("symlink"), Some("a.txt")));
+    assert_eq!(std::fs::read_link(place.join("to-a")).unwrap(), Path::new("a.txt"));
+}
+
+/// Fails if a delete through the hub follows a link that stands at the folder's place where one of its folders was
+/// (replaced there, not scanned yet): it would move a file outside the folder to the Trash.
+#[test]
+fn a_delete_never_follows_a_link_where_a_folder_was() {
+    let d = tempfile::tempdir().unwrap();
+    let (_, h, place) = full_at(d.path());
+    let outside = d.path().join("outside");
+    touch(&outside.join("set.mp3"), b"not the folder's", None);
+    std::fs::rename(place.join("Live"), d.path().join("Live moved")).unwrap();
+    std::os::unix::fs::symlink(&outside, place.join("Live")).unwrap();
+    let e = ask(&h, json!({"op":"delete","item":"L:t","base":"c-t"})).unwrap_err();
+    assert_eq!(e.kind, ErrKind::Failed, "{e:?}");
+    assert_eq!(std::fs::read(outside.join("set.mp3")).unwrap(), b"not the folder's");
+}
+
+/// Fails if a top item deleted just before the app stops never comes back: the token the system holds from before
+/// would read as this run's top level (the count of deleted top items starting over), so the system would not hear of
+/// the folder again.
+#[test]
+fn a_top_item_deleted_before_a_restart_still_comes_back() {
+    let d = tempfile::tempdir().unwrap();
+    let (fakes, _, place) = full_at(d.path());
+    let state = d.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let start = || {
+        let mut h = Host::new(fakes.clone(), &d.path().join("group"));
+        h.hub = true;
+        h.hub_state = Some(state.clone());
+        h.trash_dir = Some(d.path().join("Trash"));
+        h
+    };
+    let first = start();
+    let mut sys = System::default();
+    sys.catch_up(&first, 100);
+    assert!(ok(&first, json!({"op":"delete","item":"L:root","recursive":true}))["deleted"].as_u64().unwrap() > 0);
+    assert!(place.join(".seedwell").exists());
+    // The app stops before the system read the change; the system deleted its copy of the folder.
+    drop(first);
+    sys.items.retain(|k, _| !k.starts_with("L:"));
+    let again = start();
+    sys.catch_up(&again, 100);
+    assert!(sys.items.contains_key("L:root"), "the folder came back after the restart");
+}
+
+/// Fails if any item of the hub may only be read (the hub's own root aside, which the system never locks): fileproviderd
+/// makes such an item read only and immutable, and the Finder's copy of it out of the hub then fails ("you don't have
+/// permission"), as a read-only member's on-demand folder did. Its top item may be "deleted", which is refused: it comes
+/// back, and nothing reaches the core.
+#[test]
+fn a_read_only_folder_is_never_locked() {
+    let d = tempfile::tempdir().unwrap();
+    let fakes = three();
+    fakes.edit("G", |g| g.writable = false);
+    fakes.edit("L", |l| l.writable = false);
+    let h = hub_host(&fakes, d.path());
+    let mut all = Vec::new();
+    let mut dirs: Vec<String> = kids(&h, "root").iter().map(|t| t["id"].as_str().unwrap().to_string()).collect();
+    all.extend(kids(&h, "root"));
+    while let Some(dir) = dirs.pop() {
+        for i in kids(&h, &dir) {
+            if i["kind"] == "dir" {
+                dirs.push(i["id"].as_str().unwrap().to_string());
+            }
+            all.push(i);
+        }
+    }
+    assert!(all.len() > 5);
+    for i in &all {
+        assert_ne!(i["caps"], json!(["read"]), "{i}");
+    }
+    assert_eq!(ask(&h, json!({"op":"delete","item":"G:root","recursive":true})).unwrap_err().kind, ErrKind::DeletionRejected);
+    assert!(fakes.calls.lock().unwrap().is_empty());
+}
+
+/// The hub's core calls on a sync service of its own (a device of the test's), as `BackendCore` makes them: listing
+/// what a folder holds, every folder at the top.
+struct NetHub(seedwell_sync_net::SyncHandle);
+
+fn net_fid(f: &str) -> Result<seedwell_sync_proto::ids::FolderId, OdError> {
+    f.parse().map_err(|_| crate::sync::ondemand::od_err(seedwell_sync_net::SyncError::NotFound))
+}
+
+impl HostCore for NetHub {
+    fn folders(&self) -> Option<Vec<HostFolder>> {
+        let all = self.0.snapshot().folders.into_iter().filter(|f| f.on_demand);
+        Some(all.map(|f| HostFolder { writable: f.access == seedwell_sync_proto::keys::Access::Write, id: f.id, name: f.name }).collect())
+    }
+    fn hub_folders(&self) -> Option<Vec<HubFolder>> {
+        let all = self.0.snapshot().folders.into_iter();
+        Some(all.map(|f| HubFolder { writable: f.access == seedwell_sync_proto::keys::Access::Write, on_demand: f.on_demand, id: f.id, name: f.name, path: f.path }).collect())
+    }
+    fn item(&self, f: &str, id: &str) -> Result<Option<SyncItem>, OdError> {
+        let r = self.0.od_item(&net_fid(f)?, id).map_err(crate::sync::ondemand::od_err)?;
+        Ok(r.map(|i| crate::sync::ondemand::item_of(&i)))
+    }
+    fn children(&self, f: &str, id: &str, cursor: Option<&str>, limit: u32) -> Result<SyncItemPage, OdError> {
+        let page = self.0.od_children(&net_fid(f)?, id, cursor, limit as usize).map_err(crate::sync::ondemand::od_err)?.ok_or_else(|| od_err(OdKind::NoItem, id))?;
+        Ok(SyncItemPage { items: page.items.iter().map(crate::sync::ondemand::item_of).collect(), next: page.next })
+    }
+    fn changes(&self, f: &str, anchor: u64, limit: u32) -> Result<SyncChangePage, OdError> {
+        let p = self.0.od_changes(&net_fid(f)?, anchor, limit as usize).map_err(crate::sync::ondemand::od_err)?;
+        Ok(SyncChangePage { items: p.items.iter().map(crate::sync::ondemand::item_of).collect(), deleted: p.deleted, anchor: p.anchor, more: p.more })
+    }
+    fn anchor(&self, f: &str) -> Result<u64, OdError> {
+        self.0.od_anchor(&net_fid(f)?).map_err(crate::sync::ondemand::od_err)
+    }
+    fn fetch(&self, _: &str, id: &str, _: u64) -> Result<SyncFetch, OdError> {
+        Err(od_err(OdKind::NoItem, id))
+    }
+    fn cancel(&self, _: &str, _: &str) -> Result<(), OdError> {
+        Ok(())
+    }
+    fn pin(&self, _: &str, id: &str, _: bool) -> Result<SyncItem, OdError> {
+        Err(od_err(OdKind::NoItem, id))
+    }
+    fn evict(&self, _: &str, id: &str) -> Result<SyncEvicted, OdError> {
+        Err(od_err(OdKind::NoItem, id))
+    }
+    fn create(&self, _: &str, parent: &str, _: &str, _: bool, _: Option<&str>) -> Result<SyncItem, OdError> {
+        Err(od_err(OdKind::NoItem, parent))
+    }
+    fn modify(&self, _: &str, id: &str, _: Option<&str>, _: Option<&str>, _: Option<&str>, _: Option<&str>) -> Result<SyncItem, OdError> {
+        Err(od_err(OdKind::NoItem, id))
+    }
+    fn delete(&self, _: &str, id: &str, _: Option<seedwell_sync_net::DeleteSeen>) -> Result<SyncDeleted, OdError> {
+        Err(od_err(OdKind::NoItem, id))
+    }
+    fn replace_hold(&self, f: &str) -> Option<seedwell_sync::ondemand::Hold> {
+        self.0.od_replace_hold(&net_fid(f).ok()?)
+    }
+}
+
+/// The mass-delete guard (SPEC §7G.2) over a full folder in the hub, two devices: A's user trashes most of the folder's
+/// files through the Finder's Seedwell location (some one by one, then the folder's top item). Fails if any of those
+/// deletes reaches B (or A's index) before the user chooses, if the hub's feed hands the system their deletes meanwhile,
+/// or if Restore Files does not bring them back to A's place and into the hub's feed again.
+#[test]
+fn trashing_most_of_a_full_folder_in_the_hub_is_held_and_restore_shows_it_again() {
+    use seedwell_sync_net::status::FolderState;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let start = |name: &str, dir: PathBuf| {
+        rt.block_on(async {
+            let secrets = Arc::new(seedwell_sync_net::secrets::FileSecrets::new(dir.join("secrets")));
+            let mut o = seedwell_sync_net::Options::new(dir, "Seedwell test".into(), secrets);
+            o.default_device_name = name.into();
+            o.bind = IpAddr::V4(Ipv4Addr::LOCALHOST);
+            o.lan_discovery = false;
+            seedwell_sync_net::SyncHandle::start(o).await.unwrap()
+        })
+    };
+    let (a, b) = (start("Alpha", tmp.path().join("a")), start("Beta", tmp.path().join("b")));
+    let place = tmp.path().join("Team");
+    for i in 0..15 {
+        touch(&place.join(format!("d{}/f{i:02}.txt", i / 5)), format!("file {i}").as_bytes(), None);
+    }
+    let id = rt.block_on(a.add_folder(place.clone())).unwrap().id;
+    let f = net_fid(&id).unwrap();
+    let link = a.create_invite(&f, seedwell_sync_proto::members::Role::ReadWrite, 1, 1).unwrap().link;
+    let dest = tmp.path().join("B Team");
+    rt.block_on(b.join_folder(&link, dest.clone())).unwrap();
+    b.add_address(&f, SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), a.port())).unwrap();
+    let all_at = |at: &Path| (0..15).all(|i| at.join(format!("d{}/f{i:02}.txt", i / 5)).exists());
+    within(30, "B has A's files and both are up to date", || {
+        (all_at(&dest) && a.snapshot().folders[0].state == FolderState::UpToDate && b.snapshot().folders[0].state == FolderState::UpToDate).then_some(())
+    });
+    let mut h = Host::new(Arc::new(NetHub(a.clone())), &tmp.path().join("group"));
+    h.hub = true;
+    h.trash_dir = Some(tmp.path().join("Trash"));
+    std::fs::create_dir_all(tmp.path().join("Trash")).unwrap();
+    let h = Arc::new(h);
+    let top = format!("{id}:root");
+    let mut sys = System::default();
+    sys.catch_up(&h, 500);
+    let files: Vec<String> = sys.items.iter().filter(|(_, v)| v["kind"] == "file").map(|(k, _)| k.clone()).collect();
+    assert_eq!(files.len(), 15);
+    // Two files one by one, then the folder's top item (everything in it) to the Trash.
+    for id in files.iter().take(2) {
+        let i = ok(&h, json!({"op":"item","item":id}));
+        assert!(ask(&h, json!({"op":"delete","item":id,"base":i["content_version"]})).is_ok());
+    }
+    let m = ok(&h, json!({"op":"modify","item":top,"parent":"trash"}));
+    assert_eq!(m["item"]["parent"], "root", "the folder stays, synced");
+    assert!(!all_at(&place) && place.join(".seedwell").exists());
+    a.rescan(&f).unwrap();
+    within(30, "A holds the deletes", || {
+        let s = &a.snapshot().folders[0];
+        (s.deletes_held.is_some_and(|h| h.files == 15) && s.state == FolderState::DeletesHeld).then_some(())
+    });
+    // Nothing announced: B keeps every file, and the hub hands the system no delete.
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(all_at(&dest), "B lost files A only trashed");
+    let anchor = sys.anchor.clone();
+    let p = ok(&h, json!({"op":"changes","anchor":anchor,"limit":500}));
+    assert!(p["deleted"].as_array().unwrap().is_empty(), "the hub handed out held deletes: {p}");
+    sys.catch_up(&h, 500);
+    // Restore Files: fetched back from B, at A's place, and in the hub's feed again.
+    let before = sys.anchor.clone().unwrap();
+    let r = rt.block_on(a.restore_deleted(&f)).unwrap();
+    assert_eq!(r.fetching, 15, "{r:?}");
+    within(30, "A has every file again", || all_at(&place).then_some(()));
+    within(30, "the hub's feed names them again", || {
+        let p = ok(&h, json!({"op":"changes","anchor":before,"limit":500}));
+        let named = p["items"].as_array().unwrap().iter().filter(|i| i["kind"] == "file").count();
+        (named == 15).then_some(())
+    });
+    drop(h);
+    rt.block_on(a.shutdown());
+    rt.block_on(b.shutdown());
 }

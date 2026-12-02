@@ -134,11 +134,26 @@ pub(crate) struct Resolved {
     pub own_finished_dir: bool,
     /// The rule that produced this (matched, linked or forced).
     pub rule: Option<String>,
+    /// The content group the torrent belongs to (`[[content]]` id).
+    pub content: Option<String>,
+    /// That group's own folders: stronger than every other but a path chosen at add (SPEC 7A.4).
+    pub content_incomplete_dir: Option<String>,
+    pub content_finished_dir: Option<String>,
 }
 
 impl Default for Resolved {
     fn default() -> Self {
-        Self { priority: Priority::Normal, goal: SeedGoal::FOREVER, up_limit: None, finished_dir: None, own_finished_dir: false, rule: None }
+        Self {
+            priority: Priority::Normal,
+            goal: SeedGoal::FOREVER,
+            up_limit: None,
+            finished_dir: None,
+            own_finished_dir: false,
+            rule: None,
+            content: None,
+            content_incomplete_dir: None,
+            content_finished_dir: None,
+        }
     }
 }
 
@@ -224,32 +239,74 @@ pub(crate) fn goal_from_state(g: &seedwell_state::rules::SeedingGoal) -> SeedGoa
         finished_dir: None,
         up_limit: None,
         idle: None,
+        content: None,
+        content_incomplete_dir: None,
+        content_finished_dir: None,
     };
     engine_goal(&p)
 }
 
+/// The facts about a torrent that its policy is resolved from.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Facts<'a> {
+    /// The rule forced on it by hand.
+    pub forced: Option<&'a str>,
+    pub private: bool,
+    pub category: Category,
+    /// Its name (content groups match it).
+    pub name: &'a str,
+}
+
 /// Resolve the policy of a torrent. A forced rule id wins over matching; otherwise the profile's
-/// linked rule and the ordered list decide (`RuleSet::resolve`).
+/// linked rule and the ordered list decide (`RuleSet::resolve`). The torrent's content group lays its
+/// fields over that (with a forced rule: only its folders).
 pub(crate) fn resolve(
     rules: &RuleSet,
     m: &ProfileMatch,
-    forced: Option<&str>,
-    private: bool,
-    category: Category,
+    f: Facts<'_>,
     private_floor: Option<seedwell_state::duration::Secs>,
     idle: Option<seedwell_state::rules::IdleStop>,
 ) -> Resolved {
+    resolve_in(rules, m, f, private_floor, idle, None)
+}
+
+/// The rule that governs a torrent (forced, linked from its tracker, or matched; `None` = the Default rule), without
+/// the rest of its policy: what a snapshot row names, cheaply, for every torrent at every refresh.
+pub(crate) fn rule_of(rules: &RuleSet, m: &ProfileMatch, forced: Option<&str>, private: bool, category: Category) -> Option<String> {
+    if let Some(r) = forced.and_then(|id| rules.get(id)) {
+        return Some(r.id.clone());
+    }
+    let attrs = TorrentAttrs { tracker: m.profile.as_deref(), linked_rule: m.linked_rule.as_deref(), private, category, name: "" };
+    rules.find(&attrs).map(|(r, _)| r.id.clone())
+}
+
+/// [`resolve`], asking the torrent's content group of `groups` when it is given (many torrents at once: the groups'
+/// terms keyed once, not once per torrent).
+pub(crate) fn resolve_in(
+    rules: &RuleSet,
+    m: &ProfileMatch,
+    f: Facts<'_>,
+    private_floor: Option<seedwell_state::duration::Secs>,
+    idle: Option<seedwell_state::rules::IdleStop>,
+    groups: Option<&seedwell_state::rules::ContentIndex<'_>>,
+) -> Resolved {
+    let Facts { forced, private, category, name } = f;
     let attrs = TorrentAttrs {
         tracker: m.profile.as_deref(),
         linked_rule: m.linked_rule.as_deref(),
         private,
         category,
+        name,
+    };
+    let group = match groups {
+        Some(g) => g.group_for(&attrs),
+        None => rules.content_for(&attrs),
     };
     let r = match forced.and_then(|id| rules.get(id)) {
         Some(rule) => {
             // The same field-by-field inheritance as `RuleSet::resolve`, for a rule picked by hand.
             let d = &rules.default;
-            ResolvedPolicy {
+            let mut p = ResolvedPolicy {
                 source: PolicySource::Rule(rule.id.clone()),
                 goal: rule.goal.unwrap_or(d.goal),
                 min_seed_time: seedwell_state::rules::effective_min_seed(rule.min_seed_time, d.min_seed_time, private, private_floor),
@@ -261,9 +318,15 @@ pub(crate) fn resolve(
                     Some(i) => i.stop(),
                     None => idle,
                 },
-            }
+                content: None,
+                content_incomplete_dir: None,
+                content_finished_dir: None,
+            };
+            // The hand-picked rule keeps its seeding; the content group gives its folders.
+            rules.overlay_group(&mut p, group, seedwell_state::rules::GroupSeeding::Off);
+            p
         }
-        None => rules.resolve_full(&attrs, private_floor, idle),
+        None => rules.resolve_full_in(&attrs, private_floor, idle, group),
     };
     let rule = match &r.source {
         PolicySource::Rule(id) | PolicySource::LinkedRule(id) => Some(id.clone()),
@@ -277,6 +340,9 @@ pub(crate) fn resolve(
         finished_dir: r.finished_dir.clone(),
         own_finished_dir,
         rule,
+        content: r.content,
+        content_incomplete_dir: r.content_incomplete_dir,
+        content_finished_dir: r.content_finished_dir,
     }
 }
 
@@ -310,6 +376,31 @@ mod tests {
         rs
     }
 
+    fn facts(forced: Option<&str>, private: bool) -> Facts<'_> {
+        Facts { forced, private, category: Category::Movie, name: "Some.Movie.2020" }
+    }
+
+    /// Failure: a content group's seeding overrode a rule the user forced on the torrent by hand, or its folders were
+    /// lost with one.
+    #[test]
+    fn a_forced_rule_keeps_its_seeding_and_the_group_gives_its_folders() {
+        let mut rs = rules();
+        rs.add_content(seedwell_state::rules::ContentRule {
+            id: "films".into(),
+            name: "Films".into(),
+            terms: vec!["some movie".into()],
+            goal: Some(SeedingGoal::StopWhenFinished),
+            finished_dir: Some("~/Films".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let r = resolve(&rs, &ProfileMatch::default(), facts(Some("tz"), false), None, None);
+        assert_eq!((r.goal.ratio, r.goal.stop_on_finish), (Some(2.0), false), "the forced rule's goal");
+        assert_eq!((r.content.as_deref(), r.content_finished_dir.as_deref()), (Some("films"), Some("~/Films")));
+        let r = resolve(&rs, &ProfileMatch::default(), facts(None, false), None, None);
+        assert!(r.goal.stop_on_finish, "not forced: the group's goal");
+    }
+
     #[test]
     fn id_table_interns_and_caps() {
         let mut t = IdTable::default();
@@ -327,7 +418,7 @@ mod tests {
     #[test]
     fn forced_rule_is_resolved_with_default_inheritance() {
         let rs = rules();
-        let r = resolve(&rs, &ProfileMatch::default(), Some("tz"), false, Category::Movie, None, None);
+        let r = resolve(&rs, &ProfileMatch::default(), facts(Some("tz"), false), None, None);
         assert_eq!(r.priority, Priority::High);
         assert_eq!(r.goal.ratio, Some(2.0));
         assert_eq!(r.goal.min_seed_secs, 72 * 3600);
@@ -335,7 +426,7 @@ mod tests {
         assert_eq!(r.up_limit, Some(1_000_000));
         assert_eq!(r.rule.as_deref(), Some("tz"));
         // An unknown forced id falls back to normal matching (here: the default rule).
-        let r = resolve(&rs, &ProfileMatch::default(), Some("nope"), false, Category::Movie, None, None);
+        let r = resolve(&rs, &ProfileMatch::default(), facts(Some("nope"), false), None, None);
         assert_eq!(r.rule, None);
     }
 
@@ -343,11 +434,11 @@ mod tests {
     fn private_floor_reaches_the_engine_goal_unless_the_rule_has_its_own() {
         let rs = rules();
         let ten = Some(Secs::days(10));
-        let by = |forced, private| resolve(&rs, &ProfileMatch::default(), forced, private, Category::Movie, ten, None).goal.min_seed_secs;
+        let by = |forced, private| resolve(&rs, &ProfileMatch::default(), facts(forced, private), ten, None).goal.min_seed_secs;
         assert_eq!(by(None, true), 10 * 86_400, "private, Default rule: the global floor");
         assert_eq!(by(None, false), 0, "public: none");
         assert_eq!(by(Some("tz"), true), 72 * 3600, "the rule's own floor wins");
-        let off = resolve(&rs, &ProfileMatch::default(), None, true, Category::Movie, None, None);
+        let off = resolve(&rs, &ProfileMatch::default(), facts(None, true), None, None);
         assert_eq!(off.goal.min_seed_secs, 0);
     }
 

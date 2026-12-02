@@ -5,21 +5,28 @@
 //!   have nothing. Anything else is a local change the scanner has not seen yet: the step is skipped
 //!   and the path handed back for a scan, so it becomes a conflict instead of being overwritten;
 //! - **build aside:** a file is built in `.seedwell.<name>.tmp` next to it, from a clone of the old
-//!   version, local chunks and peers, every chunk checked against its SHA-256, then put behind a write barrier
-//!   ([`FileHandle::sync_barrier`]: its data reaches the drive before the rename does);
+//!   version, local chunks and peers, every chunk checked against its SHA-256, its data on the medium before the
+//!   rename: behind a write barrier ([`FileHandle::sync_barrier`]) when the round built it, and when a job built it
+//!   apart ([`crate::lazy::build_chunks`], synced without order) after a full flush made since, one for every file
+//!   finished before it ([`crate::lazy::Streams`]'s `flushed`);
 //! - **check again, then swap:** right before the rename the target is checked once more;
 //! - **keep what is replaced:** the old version goes to the archive (a hard link, or a rename for a
 //!   delete), a losing concurrent version becomes a conflict copy.
 //!
-//! **Recording.** A finished step's record waits: every 64 steps, at the end of the round, and
-//! before a step on a path with a waiting record, the directories the steps changed are made durable
-//! ([`Fs::sync_dir`], a full flush: on macOS `F_FULLFSYNC`, which also makes every file behind a barrier
-//! durable), then the records are committed in one batch. So a record is never ahead of the disk (a crash
-//! could otherwise undo a rename the index already holds, and the next scan would read the missing file as
-//! the user deleting it). A crash before the commit loses only records, and the scanner recognises a
-//! finished-but-unrecorded file as the version it was built from (`scan.rs`). One full flush per directory
-//! per batch, not per file: a full flush costs 5 to 20 ms on a Mac's SSD whatever it writes, a barrier almost
-//! nothing.
+//! **Recording.** A finished step's record waits: every [`COMMIT_EVERY`] steps (or [`COMMIT_BYTES`] of files), at
+//! the end of the round, and before a step on a path with a waiting record, the directories the steps changed are
+//! made durable, then the records are committed in one batch. Each directory is handed to its drive without order
+//! ([`Fs::sync_dir_unordered`], a plain `fsync` on macOS), then one full flush on each drive they are on
+//! ([`Fs::full_flush`], `F_FULLFSYNC`, which also makes every file behind a barrier durable) makes them all durable
+//! at once. So a record is never ahead of the disk (a crash could otherwise undo a rename the index already holds,
+//! and the next scan would read the missing file as the user deleting it). A crash before the commit loses only
+//! records, and the scanner recognises a finished-but-unrecorded file as the version it was built from (`scan.rs`).
+//! One full flush per drive per batch, not per directory or file: a full flush costs 5 to 20 ms on a Mac's SSD
+//! whatever it writes (15 ms on a USB SSD, where a barrier costs as much), a plain `fsync` 0.2 ms.
+//!
+//! **Placing rounds.** A round over every need ([`Puller::pull`]) reads and checks every pending path. Once jobs
+//! fetched files with the core let go, [`Puller::place`] runs the same steps over just the paths whose downloads have
+//! finished: a round placing ten files of a hundred thousand pending costs ten files' work.
 //!
 //! **The known window.** Between the check right before the swap and the rename itself, a save by
 //! the user (an app's own atomic rename onto the file) is replaced by the pulled version; an in-place
@@ -159,6 +166,9 @@ pub struct PullReport {
     pub conflicts: Vec<String>,
     /// Needed files no device announces held (to see whether they are unavailable).
     pub holderless: Vec<String>,
+    /// Paths whose delete this device holds for its user ([`Puller::held`]) and that another device deleted too: that
+    /// delete is taken, so they are held no more.
+    pub released: Vec<String>,
 }
 
 /// A step this system cannot do, at the version it was tried at.
@@ -222,6 +232,15 @@ pub struct Puller<'a> {
     /// What this device ignores: a directory another device deleted goes here too when all that is left in it is
     /// ignored and deletable (`(?d)`, or OS metadata); other ignored files there keep it (said once, as unsupported).
     pub ignore: &'a crate::ignore::Ignore,
+    /// The deletes this device holds for its user (SPEC §7G.2, *Mass deletes*; [`crate::guard`]): paths whose record says
+    /// they are here and that are gone from disk. Nothing is made, fetched or renamed there or below while they are
+    /// held, so no file the user deleted comes back while the user decides; another device's delete there is taken
+    /// (the file is gone here too). Empty: nothing held.
+    pub held: &'a BTreeSet<String>,
+    /// Paths scans found gone that the folder has not decided over yet ([`crate::folder::FolderCore::settle_deletes`]):
+    /// left alone as held ones are, so a pull before the decision neither brings them back nor asks for a scan of each
+    /// (which would decide over it alone).
+    pub gone: &'a BTreeSet<String>,
     /// Records waiting for their directories to be durable (start with `Default::default()`).
     pub(crate) round: RefCell<Round>,
 }
@@ -231,7 +250,42 @@ pub struct Puller<'a> {
 pub(crate) struct Round {
     records: Vec<LocalRecord>,
     paths: BTreeSet<String>,
-    dirs: BTreeSet<String>,
+    /// Each directory changed, with a path in it (for [`Fs::full_flush`], which flushes the drive a path is on).
+    dirs: BTreeMap<String, String>,
+    /// Bytes of the files placed whose records wait.
+    bytes: u64,
+    /// The listings [`Puller::case_clash`] read, by directory: kept for the whole round (a `Puller` is one round), so a
+    /// folder of n new files is read once, not n times. Not cleared by a commit.
+    listings: std::collections::BTreeMap<String, Listing>,
+}
+
+/// A directory's names as a round last knew them, for the case-clash check in O(1) per name.
+#[derive(Default)]
+struct Listing {
+    /// Every name, in the order the disk gave them (later additions last).
+    raw: Vec<String>,
+    /// The names as they go on the wire.
+    wire: std::collections::HashSet<String>,
+    /// Case-folded key of a wire name, to the raw names that have it.
+    by_key: std::collections::HashMap<String, Vec<String>>,
+}
+
+impl Listing {
+    fn add(&mut self, n: &str) {
+        let w = crate::path::wire_name(n);
+        if !self.wire.insert(w.clone()) {
+            return;
+        }
+        self.by_key.entry(crate::path::key(&w, true)).or_default().push(n.to_string());
+        self.raw.push(n.to_string());
+    }
+}
+
+/// The needs a round was planned from: every one (a full round), or only some ([`Puller::place`]), where a step that
+/// asks about another path reads that path's need from the store.
+struct Planned {
+    needs: BTreeMap<String, NeedRecord>,
+    all: bool,
 }
 
 /// What is left on this device in a directory another device deleted ([`Puller::leftover`]).
@@ -244,8 +298,15 @@ enum Leftover {
     Other,
 }
 
-/// Steps whose records may wait before they are committed in one batch.
-const COMMIT_EVERY: usize = 64;
+/// Steps whose records may wait before they are committed in one batch. Each batch costs one full flush per drive
+/// (after a plain `fsync` of each directory it changed) and one commit of the index, so a small batch of small files is
+/// dominated by them (15 ms on a USB SSD, for files that take a fraction of a millisecond to place). A bigger batch
+/// risks nothing more: a crash before its commit loses only records, and the next scan recognises each finished file
+/// as the version it was built from (`scan.rs`), at the cost of reading it again. That reading is what bounds a batch
+/// ([`COMMIT_BYTES`] too), not durability.
+pub const COMMIT_EVERY: usize = 1024;
+/// Bytes of placed files whose records may wait: what a crash before the commit makes the next scan read again.
+pub const COMMIT_BYTES: u64 = 1 << 30;
 
 /// The issue of a folder another device deleted that stays here because `q`, below it, is ignored on this device and not
 /// deletable (SPEC §7G.2, *Deletable*). On-demand folders say the same of a folder their host keeps (§7G.11).
@@ -412,6 +473,52 @@ impl Puller<'_> {
             needs.extend(page);
             after = Some(last);
         }
+        // Every need is read: whatever jobs ended so far, this round looks at their paths (a placing round asks no more).
+        if let Some(s) = self.streams {
+            crate::lazy::lock(s).ended.clear();
+        }
+        self.round_over(store, needs, true)
+    }
+
+    /// A placing round: the steps a full round ([`Self::pull`]) would run, with every check it makes, over `paths`
+    /// alone, the files whose downloads finished with the core let go ([`crate::lazy::Streams::ready`]). Each is looked
+    /// up in the store as it is now and taken only while it still wants a file's content (a version that changed
+    /// meanwhile is noted as a job again, as a full round notes it; a delete, or anything other than a file, waits for
+    /// the full round its change starts), with the directories above it that are still needed, so they are made first
+    /// as a full round's plan makes them. The report and the records are a full round's. Costs what `paths` cost, not
+    /// what is pending.
+    ///
+    /// Not for the ignore file: a full round takes it first and ends there (the caller runs one while it is needed).
+    pub fn place(&self, store: &mut dyn IndexStore, paths: &[String]) -> io::Result<PullReport> {
+        self.marker()?;
+        let content = |n: &NeedRecord, kind: FileKind| {
+            n.file.info.kind == kind && !n.file.info.deleted && matches!(n.need, Need::Take | Need::TakeOverConflict | Need::Repair)
+        };
+        let mut needs = Vec::new();
+        let mut above = BTreeSet::new();
+        for p in paths {
+            let Some(n) = store.need(p)?.filter(|n| content(n, FileKind::File)) else {
+                // Nothing to place there any more (its change starts a full round): looked at.
+                self.looked_at(p);
+                continue;
+            };
+            // (A directory seen once was walked up from then: those above it are seen too.)
+            let mut at = parent(p);
+            while !at.is_empty() && above.insert(at.to_string()) {
+                if let Some(d) = store.need(at)?.filter(|d| content(d, FileKind::Dir)) {
+                    needs.push((at.to_string(), d));
+                }
+                at = parent(at);
+            }
+            needs.push((p.clone(), n));
+        }
+        needs.sort_by(|a, b| a.0.cmp(&b.0));
+        needs.dedup_by(|a, b| a.0 == b.0);
+        self.round_over(store, needs, false)
+    }
+
+    /// One round over `needs`: all the folder has (`all`), or some ([`Self::place`]).
+    fn round_over(&self, store: &mut dyn IndexStore, mut needs: Vec<(String, NeedRecord)>, all: bool) -> io::Result<PullReport> {
         let mut report = PullReport::default();
         if let Some(wanted) = self.on_demand {
             needs = self.take_online_only(store, needs, wanted, &mut report)?;
@@ -422,29 +529,37 @@ impl Puller<'_> {
             .map(|(p, _)| p.clone())
             .collect();
         let mut steps = plan::plan(&needs, &|p| store.local(p).ok().flatten());
-        let needs: BTreeMap<String, NeedRecord> = needs.into_iter().collect();
+        let needs = Planned { needs: needs.into_iter().collect(), all };
         let target = |s: &Step| match s {
             Step::MkDir(p) | Step::Fetch(p) | Step::Delete(p) | Step::Absorb(p) => p.clone(),
             Step::Rename { to, .. } => to.clone(),
         };
         // The folder's ignore file first: once it is here, the round ends, and the folder reads it before the next
-        // one (`FolderCore::pull`), so what it ignores is never fetched, nor deleted or replaced here.
+        // one (`FolderCore::pull`), so what it ignores is never fetched, nor deleted or replaced here. While a job
+        // fetches it with the core let go, the round ends too: the rest waits for it. One that cannot come now (its
+        // last job came back with chunks or pieces no connected device had) holds nothing up, as a round that fetched
+        // it itself would go on.
         let rules = steps.iter().position(|s| target(s) == crate::ignore::FILE);
         if let Some(i) = rules {
             let s = steps.remove(i);
             steps.insert(0, s);
         }
+        let waits_for_rules = rules.is_some() && !self.came_in_part(crate::ignore::FILE);
         let before = report.done;
         for (i, step) in steps.into_iter().enumerate() {
-            if i == 1 && rules.is_some() && report.done > before {
+            if i == 1 && rules.is_some() && (report.done > before || waits_for_rules && self.coming(crate::ignore::FILE)) {
                 break;
             }
             let path = target(&step);
+            if !all {
+                // Its step is taken now (whatever comes of it): a later placing round needs it no more for its job's end.
+                self.looked_at(&path);
+            }
             let other = match &step {
                 Step::Rename { from, .. } => Some(from.as_str()),
                 _ => None,
             };
-            let wanted = needs.get(&path).map(|n| &n.file.info.version);
+            let wanted = needs.needs.get(&path).map(|n| &n.file.info.version);
             if let Some(u) = self.unsupported.get(&path).filter(|u| Some(&u.version) == wanted) {
                 report.unsupported.push(u.clone());
                 continue;
@@ -456,6 +571,40 @@ impl Puller<'_> {
                 && let Some(why) = path.split('/').find_map(|c| self.fs.name_problem(c))
             {
                 report.unsupported.push(Unsupported { path, version: v.clone(), why: why.to_owned() });
+                continue;
+            }
+            // A file whose download runs now with the core let go (its job writes the temp file) is left alone until it
+            // ends, before anything of it is read: a full round over many pending files whose jobs are queued would
+            // otherwise read each one's record, stat it and list its directory only to wait. Nothing is missed so:
+            // the file is not placed while it runs, the round that places it after makes every check below (and checks
+            // the path once more right before the rename), and a change the user makes there meanwhile is the
+            // scanner's to find, as it finds every other.
+            if let Step::Fetch(p) = &step
+                && self.streams.is_some_and(|s| crate::lazy::lock(s).running.contains_key(p))
+            {
+                report.waiting += 1;
+                continue;
+            }
+            // A delete held for the user: nothing comes back there while the user decides. Another device's delete
+            // of what is gone here anyway is taken.
+            if self.is_held(&path) || other.is_some_and(|f| self.is_held(f)) {
+                if let Step::Delete(p) = &step
+                    && (self.held.contains(p) || self.gone.contains(p))
+                    && self.fs.lstat(p)?.is_none()
+                    && let Some(n) = needs.needs.get(p).cloned()
+                {
+                    if self.pending(p) {
+                        self.commit(store)?;
+                    }
+                    match self.record(store, n.file, None) {
+                        Ok(()) => {
+                            report.released.push(p.clone());
+                            report.done += 1;
+                        }
+                        Err(Skip::Failed(why) | Skip::Unsupported(why)) => report.failed.push((p.clone(), why)),
+                        Err(_) => {}
+                    }
+                }
                 continue;
             }
             // A step reads the records of its paths: those must not be waiting.
@@ -480,7 +629,11 @@ impl Puller<'_> {
                     None => report.failed.push((path, why)),
                 },
             }
-            if self.round.borrow().records.len() >= COMMIT_EVERY {
+            let full = {
+                let r = self.round.borrow();
+                r.records.len() >= COMMIT_EVERY || r.bytes >= COMMIT_BYTES
+            };
+            if full {
                 self.commit(store)?;
             }
         }
@@ -584,18 +737,87 @@ impl Puller<'_> {
         Ok(left)
     }
 
+    /// `p` or a directory above it is a delete held for the user ([`Self::held`]), or not decided over yet
+    /// ([`Self::gone`]).
+    fn is_held(&self, p: &str) -> bool {
+        if self.held.is_empty() && self.gone.is_empty() {
+            return false;
+        }
+        let mut at = p;
+        loop {
+            if self.held.contains(at) || self.gone.contains(at) {
+                return true;
+            }
+            if at.is_empty() {
+                return false;
+            }
+            at = parent(at);
+        }
+    }
+
     /// The versions other devices announce at `p` (valid ones), for [`crate::scan::adopt`].
     fn others(&self, store: &dyn IndexStore, p: &str) -> io::Result<Vec<Version>> {
         Ok(store.remote(p)?.into_iter().filter(|(_, e)| !e.invalid).map(|(_, e)| e.file.info.version).collect())
+    }
+
+    /// A job for `p` is noted or runs ([`crate::lazy::Streams`]): its file is on its way.
+    fn coming(&self, p: &str) -> bool {
+        self.streams.is_some_and(|s| {
+            let s = crate::lazy::lock(s);
+            s.jobs.contains_key(p) || s.running.contains_key(p)
+        })
+    }
+
+    /// The last job for `p` ended with part of it missing (no connected device had the rest).
+    fn came_in_part(&self, p: &str) -> bool {
+        self.streams.is_some_and(|s| {
+            let s = crate::lazy::lock(s);
+            s.chunks.get(p).is_some_and(|c| !c.remaining.is_empty()) || s.resume.contains_key(p)
+        })
+    }
+
+    /// A round took the step of `p`, whose job may have ended ([`crate::lazy::Streams::ready`]).
+    fn looked_at(&self, p: &str) {
+        if let Some(s) = self.streams {
+            crate::lazy::lock(s).ended.remove(p);
+        }
     }
 
     fn pending(&self, p: &str) -> bool {
         self.round.borrow().paths.contains(p)
     }
 
-    /// A directory whose entries this round changed.
+    /// The directory of `p`, whose entries this round changed (`p` itself is in it).
     fn changed_dir(&self, p: &str) {
-        self.round.borrow_mut().dirs.insert(parent(p).to_string());
+        self.round.borrow_mut().dirs.entry(parent(p).to_string()).or_insert_with(|| p.to_string());
+    }
+
+    /// `p` is a new name on disk: the cached listing of its directory (if the round read it) has it too. This is what
+    /// keeps a round of n new files at one `read_dir` of the directory; names the round removes or moves away go
+    /// through [`Self::name_gone`] instead (the listing is read again, which is rare: deletes and archive moves).
+    fn name_added(&self, p: &str) {
+        if !self.case_insensitive {
+            return;
+        }
+        if let Some(l) = self.round.borrow_mut().listings.get_mut(parent(p)) {
+            l.add(name(p));
+        }
+    }
+
+    /// `p` is gone from its directory, or moved: the listings of its directory, of `p` itself and of everything below
+    /// it are dropped (read again on the next check).
+    fn name_gone(&self, p: &str) {
+        if !self.case_insensitive {
+            return;
+        }
+        let mut r = self.round.borrow_mut();
+        r.listings.remove(parent(p));
+        r.listings.remove(p);
+        let below = format!("{p}/");
+        let keys: Vec<String> = r.listings.range(below.clone()..).take_while(|(k, _)| k.starts_with(&below)).map(|(k, _)| k.clone()).collect();
+        for k in keys {
+            r.listings.remove(&k);
+        }
     }
 
     /// Makes the changed directories durable, then commits the waiting records in one batch. A
@@ -604,18 +826,38 @@ impl Puller<'_> {
         let (records, dirs) = {
             let mut r = self.round.borrow_mut();
             r.paths.clear();
+            r.bytes = 0;
             (std::mem::take(&mut r.records), std::mem::take(&mut r.dirs))
         };
-        let mut flushed = false;
-        for d in &dirs {
-            match self.fs.sync_dir(d) {
-                Ok(()) => flushed = true,
-                Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => {}
+        // Each directory handed to its drive without order (a plain `fsync` on macOS, 0.2 ms), then one full flush on
+        // each drive they are on (a folder can hold another disk mounted below it), which makes them all durable at
+        // once, with every file behind a barrier. Before the records: a record is never ahead of the disk. (Ordered
+        // as the safety needs: a placed file's data was durable before its rename, `build`; its directory entry is
+        // durable before its record, here.)
+        // (Where each sync is durable on its own, no volume is asked and nothing more is flushed.)
+        let flush = self.fs.syncs_need_a_full_flush();
+        let gone = |e: &io::Error| matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory);
+        let mut drives: BTreeMap<u64, &str> = BTreeMap::new();
+        for (d, near) in &dirs {
+            match self.fs.sync_dir_unordered(d) {
+                Ok(()) if flush => match self.fs.volume_of(d) {
+                    Ok(v) => {
+                        drives.entry(v).or_insert(near);
+                    }
+                    // Removed between its sync and now (as a sync of one gone is skipped): its parent is synced too.
+                    Err(e) if gone(&e) => {}
+                    Err(e) => return Err(e),
+                },
+                Ok(()) => {}
+                Err(e) if gone(&e) => {}
                 Err(e) => return Err(e),
             }
         }
+        for near in drives.values() {
+            self.fs.full_flush(near)?;
+        }
         // Every changed directory is gone again: the files behind barriers still get their full flush.
-        if !dirs.is_empty() && !flushed {
+        if flush && !dirs.is_empty() && drives.is_empty() {
             self.fs.sync_dir("")?;
         }
         if records.is_empty() {
@@ -640,22 +882,19 @@ impl Puller<'_> {
             self.changed_dir(&p);
         }
         let mut r = self.round.borrow_mut();
+        if moved && !rec.file.info.deleted && rec.file.info.kind == FileKind::File {
+            r.bytes += rec.file.info.size;
+        }
         r.paths.insert(p);
         r.records.push(rec);
         Ok(())
     }
 
-    fn run(
-        &self,
-        store: &mut dyn IndexStore,
-        needs: &BTreeMap<String, NeedRecord>,
-        step: &Step,
-        report: &mut PullReport,
-    ) -> Result<(), Skip> {
+    fn run(&self, store: &mut dyn IndexStore, needs: &Planned, step: &Step, report: &mut PullReport) -> Result<(), Skip> {
         // The need as the store has it now: an earlier step of this round (a conflict copy made at a
         // name another device's copy also has, say) can have changed it since the round was planned.
         let need_of = |store: &dyn IndexStore, p: &str| -> Result<NeedRecord, Skip> {
-            let planned = needs.get(p);
+            let planned = needs.needs.get(p);
             match store.need(p)? {
                 Some(now)
                     if planned.is_some_and(|w| {
@@ -763,6 +1002,7 @@ impl Puller<'_> {
                 Some(_) => return Err(io::Error::other(format!("{at} is not a directory"))),
                 None => {
                     self.fs.create_dir(&at)?;
+                    self.name_added(&at);
                     self.changed_dir(&at);
                 }
             }
@@ -780,21 +1020,34 @@ impl Puller<'_> {
         if !dir.is_empty() && self.fs.lstat(dir)?.is_none() {
             return Ok(None);
         }
+        // The listing is read once per directory and round, and kept true to what the round itself does
+        // ([`Self::name_added`], [`Self::name_gone`]). A name that appears from outside meanwhile is missing from it,
+        // and that is safe: a name the disk would take for `p` is found by the `lstat(p)` below, and again by `fetch`'s
+        // and `mkdir`'s own checks of `p` right before they place it (`Rescan`). What `key` folds and the disk does not
+        // is only this policy's reach (names that would clash on another disk): kept one round late at worst.
+        if !self.round.borrow().listings.contains_key(dir) {
+            let mut l = Listing::default();
+            for e in self.fs.read_dir(dir)?.entries {
+                l.add(&e.name);
+            }
+            self.round.borrow_mut().listings.insert(dir.to_string(), l);
+        }
         let want = crate::path::key(name(p), true);
-        let listing = self.fs.read_dir(dir)?;
-        if let Some(other) = listing.entries.iter().map(|e| &e.name).find(|n| *n != name(p) && crate::path::key(&crate::path::wire_name(n), true) == want) {
+        let r = self.round.borrow();
+        let listing = &r.listings[dir];
+        if let Some(other) = listing.by_key.get(&want).and_then(|v| v.iter().find(|n| n.as_str() != name(p))) {
             return Ok(Some(other.clone()));
         }
         // The disk's own answer: it finds something at `p` although no name in the folder is `p`'s. It folds
         // further than `key` (`ß` and `ss`, ligatures, a volume's own case table), and writing `p` would replace
         // that file. Which one it is, its inode tells.
         let Some(m) = self.fs.lstat(p)? else { return Ok(None) };
-        if listing.entries.iter().any(|e| crate::path::wire_name(&e.name) == name(p)) {
+        if listing.wire.contains(name(p)) {
             return Ok(None);
         }
         let at = |n: &str| if dir.is_empty() { n.to_string() } else { format!("{dir}/{n}") };
-        let other = listing.entries.iter().find(|e| self.fs.lstat(&at(&e.name)).ok().flatten().is_some_and(|x| x.inode == m.inode));
-        Ok(Some(other.map_or_else(|| "another name on this disk".to_string(), |e| e.name.clone())))
+        let other = listing.raw.iter().find(|n| self.fs.lstat(&at(n)).ok().flatten().is_some_and(|x| x.inode == m.inode));
+        Ok(Some(other.cloned().unwrap_or_else(|| "another name on this disk".to_string())))
     }
 
     /// The folder marker is there (else `NotFound`, *Folder missing*).
@@ -810,6 +1063,7 @@ impl Puller<'_> {
         if !self.archive || crate::in_pass_through(p) {
             if !replace {
                 self.fs.remove_file(p)?;
+                self.name_gone(p);
             }
             return Ok(());
         }
@@ -837,8 +1091,10 @@ impl Puller<'_> {
                 r => r?,
             }
         } else {
-            self.fs.rename(p, &to)?
+            self.fs.rename(p, &to)?;
+            self.name_gone(p);
         }
+        self.name_added(&to);
         // The archived version must be as durable as the record that replaces it.
         self.changed_dir(&to);
         self.changed_dir(p);
@@ -888,6 +1144,8 @@ impl Puller<'_> {
                     None => self.archive_current(p, false)?,
                 }
                 self.fs.create_dir(p)?;
+                self.name_gone(p);
+                self.name_added(p);
             }
             None => {
                 if let Some(other) = self.case_clash(p)? {
@@ -898,6 +1156,7 @@ impl Puller<'_> {
                 }
                 self.ensure_parents(p)?;
                 self.fs.create_dir(p)?;
+                self.name_added(p);
             }
         }
         self.record(store, n.file, None)
@@ -978,6 +1237,7 @@ impl Puller<'_> {
                     self.fs.remove_file(&format!("{p}/{t}"))?;
                 }
                 self.fs.remove_dir(p)?;
+                self.name_gone(p);
             } else {
                 self.archive_current(p, false)?;
             }
@@ -1026,6 +1286,7 @@ impl Puller<'_> {
         for (q, dir) in paths {
             if dir {
                 self.fs.remove_dir(&q)?;
+                self.name_gone(&q);
                 self.changed_dir(&q);
             } else {
                 self.archive_current(&q, false)?;
@@ -1059,6 +1320,8 @@ impl Puller<'_> {
         }
         self.ensure_parents(to)?;
         self.fs.rename(from, to)?;
+        self.name_gone(from);
+        self.name_added(to);
         let tier = lf.and_then(|l| l.tier);
         self.record_placed(store, to_need.file, tier, mf.as_ref())?;
         self.record(store, from_need.file, None)
@@ -1069,7 +1332,7 @@ impl Puller<'_> {
         store: &mut dyn IndexStore,
         p: &str,
         n: NeedRecord,
-        needs: &BTreeMap<String, NeedRecord>,
+        needs: &Planned,
         report: &mut PullReport,
     ) -> Result<(), Skip> {
         let want = &n.file.info;
@@ -1114,7 +1377,7 @@ impl Puller<'_> {
                     return Err(Skip::Failed("waiting for the directory to empty".into()));
                 };
                 // (A read-only device's own directory is its local change whatever is in it.)
-                if ours_changed || !self.subtree_goes(p, needs)? {
+                if ours_changed || !self.subtree_goes(&*store, p, needs)? {
                     return self.keep_dir(store, p, dir, meta.as_ref().expect("a directory"), &n, report);
                 }
                 return Err(Skip::Failed("waiting for the directory to empty".into()));
@@ -1123,6 +1386,7 @@ impl Puller<'_> {
                 self.fs.remove_file(&format!("{p}/{}", e.name))?;
             }
             self.fs.remove_dir(p)?;
+            self.name_gone(p);
         }
         if meta.is_none()
             && let Some(other) = self.case_clash(p)?
@@ -1188,6 +1452,7 @@ impl Puller<'_> {
             crate::lazy::note_hashed(self.fs, h)?;
         }
         self.fs.rename(&tmp, p)?;
+        self.name_added(p);
         let streamed = hashed.is_some();
         self.record_placed(store, hashed.unwrap_or(n.file), tier, placed.as_ref())?;
         if streamed {
@@ -1241,8 +1506,8 @@ impl Puller<'_> {
     }
 
     /// Is everything under the directory `p` on its way out in this round (a delete is needed for
-    /// each path below it)?
-    fn subtree_goes(&self, p: &str, needs: &BTreeMap<String, NeedRecord>) -> io::Result<bool> {
+    /// each path below it)? A placing round looks up the paths it did not plan from.
+    fn subtree_goes(&self, store: &dyn IndexStore, p: &str, needs: &Planned) -> io::Result<bool> {
         let mut stack = vec![p.to_string()];
         while let Some(dir) = stack.pop() {
             let listing = self.fs.read_dir(&dir)?;
@@ -1251,7 +1516,12 @@ impl Puller<'_> {
             }
             for e in listing.entries.into_iter().filter(|e| !is_temp(&e.name)) {
                 let c = format!("{dir}/{}", crate::path::wire_name(&e.name));
-                if !needs.get(&c).is_some_and(|n| n.file.info.deleted) {
+                let deleted = match needs.needs.get(&c) {
+                    Some(n) => n.file.info.deleted,
+                    None if needs.all => false,
+                    None => store.need(&c)?.is_some_and(|n| n.file.info.deleted),
+                };
+                if !deleted {
                     return Ok(false);
                 }
                 if self.fs.lstat(&c)?.is_some_and(|m| m.kind == FileKind::Dir) {
@@ -1299,6 +1569,7 @@ impl Puller<'_> {
                     return Err(Skip::Rescan);
                 }
                 self.fs.rename(&tmp, &copy)?;
+                self.name_added(&copy);
                 let file = signer.sign(self.copy_info(&copy, p, want));
                 let meta = self.fs.lstat(&copy)?;
                 let moved = |m: &Meta| placed.as_ref().is_some_and(|q| (q.inode, q.size, q.mtime_ns) != (m.inode, m.size, m.mtime_ns));
@@ -1311,6 +1582,7 @@ impl Puller<'_> {
             // conflict copy too.
             if let (copy, true) = self.copy_name(store, p, want, want.modified_by, want.mtime_ns)? {
                 self.fs.symlink(&want.symlink_target, &copy)?;
+                self.name_added(&copy);
                 let file = signer.sign(self.copy_info(&copy, p, want));
                 let stamp = self.fs.lstat(&copy)?.as_ref().map(stamp_of);
                 self.queue(store, LocalRecord { file, sequence: 0, invalid: false, stamp, tier: None, dataless: false, want: false }, true)?;
@@ -1403,10 +1675,25 @@ impl Puller<'_> {
                 if as_left && st.remaining.is_empty() {
                     s.placing.insert(p.to_string());
                     let pause = s.test_place_pause;
+                    // Handed to the drive without order by its job: durable before its rename once a full flush made
+                    // since covers it. One flush covers every file finished before it, so a round of many placements
+                    // makes one, not one each (a full flush or a barrier is 15 ms on a USB SSD).
+                    let flush = (st.synced > s.flushed.get(&st.volume).copied().unwrap_or(0)).then_some(s.synced);
                     drop(s);
                     std::thread::sleep(pause);
+                    if let Some(upto) = flush {
+                        // (On its own drive: a folder can hold another disk mounted below it.)
+                        if let Err(e) = self.fs.full_flush(tmp) {
+                            // Whole all the same: the next round tries again, without a job.
+                            crate::lazy::lock(streams).chunks.insert(p.to_string(), st);
+                            return Err(e.into());
+                        }
+                        let mut s = crate::lazy::lock(streams);
+                        let done = s.flushed.entry(st.volume).or_default();
+                        *done = (*done).max(upto);
+                    }
                     let fh = self.fs.open_rw(tmp)?;
-                    return self.finish_build(fh, tmp, local, want);
+                    return self.finish_build(fh, tmp, local, want, st.synced > 0);
                 }
                 if as_left {
                     known = Some((st.tmp, st.remaining));
@@ -1512,14 +1799,22 @@ impl Puller<'_> {
             fh.sync_barrier()?;
             return Err(Skip::Waiting);
         }
-        self.finish_build(fh, tmp, local, want)
+        self.finish_build(fh, tmp, local, want, false)
     }
 
-    /// The temp file holds every chunk of `want`: its length, a barrier, its time and bits, and its tier.
-    fn finish_build(&self, fh: Box<dyn FileHandle>, tmp: &str, local: Option<&LocalRecord>, want: &FileInfo) -> Result<TierMemo, Skip> {
-        fh.set_len(want.size)?;
-        // Ordered before the rename; durable at the batch's full flush, before its record is committed.
-        fh.sync_barrier()?;
+    /// The temp file holds every chunk of `want`: its length, its data durable before the rename, its time and bits,
+    /// and its tier. `flushed`: a job built it at that length and a full flush since made it durable
+    /// ([`crate::lazy::Chunks::synced`]); else it gets a barrier (ordered before the rename, durable at the batch's full
+    /// flush, before its record is committed).
+    fn finish_build(&self, fh: Box<dyn FileHandle>, tmp: &str, local: Option<&LocalRecord>, want: &FileInfo, flushed: bool) -> Result<TierMemo, Skip> {
+        // (A length already right is left alone: a needless truncate is a metadata write of its own.)
+        let cut = fh.len()? != want.size;
+        if cut {
+            fh.set_len(want.size)?;
+        }
+        if cut || !flushed {
+            fh.sync_barrier()?;
+        }
         drop(fh);
         self.fs.set_mtime(tmp, want.mtime_ns)?;
         if self.exec_bits {
@@ -1563,6 +1858,8 @@ impl Puller<'_> {
             return Ok(copy);
         }
         self.fs.rename(p, &copy)?;
+        self.name_gone(p);
+        self.name_added(&copy);
         // The copy is a new file: the scanner would find it too, but recording it now keeps its
         // chunks known for reuse and announces it at once.
         let now = self.fs.lstat(&copy)?.ok_or_else(|| Skip::Failed("the conflict copy vanished".into()))?;

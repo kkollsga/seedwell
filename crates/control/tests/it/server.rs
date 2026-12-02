@@ -107,6 +107,8 @@ async fn permission_matrix_every_method_every_level() {
             | Method::SyncPause
             | Method::SyncResume
             | Method::SyncRescan
+            | Method::SyncConfirmDeletes
+            | Method::SyncRestoreDeleted
             | Method::SyncRemove
             | Method::SyncConflicts
             | Method::SyncMembers
@@ -163,6 +165,7 @@ async fn permission_matrix_every_method_every_level() {
             Method::ChatDmDelete => json!({"device": "NOPE"}),
             Method::ChatSetWake => json!({"channel": "Plans", "command": "true"}),
             Method::ChatSetAgents => json!({"channel": "Plans", "agents": "no"}),
+            Method::RulesRun => json!({"id": "*", "dry_run": true}),
             _ => json!({}),
         }
     };
@@ -1378,4 +1381,49 @@ async fn a_call_that_changes_nothing_says_so() {
     let log = rig.server.activity().recent(10);
     assert!(log.iter().any(|e| e.summary == "change settings -> nothing changed"), "{log:?}");
     assert!(log.iter().any(|e| e.summary == "change settings -> transfers.max_active_downloads"), "{log:?}");
+}
+
+/// `rules_run` (SPEC §7.6), as an agent or `seedwell rules run` calls it: it needs `full` (it moves files), a dry run
+/// says what it would do and changes nothing, and the run moves exactly the torrents the plan named, those of the
+/// group. Failure: a dry run moved files, the run moved a torrent outside the group, or the plan and the run disagreed.
+#[tokio::test]
+async fn rules_run_plans_then_moves_exactly_the_groups_torrents() {
+    let rows = vec![row(0xaa, "Alpha", "seeding"), row(0xbb, "Below.Deck.S01", "seeding")];
+    let rig = Rig::with(Permission::Control, ServerOptions::default(), rows).await;
+    let doc = format!("version = 2\n[[content]]\nid = \"reality\"\nname = \"Reality\"\nterms = [\"below deck\"]\nfinished_dir = \"{}\"\n", abs("/media/Reality"));
+    std::fs::write(rig.state_dir().join("rules.toml"), doc).unwrap();
+    let mut c = rig.client("claude").await;
+    let e = call(&mut c, "rules_run", json!({"id": "reality", "dry_run": true})).await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::PermissionDenied);
+    rig.perm.set(Permission::Full);
+    let e = call(&mut c, "rules_run", json!({"id": "nope"})).await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::Invalid, "{e:?}");
+    let plan: RulesRunDto = serde_json::from_value(call(&mut c, "rules_run", json!({"id": "reality", "dry_run": true})).await.unwrap()).unwrap();
+    assert_eq!(plan.moves.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["Below.Deck.S01"]);
+    assert!(plan.text.starts_with("Moves 1 torrent ("), "{}", plan.text);
+    assert!(!plan.ran && !rig.mock.calls().iter().any(|l| l.starts_with("move ")), "a dry run moves nothing");
+    let done: RulesRunDto = serde_json::from_value(call(&mut c, "rules_run", json!({"id": "reality"})).await.unwrap()).unwrap();
+    assert!(done.ran);
+    assert_eq!(done.report.as_deref(), Some("Moving 1 torrent; the rows show how far."));
+    assert!(rig.mock.calls().iter().any(|l| l == "move 1 to None"), "{:?}", rig.mock.calls());
+}
+
+/// Failure: an agent saved the rules (`settings set --file rules`) and ran Run on Existing at once, and the run planned
+/// against the rules the engine still had (it reads the file every few seconds): the new group's torrents did not
+/// move. `rules_run` hands the saved rules to the engine before it asks where torrents belong.
+#[tokio::test]
+async fn rules_run_right_after_setting_the_rules_plans_with_them() {
+    let rows = vec![row(0xaa, "Alpha", "seeding"), row(0xbb, "Below.Deck.S01", "seeding")];
+    let rig = Rig::with(Permission::Full, ServerOptions::default(), rows).await;
+    let mut c = rig.client("claude").await;
+    let g: SettingsDto = serde_json::from_value(call(&mut c, "settings_get", json!({"file": "rules"})).await.unwrap()).unwrap();
+    let mut doc = g.settings["rules"].clone();
+    doc["content"] = json!([{"id": "reality", "name": "Reality", "terms": ["below deck"], "finished_dir": abs("/media/Reality")}]);
+    call(&mut c, "settings_set", json!({"file": "rules", "doc": doc})).await.unwrap();
+    let done: RulesRunDto = serde_json::from_value(call(&mut c, "rules_run", json!({"id": "reality"})).await.unwrap()).unwrap();
+    assert!(done.ran, "{done:?}");
+    let calls = rig.mock.calls();
+    let applied = calls.iter().position(|l| l == "apply_rules 1 groups").unwrap_or_else(|| panic!("never applied: {calls:?}"));
+    let moved = calls.iter().position(|l| l == "move 1 to None").unwrap_or_else(|| panic!("never moved: {calls:?}"));
+    assert!(applied < moved, "{calls:?}");
 }

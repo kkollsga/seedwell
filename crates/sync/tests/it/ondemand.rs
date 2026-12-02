@@ -1660,10 +1660,14 @@ fn content_at_an_online_only_path_is_archived_unless_it_is_the_records() {
     assert_eq!(item(&mut b, "docs/b.txt").state, ItemState::ModifiedHere);
 }
 
+/// A full folder feeds a host too (the Mac's hub shows it, SPEC §7G.11): fails if a path made anew elsewhere and taken
+/// in one go (its file id another, with no delete recorded here) does not note the file id it retired, so the host's
+/// item of the old id would stay beside the new one under the same name. And a folder switched to on demand and back
+/// writes every record as 0.1.11 reads it.
 #[test]
-fn a_full_folder_keeps_no_feed_rows_and_a_switched_one_is_readable_by_0_1_11() {
+fn a_full_folder_notes_retired_ids_and_a_switched_one_is_readable_by_0_1_11() {
     let dir = tempfile::tempdir().unwrap();
-    // Full: a path made anew elsewhere and taken in one go notes no retired file id.
+    // Full: a path made anew elsewhere and taken in one go notes the retired file id.
     let db = dir.path().join("a.redb");
     let fs = MemFs::new();
     fs.create_dir(".seedwell").unwrap();
@@ -1679,7 +1683,8 @@ fn a_full_folder_keeps_no_feed_rows_and_a_switched_one_is_readable_by_0_1_11() {
     send(&z, &mut a);
     pull(&mut a, &[&z]);
     assert_eq!(read_all(&a.fs, "f.txt").unwrap(), b"two");
-    assert!(a.core.store().retired(0, u64::MAX).unwrap().is_empty());
+    let retired = a.core.store().retired(0, u64::MAX).unwrap();
+    assert_eq!(retired.iter().map(|(_, p, _)| p.as_str()).collect::<Vec<_>>(), ["f.txt"], "{retired:?}");
 
     // On demand, then full again: every record is written as 0.1.11 reads it.
     let mut src = full_with_files();

@@ -8,7 +8,7 @@
 //! [`StreamCheck`] checks each chunk's hash as its bytes arrive and, at the end, that the chunks are the ones the
 //! signed version lists.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 
 use sha2::{Digest, Sha256};
@@ -223,6 +223,60 @@ pub struct Streams {
     pub test_place_pause: std::time::Duration,
     /// Failed, by path: the version and why. The next round that wants that version says so, once.
     pub(crate) failed: HashMap<String, (Version, String)>,
+    /// Running jobs that have every byte of their file ([`Self::whole`]).
+    pub(crate) whole: std::collections::HashSet<String>,
+    /// Whole files the jobs built and handed to the drive without order so far ([`Chunks::synced`]).
+    pub(crate) synced: u64,
+    /// By volume, the last of those that a full flush there made durable: a round places those on it up to that number
+    /// without another ([`crate::pull`]).
+    pub(crate) flushed: HashMap<u64, u64>,
+    /// How much of each path's version its download has in its temp file so far (chunks found here or fetched, a
+    /// stream's bytes), by path, as its jobs said ([`Report::here`]): the bytes the time left counts as here already
+    /// ([`Self::here_total`]). Kept until the version is no longer wanted there ([`Self::keep_here`]).
+    pub(crate) here: HashMap<String, (Version, u64)>,
+    /// Their sum.
+    pub(crate) here_total: u64,
+    /// A version found no longer wanted while its job still runs ([`Self::keep_here`]): what the job says of it is not
+    /// counted, until the path's job ends.
+    pub(crate) unwanted: HashMap<String, Version>,
+    /// Paths whose job came to its end ([`Self::job_ended`]: done, failed, or its temp file gone) and that no round has
+    /// looked at since ([`Self::ready`]; a placing round takes each off as it takes its step, a full round all of them
+    /// once it has read every need).
+    pub(crate) ended: BTreeSet<String>,
+}
+
+/// What a running job says as it goes ([`run_jobs`]); the app's lanes hand it to the folder's jobs' state
+/// ([`Streams`], which implements it).
+pub trait Report {
+    /// Every byte of `path` is here and checked ([`Streams::whole`]).
+    fn whole(&self, path: &str);
+    /// The temp file of `path` holds `bytes` of `version` now ([`Streams::here`]).
+    fn here(&self, path: &str, version: &Version, bytes: u64);
+}
+
+/// A run nobody follows.
+impl Report for () {
+    fn whole(&self, _: &str) {}
+    fn here(&self, _: &str, _: &Version, _: u64) {}
+}
+
+impl Report for std::sync::Mutex<Streams> {
+    fn whole(&self, path: &str) {
+        lock(self).whole(path);
+    }
+    fn here(&self, path: &str, version: &Version, bytes: u64) {
+        lock(self).here(path, version, bytes);
+    }
+}
+
+/// A run that says only when its one file is whole ([`run_job`]).
+struct OnWhole<'a>(&'a dyn Fn());
+
+impl Report for OnWhole<'_> {
+    fn whole(&self, _: &str) {
+        (self.0)();
+    }
+    fn here(&self, _: &str, _: &Version, _: u64) {}
 }
 
 /// What a round wants done with the core let go.
@@ -302,6 +356,11 @@ pub struct Chunks {
     pub remaining: Vec<(u64, ChunkRef)>,
     /// Our record at the path as the job started ([`ChunkJob::local`]).
     pub local: Option<(Version, Option<Stamp>)>,
+    /// Whole, its data handed to the drive as the [`Streams::synced`]-th such file ([`Streams::job_ended`] numbers it):
+    /// placed once a full flush on its volume covers that number.
+    pub synced: u64,
+    /// The volume its temp file is on ([`crate::fs::Fs::volume_of`]).
+    pub volume: u64,
 }
 
 /// How a fetch of chunks ended.
@@ -331,23 +390,28 @@ fn read_full(fh: &dyn crate::fs::FileHandle, mut off: u64, mut buf: &mut [u8]) -
     Ok(true)
 }
 
-/// Builds `job`'s file in its temp file (SPEC §7G.2) with the folder's core let go: a temp file an earlier job left
-/// as it was, or one left over checked chunk by chunk, or our old version cloned (only if it is unchanged from before
-/// to after the copy); then each chunk still missing from another local file that has it (`index`, a read-only view:
-/// every chunk checked against its hash), and the rest from peers, in windows of at most `window` bytes, every chunk
-/// checked and written as it comes (a host shows how far a fetch is). Blocking, and holding nothing of the folder's.
-/// `stop` is asked between windows; `fetched` counts the bytes that came from peers.
-pub fn build_chunks(
-    fs: &dyn Fs,
-    source: &dyn ChunkSource,
-    index: &dyn crate::index::IndexStore,
-    job: ChunkJob,
-    stop: &dyn Fn() -> bool,
-    window: u64,
-    fetched: &mut u64,
-) -> io::Result<ChunksEnd> {
+/// How many hashed files one batch of builds takes at most ([`build_chunks_many`], the app's lane of them): enough for
+/// their chunks to fill a link's round trip many times over (a request per file at 30 ms each is 30 ms a file), few
+/// enough that a batch ends, and its files are placed, every second or so.
+pub const BATCH_FILES: usize = 512;
+
+/// And how many bytes of them: a file bigger than this is built alone (its chunks fill windows of their own).
+pub const BATCH_BYTES: u64 = 16 << 20;
+
+impl ChunkJob {
+    /// The size of the version it builds.
+    pub fn size(&self) -> u64 {
+        self.chunks.iter().map(|c| u64::from(c.len)).sum()
+    }
+}
+
+/// The local part of a build ([`build_chunks_many`]): a temp file an earlier job left as it was, or one left over
+/// checked chunk by chunk, or our old version cloned (only if it is unchanged from before to after the copy); then each
+/// chunk still missing from another local file that has it (`index`, a read-only view: every chunk checked against its
+/// hash). The chunks still to come from peers and the temp file's id, or `None` when there is no temp file to write.
+fn build_local(fs: &dyn Fs, index: &dyn crate::index::IndexStore, job: &mut ChunkJob) -> io::Result<Option<Local>> {
     let left = fs.lstat(&job.tmp)?;
-    let missing: Vec<(u64, ChunkRef)> = match job.known {
+    let missing: Vec<(u64, ChunkRef)> = match job.known.take() {
         Some((at, still)) if left.as_ref().is_some_and(|m| m.kind == FileKind::File && stamp_meta(m) == at) => still,
         _ => {
             // A leftover that is not a file (a symlink a step was making when it stopped) would fail every time.
@@ -394,77 +458,361 @@ pub fn build_chunks(
                     missing.push((off, *c));
                 }
             }
-            fh.sync_barrier()?;
+            // (No flush: the next job trusts what is here only while this process runs, which reads it back from the
+            // cache; after a stop a leftover is checked chunk by chunk.)
             missing
         }
     };
-    if !fs.lstat(&job.tmp)?.is_some_and(|m| m.kind == FileKind::File) {
-        return Ok(ChunksEnd::Gone);
+    Ok(fs.lstat(&job.tmp)?.filter(|m| m.kind == FileKind::File).map(|m| (missing, m.inode)))
+}
+
+/// A path or its folder is not there (any more).
+fn gone(e: &io::Error) -> bool {
+    matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory)
+}
+
+/// What a build's local part left ([`build_local`]): the chunks still to come from peers (by offset), and the temp file's id.
+type Local = (Vec<(u64, ChunkRef)>, u64);
+
+/// One file of a batch ([`build_chunks_many`]) as far as it came.
+struct Build {
+    job: ChunkJob,
+    /// Its temp file's id after the local part: a later open of another file there writes nothing of it.
+    inode: u64,
+    /// The chunks to ask peers for.
+    missing: Vec<(u64, ChunkRef)>,
+    /// Of those, the ones not answered yet.
+    left: usize,
+    /// The ones that did not come.
+    remaining: Vec<(u64, ChunkRef)>,
+    /// Why it failed (a chunk that did not check, a write): its other chunks are not asked for.
+    failed: Option<String>,
+    /// Its temp file could not be opened or written (as a build's own disk error).
+    error: Option<io::Error>,
+    /// How it ended, once it did.
+    end: Option<io::Result<ChunksEnd>>,
+    /// Bytes of it in its temp file ([`Report::here`]).
+    here: u64,
+}
+
+impl Build {
+    /// It has `bytes` more of its version in its temp file.
+    fn more(&mut self, bytes: u64, report: &dyn Report) {
+        self.here += bytes;
+        report.here(&self.job.path, &self.job.version, self.here);
     }
-    let fh = fs.open_rw(&job.tmp)?;
-    let mut remaining: Vec<(u64, ChunkRef)> = Vec::new();
-    let mut failed: Option<String> = None;
-    let mut i = 0;
-    while i < missing.len() {
-        if failed.is_some() || stop() || job.holders.is_empty() {
-            remaining.extend_from_slice(&missing[i..]);
-            break;
+
+    /// Its temp file is gone (or another file): it ends, none of it here.
+    fn gone(&mut self, report: &dyn Report) {
+        self.here = 0;
+        report.here(&self.job.path, &self.job.version, 0);
+        self.end = Some(Ok(ChunksEnd::Gone));
+    }
+
+    /// A chunk of it given up on: not asked, or not answered.
+    fn give_up(&mut self, k: usize) {
+        self.remaining.push(self.missing[k]);
+        self.left -= 1;
+    }
+
+    /// Ends it, once nothing of it is on its way ([`Self::end_of`]).
+    fn finish(&mut self, fs: &dyn Fs, fh: Option<Box<dyn crate::fs::FileHandle>>, report: &dyn Report) {
+        let end = self.end_of(fs, fh, report);
+        self.end = Some(end);
+    }
+
+    /// Its end: failed, or the temp file as it is now with the chunks that did not come. Whole, it is cut to its length
+    /// and handed to the drive first (`fh`: its temp file, open already).
+    fn end_of(&mut self, fs: &dyn Fs, fh: Option<Box<dyn crate::fs::FileHandle>>, report: &dyn Report) -> io::Result<ChunksEnd> {
+        if let Some(e) = self.error.take() {
+            return Err(e);
         }
-        let mut j = i;
+        if let Some(why) = self.failed.take() {
+            return Ok(ChunksEnd::Failed(why));
+        }
+        if self.remaining.is_empty() {
+            // Every byte is here and checked: it counts as finished from now on, before the last steps (a flush can be
+            // slow under load), or a fetch waiting on it would see the device it came from send nothing and give up.
+            report.whole(&self.job.path);
+            // Whole: its length as wanted (a clone of a longer old version is cut), then its data handed to the drive.
+            // Not ordered and not waited for (a barrier costs a full flush on some disks, 15 ms on a USB SSD): the round
+            // places it only after a full flush made since ([`Streams::flushed`]), one for every file finished before it.
+            let fh = match fh {
+                Some(fh) => fh,
+                // (Nothing came from peers: the local part left it a moment ago. Gone since, its folder too: gone.)
+                None => match fs.lstat(&self.job.tmp)? {
+                    Some(m) if m.kind == FileKind::File && m.inode == self.inode => match fs.open_rw(&self.job.tmp) {
+                        Ok(fh) => fh,
+                        Err(e) if gone(&e) => return Ok(ChunksEnd::Gone),
+                        Err(e) => return Err(e),
+                    },
+                    _ => return Ok(ChunksEnd::Gone),
+                },
+            };
+            fh.set_len(self.job.size())?;
+            fh.sync_unordered()?;
+        } else {
+            drop(fh);
+        }
+        let Some(m) = fs.lstat(&self.job.tmp)? else { return Ok(ChunksEnd::Gone) };
+        // The disk it is on: a full flush covers the files synced on its own drive only.
+        let volume = if self.remaining.is_empty() { fs.volume_of(&self.job.tmp)? } else { 0 };
+        let remaining = std::mem::take(&mut self.remaining);
+        Ok(ChunksEnd::Fetched(Chunks { version: self.job.version.clone(), tmp: stamp_meta(&m), remaining, local: self.job.local.clone(), synced: 0, volume }))
+    }
+}
+
+/// Builds `jobs`' files (each its own path) in their temp files (SPEC §7G.2) with the folder's core let go. Each
+/// file's local part is its own ([`build_local`]); then the chunks still missing of all of them are asked of peers
+/// together, in windows of at most `window` bytes, file after file, so many small files cost one pipelined stream of
+/// requests and not a round trip each. Every chunk is checked and written to its own file as it comes (a host shows how
+/// far a fetch is, and `report` hears how much of each is here), and each file is finished as soon as its last chunk is
+/// in: `report` told it is whole, then
+/// cut to its length and handed to the drive. Blocking, and holding nothing of the folder's. `stop` is asked between
+/// windows; `fetched` counts the bytes that came from peers.
+///
+/// Each file ends alone, one end per job (in the order of `jobs`): a chunk that does not check or a write that fails
+/// fails that file only (its chunks not asked yet are not asked); a chunk not there now (a device away) leaves that
+/// file's chunk to come and nothing else; a temp file gone ends that file only. A disk error of one file is its own
+/// `Err`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_chunks_many(
+    fs: &dyn Fs,
+    source: &dyn ChunkSource,
+    index: &dyn crate::index::IndexStore,
+    jobs: Vec<ChunkJob>,
+    stop: &dyn Fn() -> bool,
+    window: u64,
+    fetched: &mut u64,
+    report: &dyn Report,
+) -> Vec<(String, io::Result<ChunksEnd>)> {
+    let mut builds: Vec<Build> = jobs
+        .into_iter()
+        .map(|mut job| {
+            let local = build_local(fs, index, &mut job);
+            let mut b = Build { job, inode: 0, missing: Vec::new(), left: 0, remaining: Vec::new(), failed: None, error: None, end: None, here: 0 };
+            match local {
+                Err(e) => b.end = Some(Err(e)),
+                Ok(None) => b.end = Some(Ok(ChunksEnd::Gone)),
+                // No device has it now: all of it to come later.
+                Ok(Some((missing, inode))) if b.job.holders.is_empty() => (b.inode, b.remaining) = (inode, missing),
+                Ok(Some((missing, inode))) => (b.inode, b.left, b.missing) = (inode, missing.len(), missing),
+            }
+            if b.end.is_none() {
+                // What the local part found, of all of it.
+                let to_come: u64 = b.missing.iter().chain(&b.remaining).map(|(_, c)| u64::from(c.len)).sum();
+                b.more(b.job.size().saturating_sub(to_come), report);
+            }
+            b
+        })
+        .collect();
+    // Those with nothing to ask for end now.
+    for b in builds.iter_mut().filter(|b| b.end.is_none() && b.left == 0) {
+        b.finish(fs, None, report);
+    }
+    // Every chunk to ask for, file after file: (its file, which of the file's missing chunks).
+    let asks: Vec<(usize, usize)> = builds.iter().enumerate().filter(|(_, b)| b.end.is_none()).flat_map(|(i, b)| (0..b.left).map(move |k| (i, k))).collect();
+    // The temp file written to now (answers come in order, so one file's open at a time).
+    let mut open: Option<(usize, Box<dyn crate::fs::FileHandle>)> = None;
+    let mut next = 0;
+    while next < asks.len() {
+        let stopped = stop();
+        // The next window: at least one chunk, at most `window` bytes; the chunks of a file that failed are not asked.
+        let mut win: Vec<(usize, usize)> = Vec::new();
         let mut bytes = 0u64;
-        while j < missing.len() && (j == i || bytes + u64::from(missing[j].1.len) <= window) {
-            bytes += u64::from(missing[j].1.len);
-            j += 1;
+        while next < asks.len() {
+            let (i, k) = asks[next];
+            let b = &mut builds[i];
+            if b.end.is_some() {
+                next += 1;
+                continue;
+            }
+            if stopped || b.failed.is_some() || b.error.is_some() {
+                b.give_up(k);
+                if b.left == 0 {
+                    // (Its handle closed first: its stamp is read after, and NTFS may move its time on close.)
+                    let fh = open.take_if(|(at, _)| *at == i).map(|(_, fh)| fh);
+                    b.finish(fs, fh, report);
+                }
+                next += 1;
+                continue;
+            }
+            let len = u64::from(b.missing[k].1.len);
+            if !win.is_empty() && bytes + len > window {
+                break;
+            }
+            bytes += len;
+            win.push((i, k));
+            next += 1;
         }
-        let win = &missing[i..j];
+        if win.is_empty() {
+            continue;
+        }
         let reqs: Vec<ChunkRequest> = win
             .iter()
-            .map(|(off, c)| ChunkRequest { path: job.path.clone(), offset: *off, len: c.len, hash: c.hash, holders: job.holders.clone() })
+            .map(|&(i, k)| {
+                let (b, (off, c)) = (&builds[i], builds[i].missing[k]);
+                ChunkRequest { path: b.job.path.clone(), offset: off, len: c.len, hash: c.hash, holders: b.job.holders.clone() }
+            })
             .collect();
-        source.fetch_each(&reqs, &mut |k, res| {
-            let (off, c) = &win[k];
-            if failed.is_some() {
-                remaining.push((*off, *c));
+        let mut answered = vec![false; win.len()];
+        source.fetch_each(&reqs, &mut |n, res| {
+            let Some(&(i, k)) = win.get(n) else { return };
+            if std::mem::replace(&mut answered[n], true) {
                 return;
             }
-            match res {
-                Ok(data) if data.len() == c.len as usize && crate::pull::hash(&data) == c.hash => match fh.write_at(*off, &data) {
-                    Ok(()) => *fetched += data.len() as u64,
-                    Err(e) => {
-                        remaining.push((*off, *c));
-                        failed = Some(e.to_string());
+            let b = &mut builds[i];
+            if b.end.is_some() {
+                return;
+            }
+            let (off, c) = b.missing[k];
+            if b.failed.is_some() || b.error.is_some() {
+                b.give_up(k);
+            } else {
+                match res {
+                    Ok(data) if data.len() == c.len as usize && crate::pull::hash(&data) == c.hash => {
+                        // Its temp file, open already or opened now: only the one the local part left (an open makes
+                        // a file that is not there, and its folder may be gone too). Gone or another file since (it
+                        // was removed, or removed and made again): it ends, and nothing of it is written.
+                        if open.as_ref().is_none_or(|(at, _)| *at != i) {
+                            open = None;
+                            match fs.lstat(&b.job.tmp) {
+                                Ok(Some(m)) if m.kind == FileKind::File && m.inode == b.inode => match fs.open_rw(&b.job.tmp) {
+                                    Ok(fh) => open = Some((i, fh)),
+                                    Err(e) if gone(&e) => b.gone(report),
+                                    Err(e) => b.error = Some(e),
+                                },
+                                Ok(_) => b.gone(report),
+                                Err(e) if gone(&e) => b.gone(report),
+                                Err(e) => b.error = Some(e),
+                            }
+                        }
+                        match &open {
+                            Some((at, fh)) if *at == i => match fh.write_at(off, &data) {
+                                Ok(()) => {
+                                    *fetched += data.len() as u64;
+                                    b.left -= 1;
+                                    b.more(data.len() as u64, report);
+                                }
+                                Err(e) => {
+                                    b.failed = Some(e.to_string());
+                                    b.give_up(k);
+                                }
+                            },
+                            _ => b.give_up(k),
+                        }
                     }
-                },
-                Ok(_) | Err(FetchError::Corrupt(_)) => {
-                    remaining.push((*off, *c));
-                    failed = Some("a device sent data that does not match its hash".into());
-                }
-                Err(FetchError::Unavailable) => remaining.push((*off, *c)),
-                Err(FetchError::Failed(why)) => {
-                    remaining.push((*off, *c));
-                    failed = Some(why);
+                    Ok(_) | Err(FetchError::Corrupt(_)) => {
+                        b.failed = Some("a device sent data that does not match its hash".into());
+                        b.give_up(k);
+                    }
+                    Err(FetchError::Unavailable) => b.give_up(k),
+                    Err(FetchError::Failed(why)) => {
+                        b.failed = Some(why);
+                        b.give_up(k);
+                    }
                 }
             }
+            if b.left == 0 && b.end.is_none() {
+                let fh = open.take_if(|(at, _)| *at == i).map(|(_, fh)| fh);
+                b.finish(fs, fh, report);
+            }
         });
-        i = j;
+        // A request the source never answered: to come later (never taken for written).
+        for (n, &(i, k)) in win.iter().enumerate() {
+            let b = &mut builds[i];
+            if !answered[n] && b.end.is_none() {
+                b.give_up(k);
+                if b.left == 0 {
+                    let fh = open.take_if(|(at, _)| *at == i).map(|(_, fh)| fh);
+                    b.finish(fs, fh, report);
+                }
+            }
+        }
     }
-    // What came is behind a barrier before the next round trusts it.
-    fh.sync_barrier()?;
-    drop(fh);
-    if let Some(why) = failed {
-        return Ok(ChunksEnd::Failed(why));
-    }
-    let Some(m) = fs.lstat(&job.tmp)? else { return Ok(ChunksEnd::Gone) };
-    Ok(ChunksEnd::Fetched(Chunks { version: job.version, tmp: stamp_meta(&m), remaining, local: job.local }))
+    drop(open);
+    builds
+        .into_iter()
+        .map(|mut b| {
+            // (Every file ends above; one that did not is as far as it came.)
+            if b.end.is_none() {
+                b.finish(fs, None, report);
+            }
+            (b.job.path.clone(), b.end.expect("ended"))
+        })
+        .collect()
+}
+
+/// Builds one `job`'s file in its temp file ([`build_chunks_many`], a batch of one): `whole` is called once every byte
+/// is here and checked.
+#[allow(clippy::too_many_arguments)]
+pub fn build_chunks(
+    fs: &dyn Fs,
+    source: &dyn ChunkSource,
+    index: &dyn crate::index::IndexStore,
+    job: ChunkJob,
+    stop: &dyn Fn() -> bool,
+    window: u64,
+    fetched: &mut u64,
+    whole: &dyn Fn(),
+) -> io::Result<ChunksEnd> {
+    let mut ends = build_chunks_many(fs, source, index, vec![job], stop, window, fetched, &OnWhole(whole));
+    ends.pop().expect("one job, one end").1
 }
 
 /// Runs a [`Job`] with the folder's core let go: a stream ([`stream_file`]) or a hashed file's build ([`build_chunks`],
 /// `index` a read-only view of the folder's index, peers asked in windows of `window` bytes).
-pub fn run_job(fs: &dyn Fs, source: &dyn ChunkSource, index: &dyn crate::index::IndexStore, job: Job, stop: &dyn Fn() -> bool, window: u64, fetched: &mut u64) -> io::Result<JobEnd> {
+/// `whole` is called once every byte is here and checked, before the job's last steps (its length, its flush): from
+/// then on its path counts as finished ([`Streams::whole`]).
+#[allow(clippy::too_many_arguments)]
+pub fn run_job(
+    fs: &dyn Fs,
+    source: &dyn ChunkSource,
+    index: &dyn crate::index::IndexStore,
+    job: Job,
+    stop: &dyn Fn() -> bool,
+    window: u64,
+    fetched: &mut u64,
+    whole: &dyn Fn(),
+) -> io::Result<JobEnd> {
     Ok(match job {
-        Job::Stream(j) => JobEnd::Stream(stream_file(fs, source, *j, stop, fetched)?),
-        Job::Chunks(j) => JobEnd::Chunks(build_chunks(fs, source, index, *j, stop, window, fetched)?),
+        Job::Stream(j) => JobEnd::Stream(stream_file(fs, source, *j, stop, fetched, &OnWhole(whole))?),
+        Job::Chunks(j) => JobEnd::Chunks(build_chunks(fs, source, index, *j, stop, window, fetched, whole)?),
     })
+}
+
+/// Runs `jobs` (one per path) with the folder's core let go, as [`run_job`] does each: the streams one after another,
+/// the hashed files' builds together ([`build_chunks_many`]: their chunks asked of peers in one stream of requests).
+/// One end per job, each its own (a disk error of one is its `Err` alone); `report` hears how far each file is, and
+/// when every byte of one is here and checked.
+#[allow(clippy::too_many_arguments)]
+pub fn run_jobs(
+    fs: &dyn Fs,
+    source: &dyn ChunkSource,
+    index: &dyn crate::index::IndexStore,
+    jobs: Vec<Job>,
+    stop: &dyn Fn() -> bool,
+    window: u64,
+    fetched: &mut u64,
+    report: &dyn Report,
+) -> Vec<(String, io::Result<JobEnd>)> {
+    let mut ends = Vec::with_capacity(jobs.len());
+    let mut builds = Vec::new();
+    for job in jobs {
+        match job {
+            Job::Stream(j) => {
+                let path = j.path.clone();
+                let end = stream_file(fs, source, *j, stop, fetched, report).map(JobEnd::Stream);
+                ends.push((path, end));
+            }
+            Job::Chunks(j) => builds.push(*j),
+        }
+    }
+    if !builds.is_empty() {
+        let built = build_chunks_many(fs, source, index, builds, stop, window, fetched, report);
+        ends.extend(built.into_iter().map(|(p, e)| (p, e.map(JobEnd::Chunks))));
+    }
+    ends
 }
 
 /// Locks the jobs' state ([`Streams`]), poisoned or not (it holds no invariant a panic could break halfway).
@@ -477,7 +825,79 @@ impl Streams {
     /// whole, or a build with no chunk left to come, also while the round that took it places it. Its bytes are all
     /// here; until that round commits, its record still says it is not.
     pub fn finished(&self, path: &str) -> bool {
-        self.prepared.contains_key(path) || self.placing.contains(path) || self.chunks.get(path).is_some_and(|c| c.remaining.is_empty())
+        self.whole.contains(path)
+            || self.prepared.contains_key(path)
+            || self.placing.contains(path)
+            || self.chunks.get(path).is_some_and(|c| c.remaining.is_empty())
+    }
+
+    /// Every byte of the running job for `path` is here ([`run_job`]'s `whole`): finished until its end is handed in
+    /// ([`Self::job_ended`], which takes the mark off as it hands the file over, so the path never stops counting).
+    pub fn whole(&mut self, path: &str) {
+        self.whole.insert(path.to_string());
+    }
+
+    /// The temp file of `path` holds `bytes` of `version` now (a running job's [`Report::here`]); not counted for a
+    /// version found no longer wanted meanwhile ([`Self::keep_here`]).
+    pub fn here(&mut self, path: &str, version: &Version, bytes: u64) {
+        if self.unwanted.get(path) == Some(version) {
+            return;
+        }
+        let before = self.here.insert(path.to_string(), (version.clone(), bytes)).map_or(0, |(_, b)| b);
+        self.here_total = self.here_total.saturating_sub(before) + bytes;
+    }
+
+    /// Nothing of `path` counts as here any more.
+    fn forget_here(&mut self, path: &str) {
+        if let Some((_, b)) = self.here.remove(path) {
+            self.here_total = self.here_total.saturating_sub(b);
+        }
+    }
+
+    /// The bytes of the wanted versions' downloads here already, not placed yet ([`Self::here`]): a folder's time left
+    /// is the bytes it needs less these. Exact whatever happened to the bytes that came (a stream that started again
+    /// from its first byte, a temp file gone, a version that came for nothing): only what is in the temp files of the
+    /// versions still wanted counts, once [`Self::keep_here`] ran with the need of now.
+    pub fn here_total(&self) -> u64 {
+        self.here_total
+    }
+
+    /// Keeps counting only the versions `wanted` (at the path, now): a file placed, or a version another replaced,
+    /// no longer counts. One whose job still runs is not counted again until that job ends. Run it whenever the
+    /// bytes needed are worked out (they count each file until it is placed).
+    pub fn keep_here(&mut self, wanted: impl Fn(&str, &Version) -> bool) {
+        let gone: Vec<(String, Version)> = self.here.iter().filter(|(p, (v, _))| !wanted(p, v)).map(|(p, (v, _))| (p.clone(), v.clone())).collect();
+        for (p, v) in gone {
+            self.forget_here(&p);
+            if self.running.contains_key(&p) {
+                self.unwanted.insert(p, v);
+            }
+        }
+    }
+
+    /// The round that took [`Self::placing`] to place is over: those it placed (their version not wanted any more, as
+    /// `wanted` says now) no longer count as here ([`Self::here_total`]), in time with the bytes needed, which they left
+    /// too. Costs what the round placed, not every download here ([`Self::keep_here`] still runs when a pull settles).
+    pub(crate) fn placed(&mut self, wanted: impl Fn(&str, &Version) -> bool) {
+        for p in std::mem::take(&mut self.placing) {
+            if self.here.get(&p).is_some_and(|(v, _)| !wanted(&p, v)) {
+                self.forget_here(&p);
+            }
+        }
+    }
+
+    /// The paths a placing round looks at ([`crate::pull::Puller::place`]): every download that came to its end and
+    /// waits to be placed ([`Self::finished`], less those still running), every failure not said yet, and the paths
+    /// whose job ended since a round last looked at them (a temp file gone: the round notes the job again). What a
+    /// round does not place stays finished, and a path whose job ended stays among them until a round took its step
+    /// (or a full round read every need), so the next call has it again; the running ones come once their job ends.
+    pub fn ready(&mut self) -> Vec<String> {
+        let mut out = self.ended.clone();
+        out.extend(self.prepared.keys().cloned());
+        out.extend(self.chunks.iter().filter(|(_, c)| c.remaining.is_empty()).map(|(p, _)| p.clone()));
+        out.extend(self.failed.keys().cloned());
+        out.retain(|p| !self.running.contains_key(p) && !self.whole.contains(p));
+        out.into_iter().collect()
     }
 
     /// Some download waits to be placed ([`Self::finished`]).
@@ -490,6 +910,22 @@ impl Streams {
     /// goes on from there; failed, the next round says why. A fetch of chunks: the next round asks for what is still
     /// missing, or places the file; failed, it says why. Needs no core: a round never holds up a job's end.
     pub fn job_ended(&mut self, path: &str, end: JobEnd, now_ns: i64) {
+        self.whole.remove(path);
+        // What its temp file holds still counts (its job said how much); an end that keeps nothing, nothing.
+        let kept = matches!(&end, JobEnd::Stream(StreamEnd::Done(_) | StreamEnd::Waiting(Some(_))) | JobEnd::Chunks(ChunksEnd::Fetched(_)));
+        if !kept {
+            self.forget_here(path);
+        }
+        self.unwanted.remove(path);
+        // Anything but a stream cut off or a build still missing chunks (those wait for the pull's own retry).
+        let settled = match &end {
+            JobEnd::Stream(e) => !matches!(e, StreamEnd::Waiting(_)),
+            JobEnd::Chunks(ChunksEnd::Fetched(c)) => c.remaining.is_empty(),
+            JobEnd::Chunks(_) => true,
+        };
+        if settled {
+            self.ended.insert(path.to_string());
+        }
         let version = self.running.get(path).map(|(v, _)| v.clone());
         self.cancelled(path);
         let failed = |why: String| version.clone().map(|v| (path.to_string(), (v, why)));
@@ -511,7 +947,11 @@ impl Streams {
                 }
             }
             JobEnd::Chunks(end) => match end {
-                ChunksEnd::Fetched(c) => {
+                ChunksEnd::Fetched(mut c) => {
+                    if c.remaining.is_empty() {
+                        self.synced += 1;
+                        c.synced = self.synced;
+                    }
                     self.chunks.insert(path.to_string(), c);
                 }
                 ChunksEnd::Failed(why) => {
@@ -539,6 +979,7 @@ impl Streams {
 
     /// A job for `path` of `version` is taken: until it ends, a round leaves the path alone.
     pub(crate) fn taken(&mut self, path: &str, version: &Version) {
+        self.unwanted.remove(path);
         let e = self.running.entry(path.to_string()).or_insert((version.clone(), 0));
         e.0 = version.clone();
         e.1 += 1;
@@ -581,7 +1022,7 @@ pub enum StreamEnd {
 /// against its hash as its bytes arrive, written as it comes (a host shows how far it is). Blocking, and holding
 /// nothing of the folder's: run it with the folder's core let go. `stop` is asked before each piece (the folder stops);
 /// `fetched` counts the bytes that came.
-pub fn stream_file(fs: &dyn Fs, source: &dyn ChunkSource, job: StreamJob, stop: &dyn Fn() -> bool, fetched: &mut u64) -> io::Result<StreamEnd> {
+pub fn stream_file(fs: &dyn Fs, source: &dyn ChunkSource, job: StreamJob, stop: &dyn Fn() -> bool, fetched: &mut u64, report: &dyn Report) -> io::Result<StreamEnd> {
     let want = &job.want.info;
     let tmp = crate::pull::stream_temp_path(&job.path);
     let resumed = job.resume.filter(|r| r.version == want.version);
@@ -597,6 +1038,8 @@ pub fn stream_file(fs: &dyn Fs, source: &dyn ChunkSource, job: StreamJob, stop: 
         }
     };
     let keep = |check: StreamCheck| (check.fed() > 0).then(|| Resume { version: want.version.clone(), check });
+    // (How far it is, from where an earlier stream stopped.)
+    report.here(&job.path, &want.version, check.fed());
     let mut sig: Option<[u8; 64]> = None;
     let mut restarted = false;
     while check.fed() < want.size {
@@ -624,6 +1067,8 @@ pub fn stream_file(fs: &dyn Fs, source: &dyn ChunkSource, job: StreamJob, stop: 
                 restarted = true;
                 fh.set_len(0)?;
                 check = StreamCheck::new();
+                // What came is thrown away: none of it is here now.
+                report.here(&job.path, &want.version, 0);
                 continue;
             }
             Err(StreamFail::Restart) => return Ok(StreamEnd::Waiting(None)),
@@ -638,6 +1083,7 @@ pub fn stream_file(fs: &dyn Fs, source: &dyn ChunkSource, job: StreamJob, stop: 
         }
         fh.write_at(off, &got.data)?;
         *fetched += got.data.len() as u64;
+        report.here(&job.path, &want.version, check.fed());
         if got.sig.is_some() {
             sig = got.sig;
             break;
@@ -646,6 +1092,8 @@ pub fn stream_file(fs: &dyn Fs, source: &dyn ChunkSource, job: StreamJob, stop: 
     let (Some(sig), Some(chunks)) = (sig, check.finish(want.size)) else {
         return Ok(StreamEnd::Failed("the device that has it ended the file without its signature".into()));
     };
+    // (Finished from now on: see [`build_chunks`].)
+    report.whole(&job.path);
     fh.set_len(want.size)?;
     fh.sync_barrier()?;
     drop(fh);

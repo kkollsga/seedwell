@@ -98,6 +98,9 @@ pub struct ScanReport {
     pub changed: u64,
     /// Tombstones recorded.
     pub deleted: u64,
+    /// Paths found gone and not recorded: they wait for the folder to decide over all the deletes found
+    /// ([`crate::guard`], [`crate::folder::FolderCore::settle_deletes`]), which records them or holds them for the user.
+    pub gone: u64,
     /// Bytes read for hashing.
     pub hashed_bytes: u64,
     /// Files read for hashing (each counted once, also when it changed while it was read).
@@ -106,9 +109,15 @@ pub struct ScanReport {
     pub unhashed: u64,
     /// Files that changed while being hashed: scan them again later.
     pub busy: Vec<String>,
+    /// Files this scan found at a path that had none (or a delete): their size, time and first chunk, for the folder to
+    /// tell a rename from a delete ([`crate::folder::FolderCore::settle_deletes`]).
+    pub arrived: Vec<Arrival>,
     /// Paths that are not synced, and why.
     pub issues: Vec<Issue>,
 }
+
+/// A file a scan found new: its size, modification time and first chunk's hash (`None`: no content read, or empty).
+pub type Arrival = (u64, i64, Option<[u8; 32]>);
 
 /// Why a scan did not run.
 #[derive(Debug)]
@@ -163,6 +172,10 @@ pub struct Scanner<'a> {
     /// where the record is online only. Otherwise content found at an online-only path that is not the record's goes
     /// to the archive and never becomes a version (in an on-demand folder edits come from the host only).
     pub host_write: bool,
+    /// A path found gone is not recorded as a delete but collected ([`ScanJob::take_gone`]), for the folder to decide
+    /// over all the deletes found (the mass-delete guard, [`crate::guard`]). Only where this device signs: a read-only
+    /// device's local delete is a local change, never announced, and is recorded at once.
+    pub defer_deletes: bool,
 }
 
 impl Scanner<'_> {
@@ -309,6 +322,8 @@ pub struct ScanJob {
     listed: (u64, u64),
     /// Big files found changed and not recorded yet (deferred, being hashed, or hashed), and their bytes.
     pending: (u64, u64),
+    /// Pass 2: the paths found gone, not recorded ([`Scanner::defer_deletes`]).
+    gone: Vec<String>,
 }
 
 /// What a scan is doing (SPEC §7G.2: the folder's status says it, never a bare spinner).
@@ -360,6 +375,7 @@ impl ScanJob {
             hashed: Vec::new(),
             listed: (0, 0),
             pending: (0, 0),
+            gone: Vec::new(),
         }
     }
 
@@ -396,6 +412,17 @@ impl ScanJob {
     /// What it scans (`""`: the whole folder).
     pub fn scope(&self) -> &str {
         &self.scope
+    }
+
+    /// The new files found so far ([`ScanReport::arrived`]), taken.
+    pub fn take_arrived(&mut self) -> Vec<Arrival> {
+        std::mem::take(&mut self.report.arrived)
+    }
+
+    /// The paths found gone so far and not recorded ([`Scanner::defer_deletes`]): the caller decides over them
+    /// ([`Scanner::record_gone`]).
+    pub fn take_gone(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.gone)
     }
 
     /// What the scan did so far.
@@ -457,12 +484,104 @@ impl HashTask {
 impl Scanner<'_> {
     /// Scans `scope` (a wire path, `""` = the whole folder) into `store`.
     pub fn scan(&self, store: &mut dyn IndexStore, scope: &str) -> Result<ScanReport, ScanError> {
+        Ok(self.scan_job(store, scope)?.into_report())
+    }
+
+    /// [`Self::scan`], handing back the finished job (with what it found gone: [`ScanJob::take_gone`]).
+    pub fn scan_job(&self, store: &mut dyn IndexStore, scope: &str) -> Result<ScanJob, ScanError> {
         let mut job = ScanJob::new(scope);
         while !self.step(store, &mut job)? {
             let tasks = job.take_to_hash();
             job.hashed(tasks.iter().map(|t| t.run(self.fs)).collect());
         }
-        Ok(job.into_report())
+        Ok(job)
+    }
+
+    /// Records as deletes those of `paths` that are still gone (a record that says the path is here, nothing there on
+    /// disk, not ignored): what scans found and the folder decided to let go ([`Self::defer_deletes`]). A path back on
+    /// disk, or whose record changed meanwhile (another device's delete taken), is left alone. Committed every
+    /// [`Self::batch_size`]; returns how many were recorded, and how many of those were files. Nothing without the
+    /// folder marker.
+    pub fn record_gone(&self, store: &mut dyn IndexStore, paths: &[String]) -> Result<(u64, u64), ScanError> {
+        let (mut recorded, mut files) = (0, 0);
+        let mut listing = None;
+        for chunk in paths.chunks(self.batch_size.max(1)) {
+            // Looked at before every batch, as a scan step does: a disk unmounted meanwhile must not read as deletes.
+            match self.fs.lstat(STATE_DIR)? {
+                Some(m) if m.kind == FileKind::Dir => {}
+                _ => return Err(ScanError::FolderMissing),
+            }
+            let mut batch = Batch::new(&*store, self.me)?;
+            for p in chunk {
+                let Some(rec) = batch.local(p)? else { continue };
+                if self.still_gone(p, &rec, &mut listing) {
+                    files += u64::from(rec.file.info.kind == FileKind::File);
+                    self.record_delete(&mut batch, rec);
+                    recorded += 1;
+                }
+            }
+            let ops = batch.finish()?;
+            store.apply(ops)?;
+        }
+        Ok((recorded, files))
+    }
+
+    /// *Restore Files* for those of `paths` that are still gone ([`Self::record_gone`]'s rule): this device's record
+    /// becomes one of a version it wants and does not hold (online only and asked for, as in an on-demand folder:
+    /// announced as not served from here), so it needs the path again and fetches the current version from the devices
+    /// that have it. One that no other device has a version of can come from nowhere: it is recorded as deleted
+    /// instead. Returns how many paths changed, how many files are fetched again, and how many files only this device
+    /// had (recorded deleted).
+    pub fn restore_gone(&self, store: &mut dyn IndexStore, paths: &[String]) -> Result<(u64, u64, u64), ScanError> {
+        let (mut changed, mut restored, mut only_here) = (0, 0, 0);
+        let mut listing = None;
+        for chunk in paths.chunks(self.batch_size.max(1)) {
+            match self.fs.lstat(STATE_DIR)? {
+                Some(m) if m.kind == FileKind::Dir => {}
+                _ => return Err(ScanError::FolderMissing),
+            }
+            let mut batch = Batch::new(&*store, self.me)?;
+            for p in chunk {
+                let Some(rec) = batch.local(p)? else { continue };
+                if !self.still_gone(p, &rec, &mut listing) {
+                    continue;
+                }
+                changed += 1;
+                let file = rec.file.info.kind == FileKind::File;
+                // Wanted and not here, as an online-only file asked for is (SPEC §7G.11): it needs the current version
+                // whatever its own says, and is announced as not served from here, so no device waits for this one's
+                // copy (forgetting the record would leave the others counting the version it last announced).
+                batch.put_local(LocalRecord { invalid: true, stamp: None, tier: None, dataless: true, want: true, ..rec.clone() });
+                if batch.need_after(p)?.is_some_and(|n| !n.file.info.deleted && n.need != Need::Nothing) {
+                    restored += u64::from(file);
+                } else {
+                    only_here += u64::from(file);
+                    self.record_delete(&mut batch, rec);
+                }
+            }
+            let ops = batch.finish()?;
+            store.apply(ops)?;
+        }
+        Ok((changed, restored, only_here))
+    }
+
+    /// Is `p`, recorded as `rec`, gone from disk as a delete would record it: the record says the path is here (not
+    /// recorded gone already, not online only), the path is not ignored, and the disk has nothing there (a path that
+    /// cannot be read now is never gone). `listing` caches a directory read on a case-insensitive disk.
+    fn still_gone(&self, p: &str, rec: &LocalRecord, listing: &mut Option<(String, Vec<String>)>) -> bool {
+        // A read-only device's local delete keeps the received version (invalid, no stamp): already recorded, so not
+        // recorded again (a new sequence on every scan, forever). Its local file over a received delete (invalid,
+        // stamped) is a change that can go, though.
+        let recorded = rec.dataless || if rec.invalid { rec.stamp.is_none() } else { rec.file.info.deleted };
+        if recorded || self.ignore.is_ignored(p, rec.file.info.kind == FileKind::Dir) {
+            return false;
+        }
+        // Still there (pass 1 handled it), or not readable now: never a delete.
+        match self.fs.lstat(p) {
+            Ok(None) => true,
+            Ok(Some(_)) if self.case_insensitive => !self.listed(p, listing),
+            _ => false,
+        }
     }
 
     /// One step of `job`: true when the scan is done. Every step commits what it recorded.
@@ -496,30 +615,24 @@ impl Scanner<'_> {
         let mut listing = None;
         for p in &page {
             job.after = Some(p.clone());
-            if let Some(rec) = batch.local(p)? {
-                // A read-only device's local delete keeps the received version (invalid, no stamp):
-                // already recorded, so not recorded again (a new sequence on every scan, forever). Its
-                // local file over a received delete (invalid, stamped) is a change that can go, though.
-                let recorded = rec.dataless || if rec.invalid { rec.stamp.is_none() } else { rec.file.info.deleted };
-                if !recorded && !self.ignore.is_ignored(p, rec.file.info.kind == FileKind::Dir) {
-                    // Still there (pass 1 handled it), or not readable now: never a delete.
-                    let gone = match self.fs.lstat(p) {
-                        Ok(None) => true,
-                        Ok(Some(_)) if self.case_insensitive => !self.listed(p, &mut listing),
-                        _ => false,
-                    };
-                    if let (true, Some(pinned)) = (gone, self.on_demand) {
-                        // Gone from the cache: the content is no longer here. A file becomes online only (one kept
-                        // on this device is fetched again); a directory or link holds no content and stays as it is
-                        // (the puller makes it again).
-                        if rec.file.info.kind == FileKind::File && !rec.file.info.deleted {
-                            let want = pinned(p);
-                            batch.put_local(LocalRecord { invalid: true, stamp: None, tier: None, dataless: true, want, ..rec });
-                        }
-                    } else if gone {
-                        self.record_delete(&mut batch, rec);
-                        job.report.deleted += 1;
+            if let Some(rec) = batch.local(p)?
+                && self.still_gone(p, &rec, &mut listing)
+            {
+                if let Some(pinned) = self.on_demand {
+                    // Gone from the cache: the content is no longer here. A file becomes online only (one kept
+                    // on this device is fetched again); a directory or link holds no content and stays as it is
+                    // (the puller makes it again).
+                    if rec.file.info.kind == FileKind::File && !rec.file.info.deleted {
+                        let want = pinned(p);
+                        batch.put_local(LocalRecord { invalid: true, stamp: None, tier: None, dataless: true, want, ..rec });
                     }
+                } else if self.defer_deletes && self.signer.is_some() {
+                    // Not recorded: the folder decides over every delete found (the mass-delete guard).
+                    job.gone.push(p.clone());
+                    job.report.gone += 1;
+                } else {
+                    self.record_delete(&mut batch, rec);
+                    job.report.deleted += 1;
                 }
             }
             if out_of_time() {
@@ -932,6 +1045,9 @@ impl Scanner<'_> {
             return Ok(None);
         }
 
+        if info.kind == FileKind::File && base.is_none_or(|b| b.deleted) {
+            report.arrived.push((info.size, info.mtime_ns, info.chunks.first().map(|c| c.hash)));
+        }
         match self.signer {
             Some(signer) => {
                 info.version = base.map_or_else(Version::new, |b| b.version.clone()).bump(self.me, self.now_s);

@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Testing
 @testable import SeedwellApp
@@ -131,9 +132,36 @@ struct HangWatchdogTests {
             t += 0.45
         }
         #expect(said.contains { if case .stutter = $0 { true } else { false } }, "a stutter between captures went unsaid: \(said)")
-        // A capture as long as a stall is still a stall (the single-stall rule leaves nothing out).
+    }
+
+    /// The failure this targets: **a QA run failing as a hang while the app does nothing wrong**: one capture of a QA
+    /// shot took 2.3 s on a loaded Mac (2026-12-02, the Rules and Folder Sync pages alike) and the watchdog, which
+    /// counted a capture whole, ended the run. A capture's first `captureExcused` seconds are not the app's, neither
+    /// toward the run's limit nor as a stall; the app holding the main thread around a capture is, and so is a capture
+    /// that runs past its allowance (a capture that hangs still fails the run).
+    @Test func aCaptureUnderLoadIsNoHangButTheAppAroundItOrAHungCaptureIs() {
+        // A 2.5 s capture: past the 2 s limit, all of it excused.
+        var d = HangDetector(report: 1.0, fail: 2.0, captureExcused: 4)
+        #expect(d.turn(now: 0) == .ping)
+        let capture = [(from: 0.05, to: 2.55)]
+        #expect(d.turn(now: 2.5, excused: capture) == .wait, "the capture failed the run")
+        #expect(d.beat(now: 2.55, excused: capture) == nil, "the capture was said as a stall")
+        // The same 2.5 s held by the app: the run fails, and the stall is said.
+        #expect(d.turn(now: 10) == .ping)
+        #expect(d.turn(now: 12.25) == .fail(ms: 2250))
+        #expect(d.beat(now: 12.5) == .stall(ms: 2500))
+        // The app holds the main thread 1.25 s before a 0.5 s capture and 1 s after it: 2.25 s are the app's.
         #expect(d.turn(now: 20) == .ping)
-        #expect(d.beat(now: 21.5, excused: own + [(19.9, 21.5)]) == .stall(ms: 1500))
+        let short = [(from: 21.25, to: 21.75)]
+        #expect(d.turn(now: 22.25, excused: short) == .wait, "1.75 s of the app's: under the limit")
+        #expect(d.turn(now: 22.75, excused: short) == .fail(ms: 2250))
+        #expect(d.beat(now: 22.75, excused: short) == .stall(ms: 2250))
+        // A capture that hangs: its first 4 s are excused, the rest counts, and the run fails 2 s after that.
+        #expect(d.turn(now: 30) == .ping)
+        let hung = [(from: 30.0, to: 37.0)]
+        #expect(d.turn(now: 35.75, excused: hung) == .wait)
+        #expect(d.turn(now: 36.0, excused: hung) == .fail(ms: 2000))
+        #expect(d.beat(now: 37.0, excused: hung) == .stall(ms: 3000))
     }
 
     @Test func aTestRunFailsOnceAStallReachesItsLimit() {
@@ -150,7 +178,7 @@ struct HangWatchdogTests {
     @Test func aHeldQueueIsReportedWithTheLastAction() async throws {
         let q = DispatchQueue(label: "watched")
         let seen = Seen()
-        let wd = HangWatchdog(policy: UiWatchdog(pingMs: 20, reportMs: 150, failMs: 400, stutterWindowMs: 3_000, stutterBusyPct: 60), failing: false, queue: q,
+        let wd = HangWatchdog(policy: UiWatchdog(pingMs: 20, reportMs: 150, failMs: 400, stutterWindowMs: 3_000, stutterBusyPct: 60, captureExcusedMs: 4_000), failing: false, queue: q,
                               lastAction: { seen.action }, onLate: { late, action in if case .stall(let ms) = late { seen.add(ms, action) } })
         wd.start()
         defer { wd.stop() }
@@ -174,7 +202,7 @@ struct HangWatchdogTests {
     @Test func aTestRunThatHangsFailsWhileItHangs() async throws {
         let q = DispatchQueue(label: "watched")
         let failed = Seen()
-        let wd = HangWatchdog(policy: UiWatchdog(pingMs: 20, reportMs: 100, failMs: 250, stutterWindowMs: 3_000, stutterBusyPct: 60), failing: true, queue: q,
+        let wd = HangWatchdog(policy: UiWatchdog(pingMs: 20, reportMs: 100, failMs: 250, stutterWindowMs: 3_000, stutterBusyPct: 60, captureExcusedMs: 4_000), failing: true, queue: q,
                               lastAction: { failed.action }, onLate: { _, _ in }, onFail: { late, action in if case .stall(let ms) = late { failed.add(ms, action) } })
         wd.start()
         defer { wd.stop() }
@@ -202,7 +230,7 @@ struct HangWatchdogTests {
         let q = DispatchQueue(label: "watched")
         let seen = Seen()
         let failed = Seen()
-        let wd = HangWatchdog(policy: UiWatchdog(pingMs: 20, reportMs: 1_000, failMs: 2_000, stutterWindowMs: 1_000, stutterBusyPct: 60),
+        let wd = HangWatchdog(policy: UiWatchdog(pingMs: 20, reportMs: 1_000, failMs: 2_000, stutterWindowMs: 1_000, stutterBusyPct: 60, captureExcusedMs: 4_000),
                               failing: true, queue: q, lastAction: { seen.action },
                               onLate: { late, action in if case .stall(let ms) = late { seen.add(ms, action) } },
                               onFail: { late, action in if case .stutter = late { failed.add(Self.ms(late), action) } })
@@ -236,7 +264,7 @@ struct HangWatchdogTests {
         let seen = Seen()
         let failed = Seen()
         let captures = RendererCaptures()
-        let wd = HangWatchdog(policy: UiWatchdog(pingMs: 20, reportMs: 1_000, failMs: 2_000, stutterWindowMs: 1_000, stutterBusyPct: 60),
+        let wd = HangWatchdog(policy: UiWatchdog(pingMs: 20, reportMs: 1_000, failMs: 2_000, stutterWindowMs: 1_000, stutterBusyPct: 60, captureExcusedMs: 4_000),
                               failing: true, queue: q, captures: captures, lastAction: { seen.action },
                               onLate: { _, _ in }, onFail: { late, action in failed.add(Self.ms(late), action) })
         wd.start()
@@ -260,6 +288,68 @@ struct HangWatchdogTests {
         }
         let f = failed.all
         #expect(f.count >= 1 && f.first?.action == "test: stutter between captures", "\(f)")
+    }
+
+    /// The real watchdog in a QA run (its thread, its pings), with captures marked as `SnapshotWindow.settled` marks
+    /// them, on a queue standing in for a loaded main thread: a capture longer than the run's limit does not fail the
+    /// run, the same hold by other work does, and a capture that runs past its allowance does too, while it hangs. The
+    /// failure this targets: a QA shot under load ending the run as a hang (2026-12-02), or the allowance swallowing a
+    /// real hang along with it.
+    @Test func aQARunIsNotFailedByASlowCaptureButIsByTheAppOrAHungCapture() async throws {
+        let q = DispatchQueue(label: "watched")
+        let failed = Seen()
+        let captures = RendererCaptures()
+        let wd = HangWatchdog(policy: UiWatchdog(pingMs: 20, reportMs: 100, failMs: 250, stutterWindowMs: 3_000, stutterBusyPct: 90,
+                                                 captureExcusedMs: 800),
+                              failing: true, queue: q, captures: captures, lastAction: { failed.action },
+                              onLate: { _, _ in }, onFail: { late, action in failed.add(Self.ms(late), action) })
+        wd.start()
+        defer { wd.stop() }
+        /// Holds the queue for `seconds`, as a capture or not, marked `action`; waits until it has ended or the run
+        /// failed (the watch thread, at utility priority, may wake late).
+        func hold(_ seconds: Double, capture: Bool, action: String) async throws {
+            let done = Seen()
+            q.async {
+                failed.mark(action)
+                if capture { captures.capture { Thread.sleep(forTimeInterval: seconds) } } else { Thread.sleep(forTimeInterval: seconds) }
+                failed.mark("released")
+                done.add(0, "")
+            }
+            let start = ContinuousClock.now
+            while done.all.isEmpty, ContinuousClock.now - start < .seconds(seconds + 5) {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            // A beat after it, so the next hold starts from a fresh ping.
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        try await hold(0.6, capture: true, action: "test: slow capture")
+        #expect(failed.all.isEmpty, "a capture under its allowance failed the run: \(failed.all)")
+        try await hold(0.6, capture: false, action: "test: the app holds the main thread")
+        #expect(failed.all.first?.action == "test: the app holds the main thread", "the app's hold went unseen: \(failed.all)")
+        let before = failed.all.count
+        try await hold(2.0, capture: true, action: "test: hung capture")
+        let hung = failed.all.dropFirst(before)
+        #expect(hung.first?.action == "test: hung capture", "a hung capture went unseen, or was seen only once it ended: \(hung)")
+    }
+
+    /// The failure this targets: **a QA shot's PNG encoding and write counted as the app's time**: they run on the main
+    /// thread after the drawing (a 2360x1640 picture, up to a second under load), and a stall of 1.8 s with the
+    /// drawings excused was still blamed on the app during a shot on 2026-12-02. Saving a shot is one of the renderer's
+    /// captures, covering the encoding and the write (QA's shots and the snapshot renderer's windows alike).
+    @Test @MainActor func savingAShotIsTheRenderersWorkNotTheApps() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("seedwell-qa-shot-save-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let rep = try #require(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 64, pixelsHigh: 32, bitsPerSample: 8,
+                                                samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+                                                bytesPerRow: 0, bitsPerPixel: 0))
+        let captures = RendererCaptures()
+        let url = dir.appendingPathComponent("shot.png")
+        let before = CFAbsoluteTimeGetCurrent()
+        #expect(SnapshotWindow.save(rep, to: url, captures: captures) == nil)
+        let after = CFAbsoluteTimeGetCurrent()
+        #expect(FileManager.default.fileExists(atPath: url.path))
+        let spans = captures.spans(since: before - 1, now: after)
+        #expect(spans.count == 1 && spans[0].from >= before && spans[0].to <= after, "\(spans)")
     }
 
     /// A late beat's length as `Seen` keeps it: a stall's, or a stutter's time held up.

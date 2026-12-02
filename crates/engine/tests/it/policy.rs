@@ -357,3 +357,25 @@ async fn a_torrent_stopped_at_its_goal_shares_again_when_it_launches_with_a_rule
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(m.state(&b.id).await, Some(TorrentState::Paused), "a raised goal leaves it stopped");
 }
+
+/// Run on Existing hands back only what its entry sets (SPEC §7.6). Failure: handing back the goal also dropped the
+/// priority the user set by hand (or the other way round): a group or rule that sets only a goal took the user's
+/// priority away too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn following_the_rules_drops_only_the_value_named() {
+    let t = standard_torrent(0, None, false, 311);
+    let mut fast = rule("fast");
+    fast.priority = Some(SPrio::Low);
+    fast.goal = Some(SeedingGoal::Ratio { ratio: 2.0 });
+    let n = crossseed(&t, policy(vec![fast], vec![]), AddOptions { rule: Some("fast".into()), ..AddOptions::default() }, false).await;
+    n.h.set_priority(&[t.id], Priority::High);
+    n.h.set_seed_goal(&[t.id], SeedGoal::ratio(9.0));
+    wait_for("set by hand", 10, || async { n.row(&t.id).await.filter(|r| r.priority_user && r.seed_goal_user) }).await;
+    n.h.follow_rules(&[t.id], true, false);
+    let r = wait_for("the goal handed back", 10, || async { n.row(&t.id).await.filter(|r| !r.seed_goal_user) }).await;
+    assert_eq!(r.seed_goal.ratio, Some(2.0), "the rule's goal");
+    assert!(r.priority_user && r.priority == Priority::High, "the user's priority stays");
+    n.h.follow_rules(&[t.id], false, true);
+    let r = wait_for("the priority handed back", 10, || async { n.row(&t.id).await.filter(|r| !r.priority_user) }).await;
+    assert_eq!(r.priority, Priority::Low, "the rule's priority");
+}

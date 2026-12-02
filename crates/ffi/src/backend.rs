@@ -14,6 +14,16 @@ pub struct AttrRow {
     pub profile: Option<String>,
     pub private: bool,
     pub category: Category,
+    /// The torrent's name (content groups match it).
+    pub name: String,
+    /// Its goal was set by hand (it does not follow its rule there).
+    pub goal_user: bool,
+    /// Its priority was set by hand.
+    pub priority_user: bool,
+    /// A rule forced on it by hand.
+    pub forced_rule: Option<String>,
+    /// Its file or folder now; empty when not known.
+    pub path: String,
 }
 
 /// What the notifier can do with a torrent that waits to start (SPEC 7A.7).
@@ -101,6 +111,9 @@ pub trait Backend: Send + Sync {
     fn move_torrents(&self, ids: &[String]) -> MoveResult;
     fn move_to(&self, ids: &[String], path: &std::path::Path) -> Result<MoveResult, CoreError>;
     fn cancel_moves(&self, ids: &[String]);
+    /// Hands the goal (`goal`) and/or the priority (`priority`) of these torrents back to their rules (a value set by
+    /// hand is dropped).
+    fn follow_rules(&self, ids: &[String], goal: bool, priority: bool);
     /// The chooser of a torrent (held, or running when `reopen`).
     fn choice(&self, id: &str, reopen: bool) -> Result<ChoiceInfo, CoreError>;
     /// Answers a chooser: one flag per torrent file index (`true` = download).
@@ -194,4 +207,8 @@ pub trait Backend: Send + Sync {
     /// Tests only: the engine's actor is busy for `d` (as a slow commit or a hung disk would make it).
     #[cfg(test)]
     fn test_stall_engine(&self, _d: std::time::Duration) {}
+
+    /// Tests only: the free space the engine sees at every destination (its test hook; no disk is filled).
+    #[cfg(test)]
+    fn test_free_space(&self, _free: Option<u64>) {}
 }

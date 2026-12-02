@@ -282,6 +282,49 @@ async fn a_download_waiting_for_its_record_is_coming_until_it_is_recorded() {
     }
 }
 
+/// The failure: every byte of a download is here, but its job has not ended yet (its last flush is slow under load, a
+/// virus scanner reads the new file), and a fetch waiting on it gives up with "not here yet": the device it came from
+/// sends nothing more, so it counts as stalled, or that device went away. The job says it is whole before its last
+/// flush, so the fetch answers coming until the file is placed and recorded, then here. (The timing pass at utility
+/// priority found this on `a_download_waiting_for_its_record_is_coming_until_it_is_recorded`.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_download_whose_job_has_not_ended_yet_is_coming() {
+    use seedwell_sync_net::service::FetchWait;
+    let film = noise(3_000_000, 9);
+    for maker_leaves in [false, true] {
+        let (a, b, _fa, _fb, id) = owner_and_member(&[("Film.mkv", film.clone())], false).await;
+        // The sessions are up, and a second with no byte further is a stall.
+        b.h.test_fetch_times(Duration::ZERO, Duration::from_secs(1));
+        // The job's end comes 3 s after its last byte.
+        b.h.test_job_hold(Duration::from_secs(3));
+        let end = Instant::now() + Duration::from_secs(60);
+        let (mut whole, mut left) = (0, false);
+        loop {
+            assert!(Instant::now() < end, "never here (the maker left: {maker_leaves})");
+            match b.h.od_fetch_wait(&id, "Film.mkv", Duration::from_millis(300)).await {
+                Ok(FetchWait::Here(got)) => {
+                    assert_eq!(std::fs::read(&got.path).unwrap(), film);
+                    break;
+                }
+                Ok(FetchWait::Coming { .. }) => {}
+                Err(e) => panic!("the fetch gave up while its job was ending: {e} (the maker left: {maker_leaves})"),
+            }
+            if b.h.test_jobs_held() > 0 {
+                whole += 1;
+                if maker_leaves && !left {
+                    a.h.shutdown().await;
+                    left = true;
+                }
+            }
+        }
+        assert!(whole >= 3, "asked only {whole} times while the job was ending");
+        if !left {
+            a.h.shutdown().await;
+        }
+        b.h.shutdown().await;
+    }
+}
+
 /// Calls the hosts' and the app's reads for `for_how_long`, as Finder, Explorer and the app call them, and fails if one
 /// takes a second or more (`owner_domain`: the owner has a domain, its copies freed). How many calls were made.
 async fn answers_at_once(a: &Device, b: &Device, id: &FolderId, owner_domain: bool, during: &str, for_how_long: Duration) -> usize {

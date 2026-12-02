@@ -1,11 +1,13 @@
 //! Integration tests of seedwell-sync-net (one binary; temp folders and loopback only).
 
+mod bench;
 mod bundle;
 mod chat;
 mod devices;
 mod direct;
 mod files;
 mod gone;
+mod hub_full;
 mod ignored;
 mod images;
 mod isolation;

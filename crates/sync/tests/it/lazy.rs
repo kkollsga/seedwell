@@ -11,13 +11,14 @@ use seedwell_sync::clock::Clock;
 use seedwell_sync::folder::{DeviceSigner, FolderConfig, FolderCore, RemoteIndex, Requested};
 use seedwell_sync::fs::{FileHandle, Fs, Listing, MemFs, Meta, read_all, write_all};
 use seedwell_sync::ignore::Ignore;
-use seedwell_sync::index::{LocalRecord, MemStore};
-use seedwell_sync::lazy::{ChunksEnd, JobEnd, Stream, StreamEnd, StreamError, run_job};
+use seedwell_sync::index::{IndexStore, LocalRecord, Meta as IndexMeta, MemStore, NeedRecord, Op, PeerState};
+use seedwell_sync::lazy::{ChunksEnd, JobEnd, Report, Stream, StreamEnd, StreamError, run_job, run_jobs};
 use seedwell_sync::pull::{ChunkRequest, ChunkSource, FetchError, PullReport, StreamAsk, StreamFail, StreamGot};
 use seedwell_sync::scan::Signer;
 use seedwell_sync_proto::device::DeviceKey;
 use seedwell_sync_proto::ids::ShortId;
-use seedwell_sync_proto::model::{FileInfo, SignedFile};
+use seedwell_sync_proto::model::{FileInfo, IndexEntry, SignedFile};
+use seedwell_sync_proto::sign::Writer;
 
 use crate::flow::{Key, learn_writers};
 
@@ -35,6 +36,12 @@ struct Counted {
     read: Arc<AtomicU64>,
     /// Runs once a copy is made (a save to the source during the copy: what it does to both).
     on_copy: Arc<Mutex<Option<CopyHook>>>,
+    /// Writes to these files fail (a disk error of one file).
+    fail_writes: Arc<Mutex<std::collections::HashSet<String>>>,
+    /// Looks at the disk (`lstat`, `read_dir`) so far.
+    looks: Arc<AtomicU64>,
+    /// A crash (the disk back to what is durable) instead of the full flush this many from now (`0`: none), which fails.
+    crash_at_flush: Arc<AtomicU64>,
 }
 
 /// What a save during a copy does to its source and the copy ([`Counted::on_copy`]).
@@ -43,6 +50,8 @@ type CopyHook = Box<dyn Fn(&MemFs, &str, &str) + Send>;
 struct CountedFile {
     f: Box<dyn FileHandle>,
     read: Arc<AtomicU64>,
+    /// Its writes fail ([`Counted::fail_writes`]).
+    fail: bool,
 }
 
 impl FileHandle for CountedFile {
@@ -52,6 +61,9 @@ impl FileHandle for CountedFile {
         Ok(n)
     }
     fn write_at(&self, offset: u64, buf: &[u8]) -> io::Result<()> {
+        if self.fail {
+            return Err(io::Error::other("the disk failed a write"));
+        }
         self.f.write_at(offset, buf)
     }
     fn set_len(&self, len: u64) -> io::Result<()> {
@@ -63,20 +75,29 @@ impl FileHandle for CountedFile {
     fn sync_all(&self) -> io::Result<()> {
         self.f.sync_all()
     }
+    fn sync_barrier(&self) -> io::Result<()> {
+        self.f.sync_barrier()
+    }
+    fn sync_unordered(&self) -> io::Result<()> {
+        self.f.sync_unordered()
+    }
 }
 
 impl Fs for Counted {
     fn lstat(&self, rel: &str) -> io::Result<Option<Meta>> {
+        self.looks.fetch_add(1, Ordering::SeqCst);
         self.fs.lstat(rel)
     }
     fn read_dir(&self, rel: &str) -> io::Result<Listing> {
+        self.looks.fetch_add(1, Ordering::SeqCst);
         self.fs.read_dir(rel)
     }
     fn open_read(&self, rel: &str) -> io::Result<Box<dyn FileHandle>> {
-        Ok(Box::new(CountedFile { f: self.fs.open_read(rel)?, read: self.read.clone() }))
+        Ok(Box::new(CountedFile { f: self.fs.open_read(rel)?, read: self.read.clone(), fail: false }))
     }
     fn open_rw(&self, rel: &str) -> io::Result<Box<dyn FileHandle>> {
-        Ok(Box::new(CountedFile { f: self.fs.open_rw(rel)?, read: self.read.clone() }))
+        let fail = self.fail_writes.lock().unwrap().contains(rel);
+        Ok(Box::new(CountedFile { f: self.fs.open_rw(rel)?, read: self.read.clone(), fail }))
     }
     fn create_dir(&self, rel: &str) -> io::Result<()> {
         self.fs.create_dir(rel)
@@ -117,6 +138,20 @@ impl Fs for Counted {
     fn sync_dir(&self, rel: &str) -> io::Result<()> {
         self.fs.sync_dir(rel)
     }
+    fn sync_dir_unordered(&self, rel: &str) -> io::Result<()> {
+        self.fs.sync_dir_unordered(rel)
+    }
+    fn full_flush(&self, near: &str) -> io::Result<()> {
+        let n = self.crash_at_flush.load(Ordering::SeqCst);
+        if n > 0 {
+            self.crash_at_flush.store(n - 1, Ordering::SeqCst);
+            if n == 1 {
+                self.fs.restore();
+                return Err(io::Error::other("crashed"));
+            }
+        }
+        self.fs.full_flush(near)
+    }
 }
 
 struct Dev {
@@ -125,6 +160,124 @@ struct Dev {
     seed: u8,
     /// The core's clock (seconds move on with each reading, and as a test moves them).
     clock: Arc<Utc>,
+    /// Pages of every need read from the core's store so far ([`Reads`]).
+    needs_read: Arc<AtomicU64>,
+    /// Single records read from it so far (a need, a record, a path's remote entries).
+    reads: Arc<AtomicU64>,
+}
+
+/// The core's store, counting what is read from it: a round over every need reads them a page at a time
+/// ([`IndexStore::needs`]), a placing round only the paths it places.
+struct Reads {
+    inner: MemStore,
+    needs: Arc<AtomicU64>,
+    reads: Arc<AtomicU64>,
+}
+
+impl IndexStore for Reads {
+    fn meta(&self) -> io::Result<IndexMeta> {
+        self.inner.meta()
+    }
+    fn local(&self, path: &str) -> io::Result<Option<LocalRecord>> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        self.inner.local(path)
+    }
+    fn local_since(&self, after: u64, limit: usize) -> io::Result<Vec<LocalRecord>> {
+        self.inner.local_since(after, limit)
+    }
+    fn local_paths(&self, prefix: &str, after: Option<&str>, limit: usize) -> io::Result<Vec<String>> {
+        self.inner.local_paths(prefix, after, limit)
+    }
+    fn remote(&self, path: &str) -> io::Result<Vec<(ShortId, IndexEntry)>> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        self.inner.remote(path)
+    }
+    fn remote_paths(&self, device: ShortId, after: Option<&str>, limit: usize) -> io::Result<Vec<String>> {
+        self.inner.remote_paths(device, after, limit)
+    }
+    fn peer(&self, device: ShortId) -> io::Result<Option<PeerState>> {
+        self.inner.peer(device)
+    }
+    fn peer_ids(&self) -> io::Result<Vec<ShortId>> {
+        self.inner.peer_ids()
+    }
+    fn writers(&self) -> io::Result<Vec<(ShortId, Writer)>> {
+        self.inner.writers()
+    }
+    fn need(&self, path: &str) -> io::Result<Option<NeedRecord>> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        self.inner.need(path)
+    }
+    fn needs(&self, after: Option<&str>, limit: usize) -> io::Result<Vec<(String, NeedRecord)>> {
+        self.needs.fetch_add(1, Ordering::SeqCst);
+        self.inner.needs(after, limit)
+    }
+    fn need_totals(&self) -> io::Result<(u64, u64)> {
+        self.inner.need_totals()
+    }
+    fn local_totals(&self) -> io::Result<(u64, u64)> {
+        self.inner.local_totals()
+    }
+    fn shown_since(&self, after: u64, limit: usize) -> io::Result<Vec<(u64, String)>> {
+        self.inner.shown_since(after, limit)
+    }
+    fn shown_at(&self, path: &str) -> io::Result<Option<u64>> {
+        self.inner.shown_at(path)
+    }
+    fn retired(&self, after: u64, upto: u64) -> io::Result<Vec<(u64, String, [u8; 16])>> {
+        self.inner.retired(after, upto)
+    }
+    fn unavailable(&self) -> io::Result<Vec<(String, u64)>> {
+        self.inner.unavailable()
+    }
+    fn unavailable_at(&self, path: &str) -> io::Result<Option<u64>> {
+        self.inner.unavailable_at(path)
+    }
+    fn any_unavailable(&self) -> io::Result<bool> {
+        self.inner.any_unavailable()
+    }
+    fn needs_at(&self, paths: &[String]) -> io::Result<Vec<(Option<NeedRecord>, bool)>> {
+        self.inner.needs_at(paths)
+    }
+    fn feed_floor(&self) -> io::Result<u64> {
+        self.inner.feed_floor()
+    }
+    fn feeds_host(&self) -> bool {
+        self.inner.feeds_host()
+    }
+    fn set_feeds_host(&mut self, on: bool) {
+        self.inner.set_feeds_host(on);
+    }
+    fn ignore(&self) -> Option<Arc<Ignore>> {
+        self.inner.ignore()
+    }
+    fn set_ignore(&mut self, ignore: Option<Arc<Ignore>>) {
+        self.inner.set_ignore(ignore);
+    }
+    fn owners_only(&self) -> Option<Arc<std::collections::BTreeSet<ShortId>>> {
+        self.inner.owners_only()
+    }
+    fn set_owners_only(&mut self, owners: Option<Arc<std::collections::BTreeSet<ShortId>>>) {
+        self.inner.set_owners_only(owners);
+    }
+    fn ignore_applied(&self) -> io::Result<Option<String>> {
+        self.inner.ignore_applied()
+    }
+    fn held(&self) -> io::Result<bool> {
+        self.inner.held()
+    }
+    fn delete_guard(&self) -> io::Result<seedwell_sync::guard::GuardState> {
+        self.inner.delete_guard()
+    }
+    fn chunk_sources(&self, hash: &[u8; 32], limit: usize) -> io::Result<Vec<(String, u64)>> {
+        self.inner.chunk_sources(hash, limit)
+    }
+    fn apply(&mut self, ops: Vec<Op>) -> io::Result<()> {
+        self.inner.apply(ops)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
 }
 
 fn dev(seed: u8, key: &Key) -> Dev {
@@ -135,7 +288,14 @@ fn dev(seed: u8, key: &Key) -> Dev {
 fn dev_in(seed: u8, key: &Key, on_demand: bool) -> Dev {
     let fs = MemFs::new();
     fs.create_dir(".seedwell").unwrap();
-    let disk = Counted { fs, read: Arc::new(AtomicU64::new(0)), on_copy: Arc::new(Mutex::new(None)) };
+    let disk = Counted {
+        fs,
+        read: Arc::new(AtomicU64::new(0)),
+        on_copy: Arc::new(Mutex::new(None)),
+        looks: Arc::new(AtomicU64::new(0)),
+        crash_at_flush: Arc::new(AtomicU64::new(0)),
+        fail_writes: Arc::default(),
+    };
     let dk = Arc::new(DeviceKey::from_seed(&[seed; 32]));
     let cfg = FolderConfig {
         me: dk.device_id(),
@@ -153,10 +313,11 @@ fn dev_in(seed: u8, key: &Key, on_demand: bool) -> Dev {
         id[..8].copy_from_slice(&ids.fetch_add(1, Ordering::SeqCst).to_be_bytes());
         id
     });
-    let store = Box::new(MemStore::new(u64::from(seed)));
+    let (needs_read, reads) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+    let store = Box::new(Reads { inner: MemStore::new(u64::from(seed)), needs: needs_read.clone(), reads: reads.clone() });
     let clock = Arc::new(Utc(AtomicU64::new(0)));
     let core = FolderCore::new(cfg, store, Arc::new(disk.clone()), Some(dk), clock.clone(), new_id, Ignore::defaults()).unwrap();
-    Dev { disk, core, seed, clock }
+    Dev { disk, core, seed, clock, needs_read, reads }
 }
 
 fn send(from: &Dev, to: &mut Dev) {
@@ -258,8 +419,8 @@ impl ChunkSource for Maker<'_> {
     }
 }
 
-/// Pull rounds until nothing more is done, running the streams the rounds want in between (as `seedwell-sync-net`'s
-/// streamer does, with the folder's core let go).
+/// Pull rounds until nothing more is done, running the jobs the rounds want in between (as `seedwell-sync-net`'s lanes
+/// do, with the folder's core let go: the hashed files' builds in one batch).
 fn pull(to: &mut Dev, source: &dyn ChunkSource) -> PullReport {
     let name = |_: ShortId| "device".to_string();
     let mut total = PullReport::default();
@@ -269,9 +430,10 @@ fn pull(to: &mut Dev, source: &dyn ChunkSource) -> PullReport {
         total.fetched_bytes += r.fetched_bytes;
         total.failed.extend(r.failed.clone());
         let mut settled = false;
-        for job in to.core.take_jobs() {
-            let path = job.path().to_string();
-            let end = run_job(&*to.core.fs(), source, to.core.store(), job, &|| false, 64 << 20, &mut total.fetched_bytes).unwrap();
+        let jobs = to.core.take_jobs();
+        let streams = to.core.streams();
+        for (path, end) in run_jobs(&*to.core.fs(), source, to.core.store(), jobs, &|| false, 64 << 20, &mut total.fetched_bytes, &*streams) {
+            let end = end.unwrap();
             settled |= match &end {
                 JobEnd::Stream(e) => !matches!(e, StreamEnd::Waiting(_)),
                 JobEnd::Chunks(ChunksEnd::Fetched(c)) => c.remaining.is_empty(),
@@ -862,6 +1024,684 @@ fn a_hashed_files_chunks_fetched_apart_are_placed_as_a_round_would() {
     assert_eq!(b.core.need_totals().unwrap().0, 0);
 }
 
+/// The failure: every file fetched apart pays flushes of its own, a barrier when its job ends and another when it is
+/// placed, and on a disk where a barrier is a full flush (a USB SSD: 15 ms) many small files crawl (20 000 of them took
+/// 17 minutes, `tools/bench-sync.sh`). Such files get no barrier; the round that places them makes one full flush for
+/// all of them before their renames (the disk model refuses a rename before it), and one per commit batch, so the count
+/// does not grow with the files. Every file is whole after a crash right after the pull.
+#[test]
+fn many_small_files_fetched_apart_cost_a_few_full_flushes_not_one_each() {
+    let key = Key::rw([9; 32]);
+    let (mut a, mut b) = (dev_in(1, &key, false), dev_in(2, &key, false));
+    b.core.set_fetch_apart(true);
+    let n = 200;
+    a.disk.fs.create_dir("d").unwrap();
+    let bodies: Vec<Vec<u8>> = (0..n).map(|i| noise(1000 + i * 7, 100 + i as u64)).collect();
+    for (i, body) in bodies.iter().enumerate() {
+        write_all(&a.disk.fs, &format!("d/f{i:03}"), body).unwrap();
+    }
+    a.core.scan("").unwrap();
+    send(&a, &mut b);
+    b.disk.fs.snapshot();
+    let (flushes, barriers) = (b.disk.fs.full_flushes(), b.disk.fs.barriers());
+    let r = pull(&mut b, &Maker::of(&a, None));
+    assert!(r.failed.is_empty(), "{:?}", r.failed);
+    assert_eq!(b.disk.fs.barriers() - barriers, 0, "no barrier for a file fetched apart");
+    // One before the round's renames, and one per commit batch of 64 records (and the directory's own).
+    let flushes = b.disk.fs.full_flushes() - flushes;
+    assert!(flushes <= 2 + 2 * n.div_ceil(64) as u64, "{flushes} full flushes for {n} files");
+    b.disk.fs.restore();
+    for (i, body) in bodies.iter().enumerate() {
+        assert_eq!(&read_all(&b.disk.fs, &format!("d/f{i:03}")).unwrap(), body, "d/f{i:03} after a crash");
+    }
+}
+
+/// A source that counts its network calls, and answers the chunks of some files wrongly (a device that sends other
+/// bytes) or with "not here now" (a device away), as told.
+struct Batched<'a> {
+    inner: Maker<'a>,
+    calls: AtomicU64,
+    /// Answered with bytes that do not match.
+    corrupt: Mutex<std::collections::HashSet<String>>,
+    /// Answered "not here now".
+    away: Mutex<std::collections::HashSet<String>>,
+    /// Runs once, before the first call is answered (something done to the receiver's disk meanwhile).
+    meanwhile: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl<'a> Batched<'a> {
+    fn of(d: &'a Dev) -> Self {
+        Batched { inner: Maker::of(d, None), calls: AtomicU64::new(0), corrupt: Mutex::default(), away: Mutex::default(), meanwhile: Mutex::default() }
+    }
+}
+
+impl ChunkSource for Batched<'_> {
+    fn fetch(&self, reqs: &[ChunkRequest]) -> Vec<Result<Vec<u8>, FetchError>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(f) = self.meanwhile.lock().unwrap().take() {
+            f();
+        }
+        let got = self.inner.fetch(reqs);
+        let (corrupt, away) = (self.corrupt.lock().unwrap(), self.away.lock().unwrap());
+        reqs.iter()
+            .zip(got)
+            .map(|(r, g)| match () {
+                _ if away.contains(&r.path) => Err(FetchError::Unavailable),
+                _ if corrupt.contains(&r.path) => Ok(vec![0xee; r.len as usize]),
+                _ => g,
+            })
+            .collect()
+    }
+}
+
+/// `n` small files of `a`'s in `d/`, a big one of several chunks between them (`d/f005.big`), all announced to `b`
+/// (which fetches apart): the bodies, by path.
+fn small_files(a: &mut Dev, b: &mut Dev, n: usize) -> Vec<(String, Vec<u8>)> {
+    a.disk.fs.create_dir("d").unwrap();
+    let mut files: Vec<(String, Vec<u8>)> = (0..n).map(|i| (format!("d/f{i:03}"), noise(1000 + i * 7, 300 + i as u64))).collect();
+    files.push(("d/f005.big".into(), noise(3_000_000, 299)));
+    for (p, body) in &files {
+        write_all(&a.disk.fs, p, body).unwrap();
+    }
+    a.core.scan("").unwrap();
+    send(a, b);
+    files
+}
+
+/// The failure: each file fetched apart is its own job, its chunks asked in a network call of their own, so many small
+/// files cost a round trip each (5000 files over a 30 ms link: 37 ms a file, `tools/bench-sync.sh --rtt 30`). Their
+/// builds run as one batch: a few calls for 200 files, and each is placed whole.
+#[test]
+fn many_small_files_fetched_apart_cost_a_few_network_calls_not_one_each() {
+    let key = Key::rw([9; 32]);
+    let (mut a, mut b) = (dev_in(1, &key, false), dev_in(2, &key, false));
+    b.core.set_fetch_apart(true);
+    let files = small_files(&mut a, &mut b, 200);
+    let source = Batched::of(&a);
+    let r = pull(&mut b, &source);
+    assert!(r.failed.is_empty(), "{:?}", r.failed);
+    for (p, body) in &files {
+        assert_eq!(&read_all(&b.disk.fs, p).unwrap(), body, "{p}");
+    }
+    let calls = source.calls.load(Ordering::SeqCst);
+    assert!(calls <= 3, "{calls} network calls for {} files", files.len());
+}
+
+/// What a batch said as it ran ([`Report`]).
+#[derive(Default)]
+struct Said {
+    whole: Mutex<Vec<String>>,
+    here: Mutex<HashMap<String, u64>>,
+}
+
+impl Report for Said {
+    fn whole(&self, path: &str) {
+        self.whole.lock().unwrap().push(path.to_string());
+    }
+    fn here(&self, path: &str, _: &seedwell_sync_proto::model::Version, bytes: u64) {
+        self.here.lock().unwrap().insert(path.to_string(), bytes);
+    }
+}
+
+/// The runs of one batch of `b`'s jobs (the rounds noted them for `files`) with `source`: each file's end, by path.
+fn one_batch(b: &mut Dev, source: &dyn ChunkSource) -> HashMap<String, ChunksEnd> {
+    let name = |_: ShortId| "device".to_string();
+    b.core.pull(source, &name, 64 << 20).unwrap();
+    let jobs = b.core.take_jobs();
+    let said = Said::default();
+    let ends = run_jobs(&*b.core.fs(), source, b.core.store(), jobs, &|| false, 64 << 20, &mut 0, &said);
+    let mut out = HashMap::new();
+    for (p, end) in ends {
+        let JobEnd::Chunks(end) = end.unwrap() else { panic!("{p}: a stream") };
+        let is_whole = matches!(&end, ChunksEnd::Fetched(c) if c.remaining.is_empty());
+        assert_eq!(said.whole.lock().unwrap().contains(&p), is_whole, "{p}: said whole exactly when it is");
+        // How much is here, as the time left counts it: all of a whole file, none of one gone.
+        let size = b.core.store().need(&p).unwrap().unwrap().file.info.size;
+        let here = said.here.lock().unwrap().get(&p).copied().unwrap_or(0);
+        match &end {
+            ChunksEnd::Fetched(c) => assert_eq!(here, size - c.remaining.iter().map(|(_, c)| u64::from(c.len)).sum::<u64>(), "{p}: bytes here"),
+            ChunksEnd::Gone => assert_eq!(here, 0, "{p}: nothing here once gone"),
+            ChunksEnd::Failed(_) => {}
+        }
+        out.insert(p, end);
+    }
+    out
+}
+
+/// The failure (per-file isolation of a batch): one file's wrong bytes, or a write to it that fails, ends the whole
+/// batch, or marks its neighbours failed or their chunks still to come, or leaves its own end unsaid. The file with
+/// bad bytes and the one whose disk write failed fail alone, each with its reason; every other file of the batch is
+/// whole (its neighbours in the same window included) and placed; the two are fetched by their next jobs.
+#[test]
+fn one_file_of_a_batch_that_gets_bad_bytes_or_a_failed_write_fails_alone() {
+    let key = Key::rw([9; 32]);
+    let (mut a, mut b) = (dev_in(1, &key, false), dev_in(2, &key, false));
+    b.core.set_fetch_apart(true);
+    let files = small_files(&mut a, &mut b, 10);
+    let source = Batched::of(&a);
+    source.corrupt.lock().unwrap().insert("d/f003".into());
+    b.disk.fail_writes.lock().unwrap().insert(seedwell_sync::pull::temp_path("d/f006"));
+    let ends = one_batch(&mut b, &source);
+    assert_eq!(ends.len(), files.len(), "one end per file");
+    for (p, end) in &ends {
+        match (p.as_str(), end) {
+            ("d/f003", ChunksEnd::Failed(why)) => assert!(why.contains("does not match its hash"), "{why}"),
+            ("d/f006", ChunksEnd::Failed(why)) => assert!(why.contains("the disk failed a write"), "{why}"),
+            (_, ChunksEnd::Fetched(c)) if c.remaining.is_empty() && p != "d/f003" && p != "d/f006" => {}
+            (p, _) => panic!("{p}: not as it should end"),
+        }
+    }
+    for (p, end) in ends {
+        b.core.job_ended(&p, JobEnd::Chunks(end));
+    }
+    // The device sends the right bytes now, and the disk writes again.
+    source.corrupt.lock().unwrap().clear();
+    b.disk.fail_writes.lock().unwrap().clear();
+    let r = pull(&mut b, &source);
+    let failed: Vec<&str> = r.failed.iter().map(|(p, _)| p.as_str()).collect();
+    assert_eq!(failed, ["d/f003", "d/f006"], "each failure said once, for its own file: {:?}", r.failed);
+    let r = pull(&mut b, &source);
+    assert!(r.failed.is_empty(), "{:?}", r.failed);
+    for (p, body) in &files {
+        assert_eq!(&read_all(&b.disk.fs, p).unwrap(), body, "{p}");
+    }
+    assert_eq!(b.core.need_totals().unwrap().0, 0);
+}
+
+/// The failure: chunks of one file of a batch that are not there now (its device went away) leave other files of the
+/// batch waiting too, or count as written (the file placed with a hole). Only that file waits, for exactly its own
+/// chunks; the rest are placed, and it comes once its device is back.
+#[test]
+fn chunks_of_one_file_of_a_batch_not_there_now_leave_only_that_file_waiting() {
+    let key = Key::rw([9; 32]);
+    let (mut a, mut b) = (dev_in(1, &key, false), dev_in(2, &key, false));
+    b.core.set_fetch_apart(true);
+    let files = small_files(&mut a, &mut b, 10);
+    let source = Batched::of(&a);
+    source.away.lock().unwrap().insert("d/f005.big".into());
+    let big = files.iter().find(|(p, _)| p == "d/f005.big").unwrap().1.clone();
+    let big_chunks = chunk_bytes(&big, Tier::for_size(big.len() as u64)).len();
+    assert!(big_chunks > 1, "the big file is of several chunks");
+    let ends = one_batch(&mut b, &source);
+    for (p, end) in &ends {
+        let ChunksEnd::Fetched(c) = end else { panic!("{p}: failed or gone") };
+        let want = if p == "d/f005.big" { big_chunks } else { 0 };
+        assert_eq!(c.remaining.len(), want, "{p}: its chunks to come");
+    }
+    for (p, end) in ends {
+        b.core.job_ended(&p, JobEnd::Chunks(end));
+    }
+    let name = |_: ShortId| "device".to_string();
+    b.core.pull(&source, &name, 64 << 20).unwrap();
+    for (p, body) in &files {
+        let here = read_all(&b.disk.fs, p).ok();
+        if p == "d/f005.big" {
+            assert!(here.is_none(), "not placed without its chunks");
+        } else {
+            assert_eq!(here.as_ref(), Some(body), "{p}: placed");
+        }
+    }
+    source.away.lock().unwrap().clear();
+    let r = pull(&mut b, &source);
+    assert!(r.failed.is_empty(), "{:?}", r.failed);
+    assert_eq!(read_all(&b.disk.fs, "d/f005.big").unwrap(), big, "come once its device is back");
+}
+
+/// The failures of a temp file removed while its batch waits for its answers (a cleanup, the user deleting the folder
+/// below): the build makes an empty temp file there again and leaves it behind, or, its folder gone, ends as a write
+/// error ("could not be written") instead of gone. Each such file ends gone, nothing is made again, and the others of
+/// the batch are whole.
+#[test]
+fn a_temp_file_or_its_folder_removed_while_its_batch_runs_ends_gone_and_nothing_is_made_again() {
+    let key = Key::rw([9; 32]);
+    let (mut a, mut b) = (dev_in(1, &key, false), dev_in(2, &key, false));
+    b.core.set_fetch_apart(true);
+    a.disk.fs.create_dir("e").unwrap();
+    write_all(&a.disk.fs, "e/g", &noise(3000, 401)).unwrap();
+    small_files(&mut a, &mut b, 6);
+    let source = Batched::of(&a);
+    let disk = b.disk.fs.clone();
+    let (lone, in_dir) = (seedwell_sync::pull::temp_path("d/f003"), seedwell_sync::pull::temp_path("e/g"));
+    let (l2, d2) = (lone.clone(), in_dir.clone());
+    *source.meanwhile.lock().unwrap() = Some(Box::new(move || {
+        disk.remove_file(&l2).unwrap();
+        disk.remove_file(&d2).unwrap();
+        disk.remove_dir("e").unwrap();
+    }));
+    let ends = one_batch(&mut b, &source);
+    for (p, end) in &ends {
+        match (p.as_str(), end) {
+            ("d/f003" | "e/g", ChunksEnd::Gone) => {}
+            (_, ChunksEnd::Fetched(c)) if c.remaining.is_empty() && p != "d/f003" && p != "e/g" => {}
+            (p, _) => panic!("{p}: not as it should end"),
+        }
+    }
+    assert!(b.disk.fs.lstat(&lone).unwrap().is_none(), "no temp file made again");
+    assert!(b.disk.fs.lstat("e").unwrap().is_none(), "no folder made again");
+}
+
+/// The failures while a batch runs: a round in the meantime takes a file of the batch again (two jobs writing one temp
+/// file), or a newer version of one of them noted meanwhile is never fetched because the old version's build is
+/// placed, or its path stays "running" after the batch and no round touches it again. The round leaves the batch's
+/// files alone; after the batch the old version's build is not placed, the newer one is fetched and placed, and so is
+/// every other file.
+#[test]
+fn a_newer_version_noted_while_its_batch_runs_is_the_one_placed() {
+    let key = Key::rw([9; 32]);
+    let (mut a, mut b) = (dev_in(1, &key, false), dev_in(2, &key, false));
+    b.core.set_fetch_apart(true);
+    let mut files = small_files(&mut a, &mut b, 6);
+    let name = |_: ShortId| "device".to_string();
+    // The batch runs (the old versions' chunks come) while A changes a file and B hears of it.
+    let ends = {
+        let source = Batched::of(&a);
+        b.core.pull(&source, &name, 64 << 20).unwrap();
+        let jobs = b.core.take_jobs();
+        assert_eq!(jobs.len(), files.len());
+        run_jobs(&*b.core.fs(), &source, b.core.store(), jobs, &|| false, 64 << 20, &mut 0, &())
+    };
+    let newer = noise(2000, 777);
+    write_all(&a.disk.fs, "d/f002", &newer).unwrap();
+    a.core.scan("").unwrap();
+    send(&a, &mut b);
+    files.iter_mut().find(|(p, _)| p == "d/f002").unwrap().1 = newer;
+    let r = b.core.pull(&Batched::of(&a), &name, 64 << 20).unwrap();
+    assert_eq!(r.done, 0, "nothing of a running batch placed");
+    assert!(b.core.take_jobs().is_empty(), "no job for a file of the batch while it runs");
+    for (p, end) in ends {
+        b.core.job_ended(&p, end.unwrap());
+    }
+    let r = pull(&mut b, &Batched::of(&a));
+    assert!(r.failed.is_empty(), "{:?}", r.failed);
+    for (p, body) in &files {
+        assert_eq!(&read_all(&b.disk.fs, p).unwrap(), body, "{p}");
+    }
+    assert_eq!(b.core.need_totals().unwrap().0, 0, "nothing left behind as running");
+}
+
+/// `a` with `files` (path, content), announced to a fresh `b` that fetches apart as the app does, and `b`'s first round:
+/// each file noted as a job, every job taken (queued or running, as the app's lane holds them) and handed back.
+fn noted(key: &Key, files: &[(String, Vec<u8>)]) -> (Dev, Dev, Vec<seedwell_sync::lazy::Job>) {
+    let (mut a, mut b) = (dev_in(1, key, false), dev_in(2, key, false));
+    b.core.set_fetch_apart(true);
+    for (p, body) in files {
+        if let Some((dir, _)) = p.rsplit_once('/')
+            && a.disk.fs.lstat(dir).unwrap().is_none()
+        {
+            a.disk.fs.create_dir(dir).unwrap();
+        }
+        write_all(&a.disk.fs, p, body).unwrap();
+    }
+    a.core.scan("").unwrap();
+    send(&a, &mut b);
+    let r = b.core.pull(&Maker::of(&a, None), &|_| "device".to_string(), 64 << 20).unwrap();
+    assert_eq!(r.waiting as usize, files.len(), "each noted as a job: {r:?}");
+    let jobs = b.core.take_jobs();
+    assert_eq!(jobs.len(), files.len());
+    (a, b, jobs)
+}
+
+/// Runs `job` as the app's lane does and hands its end back.
+fn run(b: &mut Dev, source: &dyn ChunkSource, job: seedwell_sync::lazy::Job) {
+    let path = job.path().to_string();
+    let mut n = 0;
+    let end = run_job(&*b.core.fs(), source, b.core.store(), job, &|| false, 64 << 20, &mut n, &|| {}).unwrap();
+    b.core.job_ended(&path, end);
+}
+
+fn small(n: usize, dirs: usize) -> Vec<(String, Vec<u8>)> {
+    (0..n).map(|i| (format!("d{:03}/f{i:05}", i % dirs), noise(200 + i % 300, i as u64 + 1))).collect()
+}
+
+/// What `b`'s disk and store have read so far: (pages of every need, single records, looks at the disk).
+fn work(b: &Dev) -> (u64, u64, u64) {
+    (b.needs_read.load(Ordering::SeqCst), b.reads.load(Ordering::SeqCst), b.disk.looks.load(Ordering::SeqCst))
+}
+
+fn less(after: (u64, u64, u64), before: (u64, u64, u64)) -> (u64, u64, u64) {
+    (after.0 - before.0, after.1 - before.1, after.2 - before.2)
+}
+
+/// The failure: every job's end starts rounds that read and check every pending file (its need, its record, a stat, a
+/// listing of its directory) to place the few that finished since: with 100 000 files pending, each file placed costs
+/// the whole folder's worth of work, and a pull slows as the folder fills. A placing round reads the finished paths
+/// alone: of 2000 files pending, the 50 whose downloads finished are placed with work in proportion to the 50, and not
+/// one page of needs is read.
+#[test]
+fn a_placing_round_reads_only_the_finished_downloads() {
+    let key = Key::rw([9; 32]);
+    let files = small(2000, 20);
+    let (a, mut b, jobs) = noted(&key, &files);
+    let maker = Maker::of(&a, None);
+    let name = |_: ShortId| "device".to_string();
+    let finished: std::collections::BTreeSet<&str> = files.iter().step_by(40).map(|(p, _)| p.as_str()).collect();
+    let mut rest = Vec::new();
+    for job in jobs {
+        if finished.contains(job.path()) {
+            run(&mut b, &maker, job);
+        } else {
+            rest.push(job);
+        }
+    }
+    let (before, flushes) = (work(&b), b.disk.fs.full_flushes());
+    let r = b.core.place(&maker, &name, 64 << 20).unwrap();
+    let (pages, reads, looks) = less(work(&b), before);
+    let flushes = b.disk.fs.full_flushes() - flushes;
+    eprintln!("placing 50 of 2000: {reads} records read, {looks} looks at the disk, {flushes} full flushes");
+    assert!(r.failed.is_empty() && r.rescan.is_empty(), "{r:?}");
+    assert_eq!(r.done, 50, "the finished ones placed");
+    assert_eq!(pages, 0, "no page of every need read");
+    assert!(reads <= 50 * 8 && looks <= 50 * 12, "{reads} records read and {looks} looks at the disk to place 50 files");
+    assert!(flushes <= 2, "{flushes} full flushes: one before the renames, one before the records");
+    for (p, body) in &files {
+        let here = read_all(&b.disk.fs, p).ok();
+        assert_eq!(here.as_ref(), finished.contains(p.as_str()).then_some(body), "{p}");
+    }
+    // Nothing more finished: the next one reads nothing but whether the ignore file is needed.
+    let before = work(&b);
+    assert_eq!(b.core.place(&maker, &name, 64 << 20).unwrap().done, 0);
+    assert_eq!(less(work(&b), before), (0, 1, 0));
+    // The others end; the round after places them, and the folder needs nothing more.
+    for job in rest {
+        run(&mut b, &maker, job);
+    }
+    assert_eq!(b.core.place(&maker, &name, 64 << 20).unwrap().done, 1950);
+    assert_eq!(b.core.need_totals().unwrap().0, 0);
+    for (p, body) in &files {
+        assert_eq!(&read_all(&b.disk.fs, p).unwrap(), body, "{p}");
+    }
+}
+
+/// The failure: a full round over many files whose downloads are queued reads each one's record, stats it, walks the
+/// directories above it and looks for a name differing in case before it sees that its job is still to run, and moves
+/// on: with tens of thousands queued, every round a scan or a peer's change starts costs that much disk work for
+/// nothing. A file whose job is queued or running is left alone before anything of it is read.
+#[test]
+fn a_full_round_leaves_queued_downloads_alone_before_looking_at_them() {
+    let key = Key::rw([9; 32]);
+    let files = small(2000, 20);
+    let (a, mut b, _jobs) = noted(&key, &files);
+    let before = work(&b);
+    let r = b.core.pull(&Maker::of(&a, None), &|_| "device".to_string(), 64 << 20).unwrap();
+    let (_, reads, looks) = less(work(&b), before);
+    eprintln!("a full round over 2000 queued: {reads} records read, {looks} looks at the disk");
+    assert_eq!((r.done, r.waiting), (0, 2000), "{r:?}");
+    assert!(looks < 100, "{looks} looks at the disk for 2000 files whose jobs are queued");
+    assert!(reads < 2000 * 2, "{reads} records read for 2000 files whose jobs are queued");
+}
+
+/// The failure: a placing round trusts what a finished download was built for and places it although the folder's
+/// need moved on meanwhile: a newer version arrived (the old one would be recorded as the current one), or the file was
+/// deleted on the other device (it would come back here). Each path's need is read as it is now: the newer version is
+/// noted as a job again, the delete is left to the full round it starts, and neither old download is placed.
+#[test]
+fn a_placing_round_does_not_place_a_download_whose_need_changed() {
+    let key = Key::rw([9; 32]);
+    let files: Vec<(String, Vec<u8>)> = ["keep", "edited", "gone"].iter().enumerate().map(|(i, p)| (format!("d/{p}"), noise(3000, 40 + i as u64))).collect();
+    let (mut a, mut b, jobs) = noted(&key, &files);
+    {
+        let maker = Maker::of(&a, None);
+        for job in jobs {
+            run(&mut b, &maker, job);
+        }
+    }
+    let newer = noise(5000, 77);
+    write_all(&a.disk.fs, "d/edited", &newer).unwrap();
+    a.disk.fs.remove_file("d/gone").unwrap();
+    a.core.scan("").unwrap();
+    send(&a, &mut b);
+    let maker = Maker::of(&a, None);
+    let name = |_: ShortId| "device".to_string();
+    let r = b.core.place(&maker, &name, 64 << 20).unwrap();
+    assert_eq!(r.done, 1, "only the one still wanted: {r:?}");
+    assert_eq!(read_all(&b.disk.fs, "d/keep").unwrap(), files[0].1);
+    assert!(b.disk.fs.lstat("d/edited").unwrap().is_none(), "the old version is not placed");
+    assert!(b.disk.fs.lstat("d/gone").unwrap().is_none(), "a deleted file is not placed");
+    let again = b.core.take_jobs();
+    assert_eq!(again.iter().map(|j| j.path()).collect::<Vec<_>>(), ["d/edited"], "the newer version is fetched");
+    for job in again {
+        run(&mut b, &maker, job);
+    }
+    // And the full rounds that follow settle it.
+    pull(&mut b, &maker);
+    assert_eq!(read_all(&b.disk.fs, "d/edited").unwrap(), newer);
+    assert!(b.disk.fs.lstat("d/gone").unwrap().is_none());
+    assert_eq!(b.core.need_totals().unwrap().0, 0);
+}
+
+/// The failure: a job ends with its temp file gone (nothing of it to place: the next round notes it again), and the
+/// placing round that should note it fails before its step (the disk went away for a moment) or leaves it for later; the
+/// path is taken off the ones whose job ended all the same, so no placing round looks at it again and it waits for the
+/// retry timer (minutes once backed off). It stays among them until a round takes its step.
+#[test]
+fn a_job_whose_temp_file_went_is_noted_again_by_a_later_placing_round_if_one_fails() {
+    let key = Key::rw([9; 32]);
+    let files = small(3, 1);
+    let (a, mut b, jobs) = noted(&key, &files);
+    let maker = Maker::of(&a, None);
+    let name = |_: ShortId| "device".to_string();
+    let gone = jobs[0].path().to_string();
+    for job in jobs {
+        b.core.job_ended(job.path(), JobEnd::Chunks(ChunksEnd::Gone));
+    }
+    b.disk.fs.rename(".seedwell", ".seedwell-away").unwrap();
+    assert!(b.core.place(&maker, &name, 64 << 20).is_err(), "the folder is missing");
+    b.disk.fs.rename(".seedwell-away", ".seedwell").unwrap();
+    let r = b.core.place(&maker, &name, 64 << 20).unwrap();
+    assert_eq!(r.waiting, 3, "each noted again: {r:?}");
+    let again = b.core.take_jobs();
+    assert!(again.iter().any(|j| j.path() == gone) && again.len() == 3);
+    // Looked at once: the next placing round has nothing to do.
+    assert_eq!(b.core.place(&maker, &name, 64 << 20).unwrap().waiting, 0);
+}
+
+/// The failure: every pull, placing ones too, looks up each download kept between rounds (the partial ones whose
+/// device went away, the failures not said yet) to drop those whose path needs nothing any more: with thousands kept, a
+/// placing pass per batch of downloads costs thousands of lookups. After placing rounds only the jobs noted are taken;
+/// the full rounds, whose needs changed, still clear what is kept.
+#[test]
+fn taking_the_jobs_a_placing_round_noted_reads_no_download_kept() {
+    let key = Key::rw([9; 32]);
+    let files = small(500, 5);
+    let (a, mut b, jobs) = noted(&key, &files);
+    // Its device has none of it now: every job comes back with all its chunks still to come.
+    for (p, _) in &files {
+        a.disk.fs.remove_file(p).unwrap();
+    }
+    let maker = Maker::of(&a, None);
+    for job in jobs {
+        run(&mut b, &maker, job);
+    }
+    let before = work(&b).1;
+    assert!(b.core.take_noted_jobs().is_empty());
+    assert_eq!(work(&b).1 - before, 0, "no download kept looked up");
+    let before = work(&b).1;
+    b.core.take_jobs();
+    assert!(work(&b).1 - before >= 500, "after a full round, each one");
+}
+
+/// The failure: a round's commit makes each directory it changed durable with a full flush of its own (macOS
+/// `F_FULLFSYNC` on the directory, 15 ms on a USB SSD), so a pull of files spread over many directories costs a full
+/// flush per directory (here, one per file). Each directory is synced without order and one full flush makes them all
+/// durable before the records; every file is there after a crash right after the pull.
+#[test]
+fn a_round_over_many_directories_costs_a_few_full_flushes_not_one_each() {
+    let key = Key::rw([9; 32]);
+    let (mut a, mut b) = (dev_in(1, &key, false), dev_in(2, &key, false));
+    b.core.set_fetch_apart(true);
+    let n = 120;
+    let files = small(n, n);
+    for (p, body) in &files {
+        a.disk.fs.create_dir(p.rsplit_once('/').unwrap().0).unwrap();
+        write_all(&a.disk.fs, p, body).unwrap();
+    }
+    a.core.scan("").unwrap();
+    send(&a, &mut b);
+    b.disk.fs.snapshot();
+    let (flushes, dirs) = (b.disk.fs.full_flushes(), b.disk.fs.unordered_dir_syncs());
+    let r = pull(&mut b, &Maker::of(&a, None));
+    assert!(r.failed.is_empty(), "{:?}", r.failed);
+    let (flushes, dirs) = (b.disk.fs.full_flushes() - flushes, b.disk.fs.unordered_dir_syncs() - dirs);
+    // The directories' round (one flush), the files' (one before the renames, one before the records).
+    assert!(flushes <= 4, "{flushes} full flushes for {n} files in {n} directories");
+    assert!(dirs >= n as u64, "each directory synced ({dirs})");
+    b.disk.fs.restore();
+    for (p, body) in &files {
+        assert_eq!(&read_all(&b.disk.fs, p).unwrap(), body, "{p} after a crash");
+    }
+}
+
+/// Every record `b` holds of `files` says what its disk holds: no record ahead of the disk.
+fn records_match_disk(b: &Dev, files: &[(String, Vec<u8>)]) -> usize {
+    let mut recorded = 0;
+    for (p, body) in files {
+        if let Some(l) = b.core.store().local(p).unwrap().filter(|l| !l.file.info.deleted) {
+            assert_eq!(read_all(&b.disk.fs, p).ok().as_ref(), Some(body), "{p} is recorded, so it must be on the disk");
+            assert_eq!(l.file.info.size, body.len() as u64);
+            recorded += 1;
+        }
+    }
+    recorded
+}
+
+/// The failure: a round commits its records after its directories were synced without order but before the full
+/// flush that makes those syncs durable (or without one), and a crash then leaves records of files the disk no longer
+/// has: the next scan reads each as the user's delete, which goes to every device. A crash at the commit's full flush
+/// loses the round's renames and its records together, never a record without its file, and the next pull places the
+/// files again; a crash right after the round loses neither.
+#[test]
+fn a_crash_before_the_commits_full_flush_loses_records_not_files() {
+    let key = Key::rw([9; 32]);
+    let files = small(30, 3);
+    for crash_at in [Some(2), None] {
+        let (a, mut b, jobs) = noted(&key, &files);
+        let maker = Maker::of(&a, None);
+        for job in jobs {
+            run(&mut b, &maker, job);
+        }
+        let name = |_: ShortId| "device".to_string();
+        match crash_at {
+            // The first full flush is the one before the renames; the second, the commit's.
+            Some(k) => {
+                b.disk.crash_at_flush.store(k, Ordering::SeqCst);
+                assert!(b.core.place(&maker, &name, 64 << 20).is_err(), "crashed at the commit's flush");
+                assert_eq!(b.disk.crash_at_flush.load(Ordering::SeqCst), 0, "it got there");
+                assert_eq!(records_match_disk(&b, &files), 0, "no record committed");
+                pull(&mut b, &maker);
+                assert_eq!(records_match_disk(&b, &files), files.len());
+            }
+            None => {
+                assert_eq!(b.core.place(&maker, &name, 64 << 20).unwrap().done, files.len() as u64);
+                b.disk.fs.restore();
+                assert_eq!(records_match_disk(&b, &files), files.len(), "every record, and its file, after the crash");
+            }
+        }
+    }
+}
+
+/// The failure: a round places files while their downloads' bytes still count as here, and the bytes needed (which the
+/// app's counts now move with each round) no longer hold them: the time left (needed less here) counts them twice and
+/// reads too little until the pull settles. What a round placed leaves both at once; what it did not place stays here.
+#[test]
+fn a_placing_round_takes_what_it_placed_off_the_bytes_here() {
+    let key = Key::rw([9; 32]);
+    let files = small(30, 3);
+    let (a, mut b, jobs) = noted(&key, &files);
+    let maker = Maker::of(&a, None);
+    let streams = b.core.streams();
+    let (first, later): (Vec<_>, Vec<_>) = jobs.into_iter().partition(|j| j.path() < files[20].0.as_str());
+    let (n_first, n_later) = (first.len(), later.len());
+    assert!(n_first > 0 && n_later > 0);
+    for (p, end) in run_jobs(&*b.core.fs(), &maker, b.core.store(), first, &|| false, 64 << 20, &mut 0, &*streams) {
+        b.core.job_ended(&p, end.unwrap());
+    }
+    let size = |p: &str| files.iter().find(|(q, _)| q == p).unwrap().1.len() as u64;
+    let here = seedwell_sync::lazy::lock(&streams).here_total();
+    let (_, needed) = b.core.store().need_totals().unwrap();
+    let name = |_: ShortId| "device".to_string();
+    let r = b.core.place(&maker, &name, 64 << 20).unwrap();
+    assert_eq!(r.done as usize, n_first);
+    let placed: u64 = files.iter().filter(|(p, _)| p.as_str() < files[20].0.as_str()).map(|(p, _)| size(p)).sum();
+    assert_eq!(here, placed, "all of each finished download counted as here");
+    assert_eq!(seedwell_sync::lazy::lock(&streams).here_total(), 0, "placed: here no more");
+    assert_eq!(b.core.store().need_totals().unwrap().1, needed - placed, "and needed no more");
+    for (p, end) in run_jobs(&*b.core.fs(), &maker, b.core.store(), later, &|| false, 64 << 20, &mut 0, &*streams) {
+        b.core.job_ended(&p, end.unwrap());
+    }
+    assert_eq!(seedwell_sync::lazy::lock(&streams).here_total(), needed - placed, "the rest here, not placed yet");
+    assert_eq!(b.core.place(&maker, &name, 64 << 20).unwrap().done as usize, n_later);
+    assert_eq!(seedwell_sync::lazy::lock(&streams).here_total(), 0);
+}
+
+/// The failure: a `.seedwellignore` arrives with files it ignores here, and the round that fetches it apart notes its
+/// job and goes on to place the others whose downloads finished: what the new patterns ignore is placed and recorded
+/// before they apply (SPEC §7G.2: a pull takes the ignore file before anything else). The round ends while its job
+/// brings it, the one after places it alone, and a placing round asked for meanwhile is a full one, which does the same.
+#[test]
+fn the_ignore_file_fetched_apart_is_placed_before_anything_it_may_ignore() {
+    let key = Key::rw([9; 32]);
+    let files = vec![("d/skip.log".to_string(), noise(2000, 5)), ("d/keep.txt".to_string(), noise(2000, 6))];
+    let (mut a, mut b, jobs) = noted(&key, &files);
+    b.core.follow_ignore_file(&[]).unwrap();
+    {
+        let maker = Maker::of(&a, None);
+        for job in jobs {
+            run(&mut b, &maker, job);
+        }
+    }
+    write_all(&a.disk.fs, ".seedwellignore", b"*.log\n").unwrap();
+    a.core.scan("").unwrap();
+    send(&a, &mut b);
+    let maker = Maker::of(&a, None);
+    let name = |_: ShortId| "device".to_string();
+    for placing in [false, true] {
+        let r = if placing { b.core.place(&maker, &name, 64 << 20) } else { b.core.pull(&maker, &name, 64 << 20) }.unwrap();
+        assert_eq!(r.done, 0, "nothing placed while the ignore file comes (placing: {placing}): {r:?}");
+        assert!(b.disk.fs.lstat("d/skip.log").unwrap().is_none() && b.disk.fs.lstat("d/keep.txt").unwrap().is_none());
+    }
+    for job in b.core.take_jobs() {
+        assert_eq!(job.path(), ".seedwellignore");
+        run(&mut b, &maker, job);
+    }
+    assert_eq!(b.core.place(&maker, &name, 64 << 20).unwrap().done, 1, "the ignore file alone");
+    assert!(b.disk.fs.lstat("d/skip.log").unwrap().is_none());
+    pull(&mut b, &maker);
+    assert!(b.disk.fs.lstat("d/skip.log").unwrap().is_none(), "ignored here");
+    assert_eq!(read_all(&b.disk.fs, "d/keep.txt").unwrap(), files[1].1);
+}
+
+/// The failure: the round waits for an ignore file no connected device can give (the one that changed it went away),
+/// and nothing else of the folder is placed until that device is back. Once its job came back without it, the rest
+/// goes on as a round that fetched it itself would (SPEC §7G.2).
+#[test]
+fn an_ignore_file_no_device_can_give_holds_nothing_up() {
+    let key = Key::rw([9; 32]);
+    let files = vec![("d/keep.txt".to_string(), noise(2000, 6))];
+    let (mut a, mut b, jobs) = noted(&key, &files);
+    b.core.follow_ignore_file(&[]).unwrap();
+    {
+        let maker = Maker::of(&a, None);
+        for job in jobs {
+            run(&mut b, &maker, job);
+        }
+    }
+    write_all(&a.disk.fs, ".seedwellignore", b"*.log\n").unwrap();
+    a.core.scan("").unwrap();
+    send(&a, &mut b);
+    // Its only holder has it no more (as if it were away).
+    a.disk.fs.remove_file(".seedwellignore").unwrap();
+    let maker = Maker::of(&a, None);
+    let name = |_: ShortId| "device".to_string();
+    let r = b.core.pull(&maker, &name, 64 << 20).unwrap();
+    assert_eq!(r.done, 0, "it may come: the rest waits ({r:?})");
+    for job in b.core.take_jobs() {
+        run(&mut b, &maker, job);
+    }
+    let r = b.core.pull(&maker, &name, 64 << 20).unwrap();
+    assert_eq!(r.done, 1, "it did not come: the rest goes on ({r:?})");
+    assert_eq!(read_all(&b.disk.fs, "d/keep.txt").unwrap(), files[0].1);
+}
+
 /// A device `b` with `doc.bin` of `a`'s, and `a`'s edit of it (one part changed) announced to `b`: its fetch builds on
 /// `b`'s old version.
 fn edited(key: &Key) -> (Dev, Dev, Vec<u8>, Vec<u8>) {
@@ -904,7 +1744,7 @@ fn a_save_during_the_clone_is_never_placed_mixed_with_the_new_version() {
     b.core.pull(&Maker::of(&a, None), &name, 64 << 20).unwrap();
     for j in b.core.take_jobs() {
         let path = j.path().to_string();
-        let end = run_job(&*b.core.fs(), &Maker::of(&a, None), b.core.store(), j, &|| false, 64 << 20, &mut 0).unwrap();
+        let end = run_job(&*b.core.fs(), &Maker::of(&a, None), b.core.store(), j, &|| false, 64 << 20, &mut 0, &|| {}).unwrap();
         b.core.job_ended(&path, end);
     }
     b.core.scan("").unwrap();
@@ -974,7 +1814,7 @@ fn a_job_for_an_old_version_or_a_changed_temp_file_is_never_placed_as_it_is() {
     for j in jobs {
         let path = j.path().to_string();
         // (Built from what the maker has now: the job's chunks are of the old version, so they do not come.)
-        let end = run_job(&*b.core.fs(), &old_source, b.core.store(), j, &|| false, 64 << 20, &mut 0).unwrap();
+        let end = run_job(&*b.core.fs(), &old_source, b.core.store(), j, &|| false, 64 << 20, &mut 0, &|| {}).unwrap();
         b.core.job_ended(&path, end);
     }
     assert!(pull(&mut b, &Maker::of(&a, None)).failed.is_empty());
@@ -989,7 +1829,7 @@ fn a_job_for_an_old_version_or_a_changed_temp_file_is_never_placed_as_it_is() {
     b.core.pull(&Maker::of(&a, None), &name, 64 << 20).unwrap();
     for j in b.core.take_jobs() {
         let path = j.path().to_string();
-        let end = run_job(&*b.core.fs(), &Maker::of(&a, None), b.core.store(), j, &|| false, 64 << 20, &mut 0).unwrap();
+        let end = run_job(&*b.core.fs(), &Maker::of(&a, None), b.core.store(), j, &|| false, 64 << 20, &mut 0, &|| {}).unwrap();
         b.core.job_ended(&path, end);
     }
     b.disk.fs.open_rw(&seedwell_sync::pull::temp_path("f.bin")).unwrap().write_at(2_000_000, &[0; 100]).unwrap();

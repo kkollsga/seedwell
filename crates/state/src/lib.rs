@@ -9,6 +9,7 @@ pub mod duration;
 pub mod error;
 pub mod fsutil;
 pub mod ids;
+pub mod name_match;
 mod legacy;
 pub mod record;
 pub mod rules;

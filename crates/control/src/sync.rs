@@ -346,6 +346,7 @@ pub fn state_name(s: &FolderState) -> &'static str {
         FolderState::Paused => "paused",
         FolderState::Missing => "missing",
         FolderState::Error => "error",
+        FolderState::DeletesHeld => "deletes-held",
     }
 }
 
@@ -473,6 +474,43 @@ pub fn folder_dto(f: &FolderStatus) -> SyncFolderDto {
         waiting: f.waiting.as_deref().map(|t| clip(t, 400)),
         gone: f.gone.iter().map(gone_dto).collect(),
         can_reshare: f.reshare,
+        deletes_held: f.deletes_held.map(|h| deletes_held_dto(&f.id, h.files, h.of)),
+        restored: None,
+    }
+}
+
+/// The choices of held deletes (SPEC §7G.2, *Mass deletes*): their ids, titles and what they do, the same for the app,
+/// the CLI and agents.
+pub const DELETE_CHOICES: [(&str, &str, &str, &str, &str); 3] = [
+    (
+        "delete_everywhere",
+        "Delete Everywhere",
+        "Delete these files on every device (each keeps them in its archive for a while)",
+        "sync.confirm_deletes",
+        "delete-everywhere",
+    ),
+    ("restore", "Restore Files", "Download these files again from your other devices; nothing changes there", "sync.restore_deleted", "restore"),
+    ("stop_syncing", "Stop Syncing", "Stop syncing this folder here; your other devices keep their files", "sync.remove", "remove"),
+];
+
+/// Held deletes in protocol form.
+pub fn deletes_held_dto(id: &str, files: u64, of: u64) -> crate::types::SyncDeletesHeldDto {
+    let group = id.split('-').next().unwrap_or(id);
+    crate::types::SyncDeletesHeldDto {
+        files,
+        of,
+        text: crate::display::deletes_held(files, of),
+        why: crate::display::deletes_held_why(files, of, seedwell_platform::computer!()),
+        choices: DELETE_CHOICES
+            .iter()
+            .map(|(cid, title, help, request, cmd)| crate::types::SyncChoiceDto {
+                id: (*cid).into(),
+                title: (*title).into(),
+                help: (*help).into(),
+                request: (*request).into(),
+                command: format!("seedwell sync {cmd} {group}"),
+            })
+            .collect(),
     }
 }
 
@@ -886,6 +924,7 @@ mod tests {
             gone: Vec::new(),
             reshare: false,
             scan: None,
+            deletes_held: None,
         }
     }
 

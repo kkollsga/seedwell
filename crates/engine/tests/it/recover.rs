@@ -111,26 +111,59 @@ async fn a_refused_write_waits_and_retries_by_itself() {
     assert!(leech.h.diagnostics().actors_spawned > spawned, "the retry restarted the actor");
 }
 
-/// Not enough room at start-up is a wait, not a dead end: the torrent retries and the space
-/// check of the new start decides. (The free space is the engine's test override.)
+/// A download in upload mode after a refused write holds no room: it downloads nothing until its retry (which checks
+/// the room again), so a download that fits only without it starts. Fails when the refused one keeps its share of
+/// the free space and the other waits behind it until the retry, minutes later.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn not_enough_space_is_retried_when_room_appears() {
+async fn a_refused_write_holds_no_room_for_other_downloads() {
+    if running_as_root() {
+        return;
+    }
+    let t = standard_torrent(0, None, false, 911);
+    let other = standard_named("other", 0, None, false, 912);
+    let seeder = seeded(&t, |_| {}).await;
+    other.write_to(seeder.dir.path());
+    seeder.h.add_torrent_file(other.bytes.clone(), AddOptions::default()).await.unwrap();
+    wait_done(&seeder, &other.id, 30).await;
+    // Room for one of the two; no retry within the test.
+    let leech = node(|c| {
+        c.retry_minute = Duration::from_secs(3600);
+        c.space_check = Duration::from_millis(100);
+        c.smart_add.free_space_override = Some(space::RESERVE + 3_000_000);
+    })
+    .await;
+    lock_files(&t, leech.dir.path());
+    leech.h.add_torrent_file(t.bytes.clone(), AddOptions { peers: vec![seeder.addr()], ..Default::default() }).await.unwrap();
+    wait_for("the refusal", 20, || async {
+        leech.row(&t.id).await?.hold_note.as_deref().is_some_and(|n| n.starts_with("Not allowed to write")).then_some(())
+    })
+    .await;
+    leech.h.add_torrent_file(other.bytes.clone(), AddOptions { peers: vec![seeder.addr()], ..Default::default() }).await.unwrap();
+    wait_done(&leech, &other.id, 30).await;
+}
+
+/// Not enough room is a wait, not a dead end and not an error: the torrent waits queued with the reason (the space
+/// rule, `session/space.rs`) and starts by itself when room appears, without a resume. Fails when a download that does
+/// not fit ends in Error, or needs the user to start it again. (The free space is the engine's test override.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn not_enough_space_waits_and_starts_when_room_appears() {
     let t = standard_torrent(1_000_000, None, false, 903);
     let seeder = seeded(&t, |_| {}).await;
     let leech = node(|c| {
-        c.retry_minute = Duration::from_millis(100);
-        c.smart_add.free_space_override = Some(100_000);
+        c.space_check = Duration::from_millis(100);
+        c.smart_add.free_space_override = Some(space::RESERVE + 100_000);
     })
     .await;
     leech.h.add_torrent_file(t.bytes.clone(), AddOptions { peers: vec![seeder.addr()], ..Default::default() }).await.unwrap();
-    let r = wait_for("an error with a retry", 20, || async {
+    let r = wait_for("a wait for room", 20, || async {
         let r = leech.row(&t.id).await?;
-        (r.state == TorrentState::Error && r.next_retry_ms.is_some()).then_some(r)
+        (r.state == TorrentState::Queued && r.hold_note.is_some()).then_some(r)
     })
     .await;
-    assert!(r.error.as_deref().unwrap_or("").starts_with("Not enough space"), "{:?}", r.error);
-    leech.h.update_config(|c| c.smart_add.free_space_override = None);
-    wait_for("it started again", 20, || async { (leech.state(&t.id).await? == TorrentState::Downloading).then_some(()) }).await;
+    assert!(r.hold_note.as_deref().unwrap_or("").starts_with("Not enough space"), "{:?}", r.hold_note);
+    assert!(r.error.is_none(), "not an error: {:?}", r.error);
+    leech.h.update_config(|c| c.smart_add.free_space_override = Some(space::RESERVE + 100_000_000));
+    wait_for("it started by itself", 20, || async { (leech.state(&t.id).await? == TorrentState::Downloading).then_some(()) }).await;
     leech.h.add_peers(t.id, vec![seeder.addr()]);
     wait_done(&leech, &t.id, 60).await;
     t.verify(leech.dir.path(), &[]);

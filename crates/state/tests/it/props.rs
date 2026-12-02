@@ -233,7 +233,7 @@ proptest! {
         private in any::<bool>(),
         cat in category(),
     ) {
-        let a = TorrentAttrs { tracker, linked_rule: linked, private, category: cat };
+        let a = TorrentAttrs { tracker, linked_rule: linked, private, category: cat, name: "" };
         let p1 = rs.resolve(&a);
         prop_assert_eq!(&p1, &rs.resolve(&a), "pure");
         // Independent oracle.

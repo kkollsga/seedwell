@@ -8,7 +8,7 @@ import Testing
 /// socket client against a fake app, and the app's domains against fake ones. No domain is ever registered here.
 @Suite(.timeLimit(.minutes(1))) struct FileProviderTests {
     /// The item `sync_host_tests.rs` (`an_item_on_the_wire`) writes: the two sides must stay in step.
-    static let rustItem = #"{"id":"a","parent":"d","name":"a.txt","kind":"file","size":5,"mtime_ns":1792000000000000000,"content_version":"c-a","metadata_version":"m-a","state":"online_only","keep":true,"pinned":true,"exec":false,"symlink_target":null,"caps":["read","write","rename","reparent","delete"]}"#
+    static let rustItem = #"{"id":"a","parent":"d","name":"a.txt","kind":"file","size":5,"mtime_ns":1792000000000000000,"content_version":"c-a","metadata_version":"m-a","state":"online_only","keep":true,"pinned":true,"exec":false,"symlink_target":null,"caps":["read","write","rename","reparent","delete"],"full":false}"#
 
     static func decoder() -> JSONDecoder {
         let d = JSONDecoder()
@@ -30,6 +30,11 @@ import Testing
         r.mayExist = true
         let line = String(decoding: try r.line(), as: UTF8.self)
         #expect(line == #"{"v":1,"op":"create","folder":"F","parent":"root","name":"a b.txt","may_exist":true}"# + "\n")
+        // A new link says where it points (a full folder in the hub syncs links).
+        var l = FPRequest("create", folder: "seedwell")
+        l.kind = "symlink"
+        l.symlinkTarget = "a.txt"
+        #expect(String(decoding: try l.line(), as: UTF8.self) == #"{"v":1,"op":"create","folder":"seedwell","kind":"symlink","symlink_target":"a.txt"}"# + "\n")
     }
 
     @Test func aBigReportComesInNumberedParts() {
@@ -44,6 +49,8 @@ import Testing
     @Test func identifiers() {
         #expect(FPIdentifiers.provider("root") == .rootContainer)
         #expect(FPIdentifiers.core(.rootContainer) == "root")
+        // The Finder's Trash as a new parent: the core's name for it, and back.
+        #expect(FPIdentifiers.core(.trashContainer) == "trash" && FPIdentifiers.provider("trash") == .trashContainer)
         #expect(FPIdentifiers.core(NSFileProviderItemIdentifier("7f3a")) == "7f3a")
         #expect(FPIdentifiers.provider("7f3a").rawValue == "7f3a")
     }
@@ -370,7 +377,9 @@ import Testing
     }
 
     /// Fails if a hand-over the system never ends (a stuck extension: `waitForChanges` ignores cancellation) holds the
-    /// migration, and so the hub's registration, past the cap.
+    /// migration, and so the hub's registration, past the cap. Told by order, not by a clock: the fake holds the
+    /// hand-over until the test ends it, so a hub registered while it is still held was registered because the cap
+    /// ended the wait. (A 10 s bound ran out once while another suite held check.sh's one pool thread for seconds.)
     @MainActor @Test func aHandOverThatNeverEndsGivesUpAtTheCap() async throws {
         let (core, fake) = try Self.host()
         let host = FileProviderHost(core: core, domains: fake)
@@ -380,7 +389,8 @@ import Testing
         await fake.hold(.handOver)
         host.beginMigration()
         let registering = Task { @MainActor in await host.reconcile([hub]) }
-        let done = await Self.within("the hub registered", seconds: 10) { await fake.domains.contains { $0.id == hub.id } }
+        let done = await Self.within("the hub registered") { await fake.domains.contains { $0.id == hub.id } }
+        #expect(await fake.addedWhileHeld == [hub.id], "the hub was registered only once the hand-over ended, not at the cap")
         await fake.finish(.handOver)
         await registering.value
         #expect(done)
@@ -526,15 +536,31 @@ import Testing
         host.stop()
     }
 
-    /// A full folder in the hub is a link: fails if the extension's item for it is not a symbolic link to its place
-    /// (the Finder would show placeholders for files that are on this Mac), or may be changed from the Finder.
-    @Test func aFullFolderIsALinkItem() {
-        let link = FPProviderItem(FPItem(id: "F", parent: "root", name: "Music", kind: "symlink", symlinkTarget: "/Volumes/Disk/Music", caps: ["read"]))
-        #expect(link.contentType == .symbolicLink && link.symlinkTargetPath == "/Volumes/Disk/Music")
-        #expect(link.capabilities == [.allowsReading] && link.parentItemIdentifier == .rootContainer)
-        let folder = FPProviderItem(FPItem(id: "F:root", parent: "root", name: "Team", kind: "dir", caps: ["read", "write"]))
-        #expect(folder.itemIdentifier.rawValue == "F:root" && folder.contentType == .folder)
-        #expect(!folder.capabilities.contains(.allowsRenaming) && !folder.capabilities.contains(.allowsDeleting))
+    /// A full folder in the hub is a real folder (the user's decision, 2026-12-02): fails if its items are locked (an
+    /// item with no capability to change it is made read only and immutable by fileproviderd, and the Finder's copy out
+    /// then fails "you don't have permission"), if the Finder cannot move them to the Trash, if the system keeps a copy
+    /// of a file whose original at the folder's place changed (it must let go of it, not download a second copy), or
+    /// if the Finder offers to keep one on this Mac (it is here already).
+    @Test func aFullFolderIsARealFolder() throws {
+        let top = FPProviderItem(FPItem(id: "F:root", parent: "root", name: "Music", kind: "dir", caps: ["read", "write", "delete", "trash"], full: true))
+        #expect(top.contentType == .folder && top.parentItemIdentifier == .rootContainer && top.symlinkTargetPath == nil)
+        #expect(top.capabilities == [.allowsContentEnumerating, .allowsAddingSubItems, .allowsDeleting, .allowsTrashing])
+        #expect(!top.capabilities.contains(.allowsRenaming) && !top.capabilities.contains(.allowsReparenting))
+        let song = FPProviderItem(FPItem(id: "F:s", parent: "F:root", name: "song.mp3", kind: "file",
+                                         caps: ["read", "write", "rename", "reparent", "delete", "trash"], full: true))
+        #expect(song.capabilities == [.allowsReading, .allowsWriting, .allowsRenaming, .allowsReparenting, .allowsDeleting, .allowsTrashing])
+        #expect(song.fileSystemFlags.contains(.userWritable))
+        #expect(song.contentPolicy == .downloadLazilyAndEvictOnRemoteUpdate && top.contentPolicy == .downloadLazilyAndEvictOnRemoteUpdate)
+        #expect(song.userInfo?["full"] as? Bool == true && song.userInfo?["keep"] as? Bool == false)
+        // A read-only member's: read and delete, so never locked either.
+        let ro = FPProviderItem(FPItem(id: "F:s", parent: "F:root", name: "song.mp3", kind: "file", caps: ["read", "delete", "trash"], full: true))
+        #expect(!ro.capabilities.isEmpty && ro.capabilities != [.allowsReading])
+        // An on-demand folder's item is none of that.
+        let od = FPProviderItem(FPItem(id: "G:a", parent: "G:root", name: "a.txt", kind: "file", caps: ["read", "delete"]))
+        #expect(od.contentPolicy == .inherited && od.userInfo?["full"] as? Bool == false && !od.capabilities.contains(.allowsTrashing))
+        // A change answered without an item: it left the domain (trashed from its place), the system lets go of its copy.
+        let gone = try Self.decoder().decode(FPModified.self, from: Data(#"{"item":null,"fetch_content":false,"conflict_copy":null}"#.utf8))
+        #expect(gone.item == nil && !gone.fetchContent)
     }
 
     @Test func theNoticeIsTheCores() {
@@ -610,8 +636,9 @@ import Testing
         host.stop()
     }
 
-    /// The hub through the core's server, as the extension asks: fails if a full folder is not a link to its absolute
-    /// place, or an on-demand folder's items are not under the hub's identifiers.
+    /// The hub through the core's server, as the extension asks: fails if a full folder is not a folder of its own (a
+    /// link would be locked, and the Finder could not copy it out), or an on-demand folder's items are not under the
+    /// hub's identifiers.
     @Test func theHubListsEveryFolder() async throws {
         let (core, _) = try Self.host()
         var folders: [SyncFolder] = []
@@ -628,15 +655,13 @@ import Testing
         req.limit = 500
         // The client blocks its thread until the core answers: never a thread of Swift's cooperative pool (check.sh
         // runs the tests with one; blocked here, the other tests' tasks stalled and a 10 s wait timed out).
-        let top = try await Self.offPool { [req] in try FPClient(dir: dir, gate: nil).ask(req, as: FPPage.self).get().items }
+        let top = try await offPool { [req] in try FPClient(dir: dir, gate: nil).ask(req, as: FPPage.self).get().items }
         #expect(top.count == core.syncSnapshot().folders.count)
         let od = try #require(top.first { $0.id == core.syncHostHubItem(id: f.id) })
         #expect(od.kind == "dir" && od.parent == "root")
-        for link in top where link.kind == "symlink" {
-            #expect(link.symlinkTarget?.hasPrefix("/") == true && link.caps == ["read"])
-        }
+        #expect(top.allSatisfy { $0.kind == "dir" && $0.id.hasSuffix(":root") }, "every folder is a folder: \(top)")
         let (hubId, odId) = (hub.id, od.id)
-        let kids = try await Self.offPool { try FPClient(dir: dir, gate: nil).ask(FPRequest("children", folder: hubId, item: odId), as: FPPage.self).get().items }
+        let kids = try await offPool { try FPClient(dir: dir, gate: nil).ask(FPRequest("children", folder: hubId, item: odId), as: FPPage.self).get().items }
         #expect(!kids.isEmpty && kids.allSatisfy { $0.id.hasPrefix("\(f.id):") && $0.parent == od.id })
     }
 
@@ -659,17 +684,25 @@ import Testing
         await withCheckedContinuation { c in Thread { c.resume(returning: call()) }.start() }
     }
 
-    /// Runs a blocking call (the socket client waiting for the core) on a thread of its own, off Swift's cooperative
-    /// pool: blocking a pool thread stalls every other test's tasks.
-    static func offPool<T: Sendable>(_ call: @escaping @Sendable () throws -> T) async throws -> T {
-        try await withCheckedThrowingContinuation { c in Thread { c.resume(with: Result { try call() }) }.start() }
-    }
-
     static func host() throws -> (Core, FakeDomains) {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("seedwell-fp-\(UUID().uuidString)").path
         let core = try Core(options: CoreOptions(configDir: dir, mock: true, allowLoopbackTrackers: false, forbiddenRoot: nil))
         return (core, FakeDomains())
     }
+}
+
+/// Runs blocking work on a thread of its own, never on a thread of Swift's cooperative pool: the socket client waiting
+/// for the core, a core call that opens a state folder or draws pictures. check.sh runs the tests with one pool thread,
+/// shared by every test running at once (CI's Mac has three), and the host's work in other tests (the fake's actor, its
+/// detached calls) runs there: while one test blocks it, every other test's tasks stall. `chatImageLayoutSamples` held
+/// it about 5 s in a debug build, and `aHandOverThatNeverEndsGivesUpAtTheCap`'s wait ran out meanwhile.
+func offPool<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
+    try await withCheckedThrowingContinuation { c in Thread { c.resume(with: Result { try work() }) }.start() }
+}
+
+/// `offPool` for work that cannot fail.
+func offPool<T: Sendable>(_ work: @escaping @Sendable () -> T) async -> T {
+    await withCheckedContinuation { c in Thread { c.resume(returning: work()) }.start() }
 }
 
 /// Domains in memory: added switched off, as macOS adds them.
@@ -724,6 +757,9 @@ actor FakeDomains: FileProviderDomains {
         await withCheckedContinuation { gates[step]?.waiting = $0 }
     }
 
+    /// Domains added while a held hand-over had not ended (the host went on without it).
+    private(set) var addedWhileHeld: [String] = []
+
     private var failing = 0
     func failAdds(_ n: Int) { failing = n }
     private var stuck: Set<String> = []
@@ -741,6 +777,7 @@ actor FakeDomains: FileProviderDomains {
         }
         adds += 1
         steps.append("add \(id)")
+        if gates[.handOver]?.waiting != nil { addedWhileHeld.append(id) }
         await Task.yield()
         let name = name.isEmpty ? (emptyReadBack ?? name) : name
         if let i = domains.firstIndex(where: { $0.id == id }) {

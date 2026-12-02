@@ -58,17 +58,22 @@ struct CancelControl: View {
     }
 }
 
-/// The two actions of everything that is held or new (SPEC 7A.6), as the core gives them: **Cancel** and **Start**,
-/// right-aligned on the bottom line, Cancel first and Start (the default) last on the Mac. The keys (Return: Start,
-/// Escape: Cancel, ⇧Escape: Cancel keeping the `.torrent` file) are the core's, for the block that owns them. The ⇧
+/// The actions of everything that is held or new (SPEC 7A.6), as the core gives them: **Cancel** and **Start**,
+/// right-aligned on the bottom line, Cancel first and Start (the default) last on the Mac, and **Pause** at the leading
+/// edge where the core offers it (the notifier's blocks, the chooser window). The keys (Return: Start, Escape: Cancel,
+/// ⇧Escape: Cancel keeping the `.torrent` file) are the core's, for the block that owns them; Pause has none. The ⇧
 /// caption hangs under Cancel.
 struct HeldButtons: View {
     let actions: HeldActions
     let cancel: (_ keepFile: Bool) -> Void
     let start: () -> Void
+    var pause: () -> Void = {}
 
     var body: some View {
         HStack(spacing: 8) {
+            if let p = actions.pause {
+                Button(p.title, action: pause).help(p.help).disabled(!p.enabled)
+            }
             Spacer(minLength: 0)
             CancelControl(cancel: actions.cancel, keep: actions.keepFile, action: cancel)
             if let s = actions.start {

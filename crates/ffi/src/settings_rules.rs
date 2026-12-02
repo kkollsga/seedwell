@@ -1,6 +1,9 @@
 //! Settings › Rules (SPEC §7, §7E.1) as a view model every host draws (docs/CROSS-PLATFORM.md §1): Rules and Trackers,
-//! each a list on the left (the rules in their order with the Default rule under them; the tracker profiles) and the
-//! selected one's editor on the right, with its footer (what saving would change, Revert and Save). Rust decides every
+//! each a list on the left and the selected entry's editor on the right, with its footer (what saving would change,
+//! Revert, Save and Run on Existing). The Rules list is two groups, each checked top to bottom: **Seeding** (the rules
+//! in their order, the Default rule under them) and **Folders by content** (the user's own content groups, which match
+//! torrent names, then the built-in content types with their Incomplete and Finished folders, which apply to what no
+//! group takes). The Trackers list is the tracker profiles. Rust decides every
 //! word, the rows and their controls (the same [`SettingsControl`]s as the rest of Settings), what is dirty, and what
 //! each change does ([`rules_editor_apply`]); the host draws, keeps the [`RulesEditorState`], reads the preview and
 //! the counts from the core and runs the saves ([`RulesEffect`]).
@@ -10,7 +13,8 @@
 //! ([`RulesChange::TrackerFolders`]).
 
 use crate::row_text::category_label;
-use crate::settings::{DefaultRuleRecord, GoalKind, PrivateMatch, ProfileRecord, RulePreview, RuleRecord, RulesDoc};
+use crate::rule_run::{RuleRunPlan, RuleRunReport};
+use crate::settings::{CategoryLocationSetting, ContentGroupRecord, DefaultRuleRecord, GoalKind, PrivateMatch, ProfileRecord, RulePreview, RuleRecord, RulesDoc, VolumeWarning};
 use crate::settings_parse::{self as p, SettingsFieldKind};
 use crate::settings_view::{
     category_from_id, choice, duration, folder, goal_controls, group, idle_controls, on_goal_id, quiet_text, rate, row, settings_blank_rule,
@@ -19,7 +23,9 @@ use crate::settings_view::{
     SettingsValue, ToggleSpec, CATEGORIES, category_id,
 };
 use crate::settings_view_apply::{goal_edit, id, measure, on, on_goal, read_field};
-use crate::types::Priority;
+use crate::types::{Category, Priority};
+use seedwell_state::name_match::{SHORT_TERM, name_key};
+use seedwell_state::rules::{CONTENT_ICONS, DEFAULT_CONTENT_ICON};
 
 /// The id of a tracker-less torrent in a rule's trackers.
 const PUBLIC: &str = "public";
@@ -54,6 +60,21 @@ pub struct RulesEditorState {
     pub new_tracker: bool,
     /// What to select once the host has saved (`RulesSaved`, `ProfilesSaved`).
     pub after_save: Option<RulesAfterSave>,
+    /// The Folders by content entry shown instead of a rule: a content group's id, or `type.<category>`.
+    #[uniffi(default = None)]
+    pub folder: Option<String>,
+    /// The content group's unsaved edits.
+    #[uniffi(default = None)]
+    pub content_draft: Option<ContentGroupRecord>,
+    /// The content type's unsaved folders.
+    #[uniffi(default = None)]
+    pub category_draft: Option<CategoryLocationSetting>,
+    /// Run on Existing is being planned or run (its button waits).
+    #[uniffi(default = false)]
+    pub running: bool,
+    /// What the last Run on Existing did (the footer says it until the next change).
+    #[uniffi(default = None)]
+    pub run_report: Option<RuleRunReport>,
 }
 
 /// What to select once a save went through.
@@ -69,6 +90,10 @@ pub enum RulesAfterSave {
     LastTracker,
     /// The first tracker (the one shown was deleted).
     FirstTracker,
+    /// The content group added last.
+    LastContent,
+    /// The first content type (the group shown was deleted).
+    FirstType,
 }
 
 /// How many torrents a rule governs now (`Core::rule_preview(rules, id).affected`; `*` for the Default rule).
@@ -91,6 +116,17 @@ pub struct RulesEditorInput {
     pub counts: Vec<RuleCount>,
     /// Why the last save was refused.
     pub problems: Vec<String>,
+    /// Settings › the content types' own folders (`AppSettings.folders.categories`), and the app's folders they fall
+    /// back to, for Folders by content.
+    #[uniffi(default = [])]
+    pub categories: Vec<CategoryLocationSetting>,
+    #[uniffi(default = "")]
+    pub incomplete_dir: String,
+    #[uniffi(default = "")]
+    pub finished_dir: String,
+    /// The different-disk warnings of the saved folders (`Core::volume_warnings`).
+    #[uniffi(default = [])]
+    pub volume_warnings: Vec<VolumeWarning>,
 }
 
 /// A rule or a tracker in the list.
@@ -109,6 +145,26 @@ pub struct RulesListRow {
     pub enabled: bool,
     pub selected: bool,
     pub select: SettingsCommand,
+    /// A content group's icon id (`content_icons`), drawn instead of the badge.
+    pub icon: Option<String>,
+    /// A content type, drawn with its symbol instead of the badge.
+    pub category: Option<Category>,
+}
+
+/// A titled list of the Rules section: Seeding, or Folders by content.
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct RulesList {
+    pub id: String,
+    pub title: String,
+    /// Under the title.
+    pub note: String,
+    /// The entries that can be dragged into another order ([`RulesChange::MoveRule`], [`RulesChange::MoveContent`]).
+    pub rows: Vec<RulesListRow>,
+    /// Under them, apart and fixed: the Default rule, the content types.
+    pub fixed: Vec<RulesListRow>,
+    /// The list's quiet line while `rows` is empty.
+    pub empty: Option<String>,
+    pub buttons: SettingsListButtons,
 }
 
 /// The editor's footer: what saving would do (or why it was refused), Revert and Save.
@@ -119,6 +175,8 @@ pub struct RulesFooter {
     pub problem: bool,
     pub revert: SettingsButton,
     pub save: SettingsButton,
+    /// Run on Existing: the saved entry applied to the torrents already here, after a question that says what it does.
+    pub run: Option<SettingsButton>,
 }
 
 /// The Rules tab.
@@ -134,6 +192,9 @@ pub struct RulesEditorModel {
     pub reorderable: bool,
     /// Under the rules, apart: the Default rule.
     pub default_row: Option<RulesListRow>,
+    /// The Rules section's lists, top to bottom: Seeding, Folders by content (the Trackers section: none, it draws
+    /// `rows`). `rows`, `default_row`, `note` and `list_buttons` repeat the Seeding list for hosts that draw only it.
+    pub lists: Vec<RulesList>,
     /// The list's quiet line while it is empty.
     pub empty: Option<String>,
     pub list_buttons: SettingsListButtons,
@@ -178,6 +239,23 @@ pub enum RulesChange {
     /// The host saved what [`RulesEffect`] asked for: the rules or the profiles as the core returned them.
     RulesSaved { rules: RulesDoc },
     ProfilesSaved { profiles: Vec<ProfileRecord> },
+    /// A Folders by content entry clicked: a content group's id, or `type.<category>`.
+    SelectFolder { id: String },
+    AddContent,
+    RemoveContent,
+    /// A content group dragged from `from` to before the group at `to` (`to` = the count: last).
+    MoveContent { from: u32, to: u32 },
+    /// "Add Name": a new, empty name term.
+    AddTerm,
+    RemoveTerm { index: u32 },
+    /// "Run on Existing…" clicked.
+    RunOnExisting,
+    /// The host has the plan of [`RulesEffect::PlanRun`].
+    RunPlanned { plan: RuleRunPlan },
+    /// The user agreed to the plan's question.
+    Run { plan: RuleRunPlan },
+    /// The host ran [`RulesEffect::Run`]: its report.
+    RunDone { report: RuleRunReport },
 }
 
 /// A save the host runs; then it sends `RulesSaved` or `ProfilesSaved` with what the core returned, or shows the
@@ -188,6 +266,15 @@ pub enum RulesEffect {
     SaveRules { rules: RulesDoc },
     /// `Core::profiles_save(profiles)`.
     SaveProfiles { profiles: Vec<ProfileRecord> },
+    /// The content type's folders into the settings (`AppSettings.folders.categories`, saved as any setting).
+    SaveCategory { setting: CategoryLocationSetting },
+    /// `Core::rule_run_plan(rule_id)` off the UI thread, then [`RulesChange::RunPlanned`] (on failure: `RunDone` with
+    /// the reason).
+    PlanRun { rule_id: String },
+    /// Ask the question (its choice sends [`RulesChange::Run`]).
+    Ask { question: SettingsQuestion },
+    /// `Core::rule_run(plan)` off the UI thread, then [`RulesChange::RunDone`].
+    Run { plan: RuleRunPlan },
 }
 
 /// What [`rules_editor_apply`] made of a change.
@@ -218,6 +305,11 @@ pub fn rules_editor_state() -> RulesEditorState {
         tracker_draft: None,
         new_tracker: false,
         after_save: None,
+        folder: None,
+        content_draft: None,
+        category_draft: None,
+        running: false,
+        run_report: None,
     }
 }
 
@@ -265,10 +357,70 @@ fn tracker_dirty(s: &RulesEditorState, profiles: &[ProfileRecord]) -> bool {
     s.new_tracker || shown_tracker(s, profiles).as_ref() != saved_tracker(s, profiles)
 }
 
-/// The rules with the rule shown as edited, and its id (`*`: the Default rule): what `Core::rule_preview` takes.
+/// What the Folders by content selection names.
+enum Folder<'a> {
+    Group(&'a ContentGroupRecord),
+    Type(Category),
+}
+
+fn saved_folder<'a>(s: &RulesEditorState, doc: &'a RulesDoc) -> Option<Folder<'a>> {
+    let id = s.folder.as_deref()?;
+    if let Some(c) = id.strip_prefix("type.") {
+        return category_from_id(c).map(Folder::Type);
+    }
+    doc.content.iter().find(|g| g.rule.id == id).map(Folder::Group)
+}
+
+fn shown_content(s: &RulesEditorState, doc: &RulesDoc) -> Option<ContentGroupRecord> {
+    match saved_folder(s, doc)? {
+        Folder::Group(saved) => Some(s.content_draft.clone().filter(|d| d.rule.id == saved.rule.id).unwrap_or_else(|| saved.clone())),
+        Folder::Type(_) => None,
+    }
+}
+
+fn saved_category(c: Category, list: &[CategoryLocationSetting]) -> CategoryLocationSetting {
+    list.iter().find(|x| x.category == c).cloned().unwrap_or(CategoryLocationSetting { category: c, incomplete_dir: None, finished_dir: None })
+}
+
+fn shown_category(s: &RulesEditorState, i: &RulesEditorInput) -> Option<CategoryLocationSetting> {
+    match saved_folder(s, &i.rules)? {
+        Folder::Type(c) => Some(s.category_draft.clone().filter(|d| d.category == c).unwrap_or_else(|| saved_category(c, &i.categories))),
+        Folder::Group(_) => None,
+    }
+}
+
+/// The entry shown has unsaved edits.
+fn entry_dirty(s: &RulesEditorState, i: &RulesEditorInput) -> bool {
+    match saved_folder(s, &i.rules) {
+        Some(Folder::Group(saved)) => shown_content(s, &i.rules).as_ref() != Some(saved),
+        Some(Folder::Type(c)) => shown_category(s, i) != Some(saved_category(c, &i.categories)),
+        None => rule_dirty(s, &i.rules),
+    }
+}
+
+/// The id of the entry shown, as `Core::rule_preview` and `Core::rule_run_plan` take it.
+fn entry_id(s: &RulesEditorState, doc: &RulesDoc) -> String {
+    match saved_folder(s, doc) {
+        Some(Folder::Group(g)) => g.rule.id.clone(),
+        Some(Folder::Type(c)) => format!("type.{}", category_id(c)),
+        None => saved_rule(s, doc).map_or_else(|| "*".into(), |r| r.id.clone()),
+    }
+}
+
+/// The rules with the entry shown as edited, and its id (`*`: the Default rule; a content group's id; `type.tv`):
+/// what `Core::rule_preview` takes.
 #[uniffi::export]
 pub fn rules_editor_preview_query(state: RulesEditorState, rules: RulesDoc) -> RulePreviewQuery {
     let mut doc = rules.clone();
+    if state.folder.is_some() && saved_folder(&state, &rules).is_some() {
+        if let Some(g) = shown_content(&state, &rules)
+            && let Some(x) = doc.content.iter_mut().find(|x| x.rule.id == g.rule.id)
+        {
+            *x = g;
+        }
+        let rule_id = entry_id(&state, &rules);
+        return RulePreviewQuery { rules: doc, rule_id };
+    }
     match shown_rule(&state, &rules) {
         Some(r) => {
             let id = r.id.clone();
@@ -365,49 +517,147 @@ fn count(i: &RulesEditorInput, id: &str) -> Option<u32> {
     i.counts.iter().find(|c| c.rule_id == id).map(|c| c.count)
 }
 
+fn list_row(id: &str, title: String, subtitle: String, select: RulesChange) -> RulesListRow {
+    RulesListRow {
+        id: id.into(),
+        badge: None,
+        new: false,
+        title,
+        subtitle,
+        count: None,
+        enabled: true,
+        selected: false,
+        select: rules_cmd(select),
+        icon: None,
+        category: None,
+    }
+}
+
 fn rules_list(i: &RulesEditorInput) -> (Vec<RulesListRow>, RulesListRow) {
     let s = &i.state;
+    let on_rules = s.folder.is_none() || saved_folder(s, &i.rules).is_none();
     let rows = i
         .rules
         .rules
         .iter()
         .enumerate()
         .map(|(n, r)| RulesListRow {
-            id: r.id.clone(),
             badge: Some((n + 1).to_string()),
-            new: false,
-            title: r.name.clone(),
-            subtitle: rule_summary(r),
             count: count(i, &r.id),
             enabled: r.enabled,
-            selected: s.rule.as_deref() == Some(r.id.as_str()) && saved_rule(s, &i.rules).is_some(),
-            select: rules_cmd(RulesChange::SelectRule { id: Some(r.id.clone()) }),
+            selected: on_rules && s.rule.as_deref() == Some(r.id.as_str()) && saved_rule(s, &i.rules).is_some(),
+            ..list_row(&r.id, r.name.clone(), rule_summary(r), RulesChange::SelectRule { id: Some(r.id.clone()) })
         })
         .collect();
     let default_row = RulesListRow {
-        id: "*".into(),
         badge: Some("·".into()),
-        new: false,
-        title: "Default".into(),
-        subtitle: format!("everything else · {}", p::settings_goal_summary(i.rules.default_rule.goal)),
         count: count(i, "*"),
-        enabled: true,
-        selected: saved_rule(s, &i.rules).is_none(),
-        select: rules_cmd(RulesChange::SelectRule { id: None }),
+        selected: on_rules && saved_rule(s, &i.rules).is_none(),
+        ..list_row("*", "Default".into(), format!("everything else · {}", p::settings_goal_summary(i.rules.default_rule.goal)), RulesChange::SelectRule { id: None })
     };
     (rows, default_row)
 }
 
-/// Default, Unlimited, or a limit (with `allow_default`: a rule's, which may follow the Default rule's).
-fn limit_controls(limit: Option<u64>, allow_default: bool) -> Vec<SettingsControl> {
+/// "below deck, the traitors · TV · own folders".
+fn content_summary(g: &ContentGroupRecord) -> String {
+    let mut parts = Vec::new();
+    let terms: Vec<&str> = g.terms.iter().map(|t| t.trim()).filter(|t| !t.is_empty()).collect();
+    parts.push(match terms.len() {
+        0 => "no names yet".to_string(),
+        1..=3 => terms.join(", "),
+        n => format!("{}, … ({n} names)", terms[..2].join(", ")),
+    });
+    if !g.rule.categories.is_empty() {
+        parts.push(g.rule.categories.iter().map(|c| category_label(*c)).collect::<Vec<_>>().join("/"));
+    }
+    if g.incomplete_location.is_some() || g.rule.finished_location.is_some() {
+        parts.push("own folders".into());
+    }
+    if seeding_set(&g.rule) {
+        parts.push("seeding".into());
+    }
+    parts.join(" · ")
+}
+
+fn seeding_set(r: &RuleRecord) -> bool {
+    r.goal.is_some() || r.min_seed_secs.is_some() || r.idle_below_bytes.is_some() || r.priority.is_some() || r.on_goal.is_some() || r.up_limit.is_some()
+}
+
+fn type_own(c: &CategoryLocationSetting) -> bool {
+    c.incomplete_dir.is_some() || c.finished_dir.is_some()
+}
+
+/// Folders by content: the user's groups (in their order; checked first), then the content types.
+fn content_list(i: &RulesEditorInput) -> RulesList {
+    let s = &i.state;
+    let shown = s.folder.as_deref().filter(|_| saved_folder(s, &i.rules).is_some());
+    let rows = i
+        .rules
+        .content
+        .iter()
+        .map(|g| RulesListRow {
+            count: count(i, &g.rule.id),
+            enabled: g.rule.enabled,
+            selected: shown == Some(g.rule.id.as_str()),
+            icon: Some(seedwell_state::rules::content_icon(&g.icon).into()),
+            ..list_row(&g.rule.id, g.rule.name.clone(), content_summary(g), RulesChange::SelectFolder { id: g.rule.id.clone() })
+        })
+        .collect();
+    let fixed = CATEGORIES
+        .iter()
+        .map(|&c| {
+            let id = format!("type.{}", category_id(c));
+            let own = type_own(&saved_category(c, &i.categories));
+            RulesListRow {
+                count: count(i, &id),
+                selected: shown == Some(id.as_str()),
+                category: Some(c),
+                ..list_row(&id, category_label(c), if own { "own folders" } else { "same as Settings › Folders" }.into(), RulesChange::SelectFolder { id: id.clone() })
+            }
+        })
+        .collect();
+    let group_shown = matches!(saved_folder(s, &i.rules), Some(Folder::Group(_)));
+    RulesList {
+        id: "content".into(),
+        title: "Folders by content".into(),
+        note: "Your groups match names and come first; a content type takes the rest.".into(),
+        rows,
+        fixed,
+        empty: None,
+        buttons: SettingsListButtons {
+            add: styled_button("Add a content group", "Add a group that matches torrent names, such as “Reality”", SettingsButtonStyle::Normal, true, rules_cmd(RulesChange::AddContent)),
+            remove: styled_button("Delete the group", "Delete the group (content types cannot be deleted)", SettingsButtonStyle::Normal, group_shown, rules_cmd(RulesChange::RemoveContent)),
+        },
+    }
+}
+
+/// How a rule's or a group's seeding fields read when unset: the Default rule's, or the Seeding rules'.
+#[derive(Clone, Copy)]
+struct Inherit {
+    /// The goal and the action at goal: "Same as Default".
+    same: &'static str,
+    /// The priority's segment and the limit's menu: "Default".
+    short: &'static str,
+    /// The inactive condition: "Same as Settings".
+    idle: &'static str,
+    /// The upload limit's menu: "Default".
+    limit: &'static str,
+}
+
+const FROM_DEFAULT: Inherit = Inherit { same: "Same as Default", short: "Default", idle: "Same as Settings", limit: "Default" };
+const FROM_SEEDING: Inherit = Inherit { same: "From the Seeding rules", short: "Rules", idle: "From the Seeding rules", limit: "From the Seeding rules" };
+
+/// Default, Unlimited, or a limit (with `inherit`: a rule's or a group's, which may follow the rules above it).
+fn limit_controls(limit: Option<u64>, inherit: Option<Inherit>) -> Vec<SettingsControl> {
+    let allow_default = inherit.is_some();
     let mode = match limit {
         None if allow_default => "default",
         None | Some(0) => "unlimited",
         Some(_) => "limit",
     };
     let mut options = Vec::new();
-    if allow_default {
-        options.push(opt("default", "Default"));
+    if let Some(h) = inherit {
+        options.push(opt("default", h.limit));
     }
     options.push(opt("unlimited", "Unlimited"));
     options.push(opt("limit", "Limit"));
@@ -432,7 +682,25 @@ fn min_seed_controls(secs: Option<u64>) -> Vec<SettingsControl> {
 
 const LOCATION_HINT: &str = "A folder. Empty = the Finished location (or the content type's).";
 
-fn rule_editor(i: &RulesEditorInput, r: &RuleRecord) -> Vec<SettingsGroup> {
+fn name_row(id: &str, name: &str) -> SettingsRow {
+    row(id, "Name", None, vec![SettingsControl::Field {
+        key: SettingKey::RuleName,
+        kind: SettingsFieldKind::Text,
+        text: name.into(),
+        placeholder: String::new(),
+        units: Vec::new(),
+        unit: String::new(),
+        width: 250,
+        trailing: false,
+        live: true,
+        enabled: true,
+        help: None,
+        identifier: None,
+    }])
+}
+
+/// The tracker, content type and private conditions of a rule or a group.
+fn condition_rows(i: &RulesEditorInput, r: &RuleRecord, prefix: &str) -> Vec<SettingsRow> {
     let trackers = i
         .profiles
         .iter()
@@ -442,48 +710,37 @@ fn rule_editor(i: &RulesEditorInput, r: &RuleRecord) -> Vec<SettingsGroup> {
     let tracker_title = if r.tracker_ids.is_empty() { "Any".into() } else { r.tracker_ids.iter().map(|t| tracker_name(t, &i.profiles)).collect::<Vec<_>>().join(", ") };
     let mut chips = vec![SettingsCheck { id: "any".into(), title: "Any".into(), checked: r.categories.is_empty() }];
     chips.extend(CATEGORIES.iter().map(|&c| SettingsCheck { id: category_id(c).into(), title: category_label(c), checked: r.categories.contains(&c) }));
-    let matching = group(
-        "rule.match",
-        "Match",
-        vec![
-            row("rule.name", "Name", None, vec![SettingsControl::Field {
-                key: SettingKey::RuleName,
-                kind: SettingsFieldKind::Text,
-                text: r.name.clone(),
-                placeholder: String::new(),
-                units: Vec::new(),
-                unit: String::new(),
-                width: 250,
-                trailing: false,
-                live: true,
-                enabled: true,
-                help: None,
-                identifier: None,
-            }]),
-            row("rule.trackers", "Tracker", Some("Torrents of these trackers. None ticked = any."), vec![SettingsControl::Checklist {
-                key: SettingKey::RuleTrackers,
-                title: tracker_title,
-                checks: trackers,
-            }]),
-            row("rule.types", "Content type", None, vec![SettingsControl::Chips {
-                key: SettingKey::RuleCategories,
-                checks: chips,
-                help_on: "Stop matching {}".into(),
-                help_off: "Match {}".into(),
-            }]),
-            row("rule.private", "Private torrents", None, vec![choice(
-                SettingKey::RulePrivate,
-                SettingsChoiceStyle::Menu,
-                vec![opt("any", "Any"), opt("private", "Private only"), opt("public", "Public only")],
-                private_id(r.private_match),
-            )]),
-            row("rule.enabled", "Enabled", None, vec![ToggleSpec { help: "Turn this rule on or off".into(), ..switch_spec(SettingKey::RuleEnabled, r.enabled) }.into()]),
-        ],
-    );
+    vec![
+        row(&format!("{prefix}.trackers"), "Tracker", Some("Torrents of these trackers. None ticked = any."), vec![SettingsControl::Checklist {
+            key: SettingKey::RuleTrackers,
+            title: tracker_title,
+            checks: trackers,
+        }]),
+        row(&format!("{prefix}.types"), "Content type", None, vec![SettingsControl::Chips {
+            key: SettingKey::RuleCategories,
+            checks: chips,
+            help_on: "Stop matching {}".into(),
+            help_off: "Match {}".into(),
+        }]),
+        row(&format!("{prefix}.private"), "Private torrents", None, vec![choice(
+            SettingKey::RulePrivate,
+            SettingsChoiceStyle::Menu,
+            vec![opt("any", "Any"), opt("private", "Private only"), opt("public", "Public only")],
+            private_id(r.private_match),
+        )]),
+    ]
+}
+
+fn enabled_row(id: &str, what: &str, on: bool) -> SettingsRow {
+    row(id, "Enabled", None, vec![ToggleSpec { help: format!("Turn this {what} on or off"), ..switch_spec(SettingKey::RuleEnabled, on) }.into()])
+}
+
+/// Goal, minimum seed time, inactive seeds and the action at goal of a rule or a group.
+fn finish_rows(r: &RuleRecord, prefix: &str, h: Inherit) -> Vec<SettingsRow> {
     let mut goal = vec![choice(
         SettingKey::RuleGoalMode,
         SettingsChoiceStyle::Menu,
-        vec![opt("default", "Same as Default"), opt("custom", "Custom")],
+        vec![opt("default", h.same), opt("custom", "Custom")],
         if r.goal.is_some() { "custom" } else { "default" },
     )];
     if let Some(g) = &r.goal {
@@ -497,45 +754,58 @@ fn rule_editor(i: &RulesEditorInput, r: &RuleRecord) -> Vec<SettingsGroup> {
     let mut idle = vec![choice(
         SettingKey::RuleIdleMode,
         SettingsChoiceStyle::Menu,
-        vec![opt("settings", "Same as Settings"), opt("off", "Off"), opt("custom", "Custom")],
+        vec![opt("settings", h.idle), opt("off", "Off"), opt("custom", "Custom")],
         idle_mode,
     )];
     if let Some(b) = r.idle_below_bytes.filter(|b| *b > 0) {
         idle.extend(idle_controls(Some("Less than"), SettingKey::RuleIdleSize, SettingKey::RuleIdleHours, b, r.idle_hours));
     }
-    let finish = group(
-        "rule.finish",
-        "When the download finishes",
-        vec![
-            row("rule.goal", "Goal", Some("Same as Default = this rule changes nothing here"), goal),
-            row("rule.min-seed", "Minimum seed time", Some("Never stops earlier, even if the ratio is met. Hit-and-run protection."), min_seed_controls(r.min_seed_secs)),
-            row("rule.idle", "Inactive seeds", Some("Stops a seed that uploads less than this in the last hours of seeding. Never before the minimum seed time."), idle),
-            row("rule.on-goal", "At goal", None, vec![choice(
-                SettingKey::RuleOnGoal,
-                SettingsChoiceStyle::Menu,
-                vec![opt("default", "Same as Default"), opt("stop-keep", "Stop, keep in list"), opt("remove-keep-files", "Remove, keep files")],
-                r.on_goal.map_or("default", on_goal_id),
-            )]),
-        ],
-    );
+    let goal_hint = format!("{} = this {} changes nothing here", h.same, if prefix == "rule" { "rule" } else { "group" });
+    vec![
+        row(&format!("{prefix}.goal"), "Goal", Some(&goal_hint), goal),
+        row(&format!("{prefix}.min-seed"), "Minimum seed time", Some(if prefix == "rule" {
+            "Never stops earlier, even if the ratio is met. Hit-and-run protection."
+        } else {
+            "Can make a tracker's minimum longer, never shorter: hit-and-run protection always holds."
+        }), min_seed_controls(r.min_seed_secs)),
+        row(&format!("{prefix}.idle"), "Inactive seeds", Some("Stops a seed that uploads less than this in the last hours of seeding. Never before the minimum seed time."), idle),
+        row(&format!("{prefix}.on-goal"), "At goal", None, vec![choice(
+            SettingKey::RuleOnGoal,
+            SettingsChoiceStyle::Menu,
+            vec![opt("default", h.same), opt("stop-keep", "Stop, keep in list"), opt("remove-keep-files", "Remove, keep files")],
+            r.on_goal.map_or("default", on_goal_id),
+        )]),
+    ]
+}
+
+fn priority_row(r: &RuleRecord, prefix: &str, h: Inherit) -> SettingsRow {
+    row(&format!("{prefix}.priority"), "Priority", Some("Jumps the queue, gets bandwidth and upload slots first."), vec![choice(
+        SettingKey::RulePriority,
+        SettingsChoiceStyle::Segmented,
+        vec![opt("default", h.short), opt("low", "Low"), opt("normal", "Normal"), opt("high", "★ High")],
+        priority_id(r.priority),
+    )])
+}
+
+fn rule_editor(i: &RulesEditorInput, r: &RuleRecord) -> Vec<SettingsGroup> {
+    let mut rows = vec![name_row("rule.name", &r.name)];
+    rows.extend(condition_rows(i, r, "rule"));
+    rows.push(enabled_row("rule.enabled", "rule", r.enabled));
+    let matching = group("rule.match", "Match", rows);
+    let finish = group("rule.finish", "When the download finishes", finish_rows(r, "rule", FROM_DEFAULT));
     let place = group(
         "rule.place",
         "Priority & location",
         vec![
-            row("rule.priority", "Priority", Some("Jumps the queue, gets bandwidth and upload slots first."), vec![choice(
-                SettingKey::RulePriority,
-                SettingsChoiceStyle::Segmented,
-                vec![opt("default", "Default"), opt("low", "Low"), opt("normal", "Normal"), opt("high", "★ High")],
-                priority_id(r.priority),
-            )]),
+            priority_row(r, "rule", FROM_DEFAULT),
             row("rule.location", "Files go to", Some(LOCATION_HINT), vec![folder(SettingKey::RuleLocation, r.finished_location.as_deref().unwrap_or(""), "Default", 250, true)]),
-            row("rule.limit", "Upload limit", None, limit_controls(r.up_limit, true)),
+            row("rule.limit", "Upload limit", None, limit_controls(r.up_limit, Some(FROM_DEFAULT))),
         ],
     );
-    vec![matching, finish, place]
+    vec![matching, finish, place, matches_group(i)]
 }
 
-fn default_editor(d: &DefaultRuleRecord) -> Vec<SettingsGroup> {
+fn default_editor(i: &RulesEditorInput, d: &DefaultRuleRecord) -> Vec<SettingsGroup> {
     vec![
         group(
             "default.applies",
@@ -567,10 +837,171 @@ fn default_editor(d: &DefaultRuleRecord) -> Vec<SettingsGroup> {
                     priority_id(Some(d.priority)),
                 )]),
                 row("default.location", "Files go to", Some(LOCATION_HINT), vec![folder(SettingKey::RuleLocation, d.finished_location.as_deref().unwrap_or(""), "Default", 250, true)]),
-                row("default.limit", "Upload limit", None, limit_controls(d.up_limit, false)),
+                row("default.limit", "Upload limit", None, limit_controls(d.up_limit, None)),
             ],
         ),
+        matches_group(i),
     ]
+}
+
+/// The torrents the entry applies to, by name, with what else decides for them (`Core::rule_preview`'s `matches`).
+fn matches_group(i: &RulesEditorInput) -> SettingsGroup {
+    let pv = &i.preview;
+    let mut rows: Vec<SettingsRow> = pv
+        .matches
+        .iter()
+        .enumerate()
+        .map(|(n, m)| SettingsRow {
+            id: format!("matches.{n}"),
+            label: m.name.clone(),
+            hint: None,
+            // Across the row: a release name is long, and the label column would break it inside a word.
+            style: SettingsRowStyle::Wide,
+            quiet: false,
+            controls: if m.note.is_empty() { Vec::new() } else { vec![quiet_text(m.note.clone())] },
+        })
+        .collect();
+    let more = pv.affected.saturating_sub(pv.matches.len() as u32);
+    if more > 0 {
+        rows.push(note("matches.more", &format!("and {more} more")));
+    }
+    if rows.is_empty() {
+        rows.push(SettingsRow { id: "matches.none".into(), label: "No torrent here now.".into(), hint: None, style: SettingsRowStyle::Empty, quiet: true, controls: Vec::new() });
+    }
+    group("matches", "Applies to", rows)
+}
+
+/// The editor of a content group: what it is, the names it matches, further conditions, its folders and, optionally,
+/// its seeding.
+fn content_editor(i: &RulesEditorInput, g: &ContentGroupRecord) -> Vec<SettingsGroup> {
+    let r = &g.rule;
+    let icon = seedwell_state::rules::content_icon(&g.icon);
+    let about = group(
+        "content.group",
+        "Content group",
+        vec![
+            name_row("content.name", &r.name),
+            row("content.icon", "Icon", Some("Shown where the torrent's content type shows: its row, the notifier, Get Info."), vec![SettingsControl::IconGrid {
+                key: SettingKey::ContentIcon,
+                icons: CONTENT_ICONS.iter().map(|(id, title)| SettingsCheck { id: (*id).into(), title: (*title).into(), checked: *id == icon }).collect(),
+                help: "{}".into(),
+            }]),
+            enabled_row("content.enabled", "group", r.enabled),
+        ],
+    );
+    let mut terms: Vec<SettingsRow> = vec![note(
+        "content.terms-note",
+        "A torrent is in this group when its name contains one of these. Case, accents, spaces and punctuation do not count: “below deck” finds Below.Deck, below_deck and BelowDeck.",
+    )];
+    for (n, t) in g.terms.iter().enumerate() {
+        let key = name_key(t);
+        // Under the name, a row of its own (beside the field it would cover the remove button).
+        let warning = if key.is_empty() && !t.trim().is_empty() {
+            Some(format!("“{}” matches nothing: it has no letter or digit.", t.trim()))
+        } else if !key.is_empty() && key.chars().count() < SHORT_TERM {
+            Some(format!("“{}” is short: it is found inside many names. Check Applies to below.", t.trim()))
+        } else {
+            None
+        };
+        terms.push(SettingsRow {
+            id: format!("content.term.{n}"),
+            label: String::new(),
+            hint: None,
+            style: SettingsRowStyle::Wide,
+            quiet: false,
+            controls: vec![
+                SettingsControl::Field {
+                    key: SettingKey::ContentTerm { index: n as u32 },
+                    kind: SettingsFieldKind::Text,
+                    text: t.clone(),
+                    placeholder: "A show, a series, a word in the name".into(),
+                    units: Vec::new(),
+                    unit: String::new(),
+                    width: 320,
+                    trailing: false,
+                    live: true,
+                    enabled: true,
+                    help: None,
+                    identifier: None,
+                },
+                SettingsControl::Button {
+                    action: styled_button("Remove this name", "Remove this name", SettingsButtonStyle::Remove, true, rules_cmd(RulesChange::RemoveTerm { index: n as u32 })),
+                },
+            ],
+        });
+        if let Some(w) = warning {
+            terms.push(SettingsRow { id: format!("content.term.{n}.warning"), label: w, hint: None, style: SettingsRowStyle::Warning, quiet: false, controls: Vec::new() });
+        }
+    }
+    terms.push(SettingsRow {
+        id: "content.add-term".into(),
+        label: String::new(),
+        hint: None,
+        style: SettingsRowStyle::Wide,
+        quiet: false,
+        controls: vec![SettingsControl::Button {
+            action: styled_button("Add Name", "Add a name this group matches", SettingsButtonStyle::Add, true, rules_cmd(RulesChange::AddTerm)),
+        }],
+    });
+    let names = group("content.terms", "Names", terms);
+    let only = group("content.match", "Only when", condition_rows(i, r, "content"));
+    let folders = group(
+        "content.folders",
+        "Folders",
+        vec![
+            row("content.incomplete", "Incomplete", Some("Empty = as the torrent would without this group (its tracker's, content type's or Settings' folder)."), vec![folder(
+                SettingKey::ContentIncomplete,
+                g.incomplete_location.as_deref().unwrap_or(""),
+                "Default",
+                250,
+                true,
+            )]),
+            row("content.finished", "Finished", Some("Comes before a tracker's and a rule's folder. Empty = as without this group."), vec![folder(
+                SettingKey::RuleLocation,
+                r.finished_location.as_deref().unwrap_or(""),
+                "Default",
+                250,
+                true,
+            )]),
+        ],
+    );
+    let mut seeding = vec![note(
+        "content.seeding-note",
+        "Optional. On a public torrent, what you set here replaces the Seeding rules' value, field by field. On private trackers, and where a tracker's own rule applies, this group can only seed longer: its goal must also be met, the rule's action at goal stays, and the upload limit, priority and minimum seed time never go lower.",
+    )];
+    seeding.extend(finish_rows(r, "content", FROM_SEEDING));
+    seeding.push(priority_row(r, "content", FROM_SEEDING));
+    seeding.push(row("content.limit", "Upload limit", None, limit_controls(r.up_limit, Some(FROM_SEEDING))));
+    vec![about, names, only, folders, group("content.seeding", "Seeding", seeding), matches_group(i)]
+}
+
+/// The editor of a content type: its own Incomplete and Finished folders.
+fn category_editor(i: &RulesEditorInput, c: &CategoryLocationSetting) -> Vec<SettingsGroup> {
+    let label = category_label(c.category);
+    let mut rows = vec![
+        note(
+            "type.note",
+            &format!("Torrents detected as {label} that no group above takes. A tracker's own folders and a rule's folder come first."),
+        ),
+        row("type.incomplete", "Incomplete", Some(&format!("Default: {}", i.incomplete_dir)), vec![folder(
+            SettingKey::TypeIncompleteDir { category: c.category },
+            c.incomplete_dir.as_deref().unwrap_or(""),
+            "Default",
+            250,
+            true,
+        )]),
+        row("type.finished", "Finished", Some(&format!("Default: {}", i.finished_dir)), vec![folder(
+            SettingKey::TypeFinishedDir { category: c.category },
+            c.finished_dir.as_deref().unwrap_or(""),
+            "Default",
+            250,
+            true,
+        )]),
+    ];
+    if i.volume_warnings.iter().any(|w| w.category == Some(c.category)) {
+        rows.push(crate::settings_view::warning_row("type.warning"));
+    }
+    vec![group("type.folders", &label, rows), matches_group(i)]
 }
 
 fn plain(t: impl Into<String>) -> SettingsTextRun {
@@ -581,10 +1012,16 @@ fn bold(t: impl Into<String>) -> SettingsTextRun {
     SettingsTextRun { text: t.into(), bold: true }
 }
 
-fn rules_footer(i: &RulesEditorInput, is_default: bool, dirty: bool) -> RulesFooter {
+/// The footer of the entry shown: what saving would change (or why it was refused, or what Run on Existing did),
+/// Revert, Save and Run on Existing.
+fn rules_footer(i: &RulesEditorInput, what: &str, is_default: bool, dirty: bool) -> RulesFooter {
     let pv = &i.preview;
+    let s = &i.state;
+    let report = s.run_report.as_ref().filter(|_| !dirty && i.problems.is_empty());
     let runs = if !i.problems.is_empty() {
         vec![plain(i.problems.join(" "))]
+    } else if let Some(r) = report {
+        vec![plain(r.text.clone())]
     } else if is_default {
         let mut r = vec![plain("Applies to "), bold(format!("{} torrents", pv.affected)), plain(".")];
         if pv.changed > 0 {
@@ -603,40 +1040,71 @@ fn rules_footer(i: &RulesEditorInput, is_default: bool, dirty: bool) -> RulesFoo
         }
         r
     };
+    let run_help = if dirty {
+        format!("Save the {what} first: Run on Existing applies what is saved")
+    } else if s.running {
+        "Working out what it would do…".into()
+    } else {
+        format!("Apply this {what} to the torrents already here. It says what it will do first.")
+    };
     RulesFooter {
         runs,
-        problem: !i.problems.is_empty(),
-        revert: styled_button("Revert", "Discard unsaved changes to this rule", SettingsButtonStyle::Normal, dirty, rules_cmd(RulesChange::Revert)),
-        save: styled_button("Save Rule", "Save this rule", SettingsButtonStyle::Prominent, dirty, rules_cmd(RulesChange::Save)),
+        problem: !i.problems.is_empty() || report.is_some_and(|r| r.problem),
+        revert: styled_button("Revert", &format!("Discard unsaved changes to this {what}"), SettingsButtonStyle::Normal, dirty, rules_cmd(RulesChange::Revert)),
+        save: styled_button(&format!("Save {}", title_case(what)), &format!("Save this {what}"), SettingsButtonStyle::Prominent, dirty, rules_cmd(RulesChange::Save)),
+        run: Some(styled_button("Run on Existing…", &run_help, SettingsButtonStyle::Normal, !dirty && !s.running, rules_cmd(RulesChange::RunOnExisting))),
     }
+}
+
+fn title_case(w: &str) -> String {
+    let mut c = w.chars();
+    c.next().map_or_else(String::new, |f| f.to_uppercase().chain(c).collect())
 }
 
 fn rules_model(i: &RulesEditorInput, sections: Vec<SettingsOption>) -> RulesEditorModel {
     let s = &i.state;
     let (rows, default_row) = rules_list(i);
-    let is_default = saved_rule(s, &i.rules).is_none();
-    let groups = match shown_rule(s, &i.rules) {
-        Some(r) => rule_editor(i, &r),
-        None => default_editor(&shown_default(s, &i.rules)),
+    let folder = saved_folder(s, &i.rules);
+    let is_default = folder.is_none() && saved_rule(s, &i.rules).is_none();
+    let dirty = entry_dirty(s, i);
+    let (groups, what) = match folder {
+        Some(Folder::Group(_)) => (shown_content(s, &i.rules).map(|g| content_editor(i, &g)).unwrap_or_default(), "group"),
+        Some(Folder::Type(_)) => (shown_category(s, i).map(|c| category_editor(i, &c)).unwrap_or_default(), "folders"),
+        None => match shown_rule(s, &i.rules) {
+            Some(r) => (rule_editor(i, &r), "rule"),
+            None => (default_editor(i, &shown_default(s, &i.rules)), "rule"),
+        },
+    };
+    let buttons = SettingsListButtons {
+        add: styled_button("Add a rule", "Add a rule", SettingsButtonStyle::Normal, true, rules_cmd(RulesChange::AddRule)),
+        remove: styled_button("Delete the rule", "Delete the rule", SettingsButtonStyle::Normal, folder.is_none() && !is_default, rules_cmd(RulesChange::RemoveRule)),
+    };
+    let note = "Checked top to bottom. The first match wins.".to_string();
+    let seeding = RulesList {
+        id: "seeding".into(),
+        title: "Seeding".into(),
+        note: note.clone(),
+        rows: rows.clone(),
+        fixed: vec![default_row.clone()],
+        empty: None,
+        buttons: buttons.clone(),
     };
     RulesEditorModel {
         sections,
         selected: "rules".into(),
-        note: "Checked top to bottom. The first match wins.".into(),
+        note,
         rows,
         reorderable: true,
         default_row: Some(default_row),
+        lists: vec![seeding, content_list(i)],
         empty: None,
-        list_buttons: SettingsListButtons {
-            add: styled_button("Add a rule", "Add a rule", SettingsButtonStyle::Normal, true, rules_cmd(RulesChange::AddRule)),
-            remove: styled_button("Delete the rule", "Delete the rule", SettingsButtonStyle::Normal, !is_default, rules_cmd(RulesChange::RemoveRule)),
-        },
+        list_buttons: buttons,
         groups,
         folders_after: None,
         folders_profile: None,
         folders_title: String::new(),
         placeholder: None,
-        footer: Some(rules_footer(i, is_default, rule_dirty(s, &i.rules))),
+        footer: Some(rules_footer(i, what, is_default, dirty)),
     }
 }
 
@@ -784,6 +1252,8 @@ fn trackers_model(i: &RulesEditorInput, sections: Vec<SettingsOption>) -> RulesE
             enabled: true,
             selected: selected.as_deref() == Some(x.id.as_str()),
             select: rules_cmd(RulesChange::SelectTracker { id: x.id.clone() }),
+            icon: None,
+            category: None,
         })
         .collect();
     if s.new_tracker {
@@ -797,6 +1267,8 @@ fn trackers_model(i: &RulesEditorInput, sections: Vec<SettingsOption>) -> RulesE
             enabled: true,
             selected: true,
             select: rules_cmd(RulesChange::NewTracker { host: None }),
+            icon: None,
+            category: None,
         });
     }
     let shown = shown_tracker(s, &i.profiles);
@@ -812,6 +1284,7 @@ fn trackers_model(i: &RulesEditorInput, sections: Vec<SettingsOption>) -> RulesE
             dirty && !t.name.trim().is_empty(),
             rules_cmd(RulesChange::Save),
         ),
+        run: None,
     });
     let remove = match saved_tracker(s, &i.profiles) {
         Some(t) => SettingsCommand::Ask { question: tracker_question(t) },
@@ -824,6 +1297,7 @@ fn trackers_model(i: &RulesEditorInput, sections: Vec<SettingsOption>) -> RulesE
         rows,
         reorderable: false,
         default_row: None,
+        lists: Vec::new(),
         empty: (i.profiles.is_empty() && !s.new_tracker).then(|| "No trackers yet".into()),
         list_buttons: SettingsListButtons {
             add: styled_button("Add a tracker", "Add a tracker", SettingsButtonStyle::Normal, true, rules_cmd(RulesChange::NewTracker { host: None })),
@@ -945,6 +1419,43 @@ fn edit_rule(r: &mut RuleRecord, key: &SettingKey, v: &SettingsValue, default_go
     true
 }
 
+/// A content group's field after `key` took `v`: `false` when refused. Its name, conditions, seeding and Finished
+/// folder are a rule's.
+fn edit_content(g: &mut ContentGroupRecord, key: &SettingKey, v: &SettingsValue, default_goal: &GoalKind) -> bool {
+    match key {
+        SettingKey::ContentIcon => match id(v) {
+            Some(x) if CONTENT_ICONS.iter().any(|(i, _)| *i == x) => g.icon = x.into(),
+            _ => return false,
+        },
+        SettingKey::ContentTerm { index } => match (crate::settings_view_apply::text(v), g.terms.get_mut(*index as usize)) {
+            (Some(t), Some(slot)) => *slot = t.to_string(),
+            _ => return false,
+        },
+        SettingKey::ContentIncomplete => match crate::settings_view_apply::text(v) {
+            Some(t) => g.incomplete_location = (!t.trim().is_empty()).then(|| t.to_string()),
+            None => return false,
+        },
+        _ => return edit_rule(&mut g.rule, key, v, default_goal),
+    }
+    true
+}
+
+/// A content type's folders after `key` took `v`.
+fn edit_category(c: &mut CategoryLocationSetting, key: &SettingKey, v: &SettingsValue) -> bool {
+    let Some(t) = crate::settings_view_apply::text(v) else { return false };
+    let value = (!t.trim().is_empty()).then(|| t.to_string());
+    match key {
+        SettingKey::TypeIncompleteDir { category } if *category == c.category => c.incomplete_dir = value,
+        SettingKey::TypeFinishedDir { category } if *category == c.category => c.finished_dir = value,
+        _ => return false,
+    }
+    true
+}
+
+fn blank_preview() -> RulePreview {
+    RulePreview { affected: 0, changed: 0, change_note: String::new(), matches: Vec::new() }
+}
+
 fn edit_min_seed(field: &mut Option<u64>, key: &SettingKey, v: &SettingsValue) -> bool {
     match key {
         SettingKey::RuleMinSeed => match on(v) {
@@ -1036,13 +1547,21 @@ fn applied(state: RulesEditorState) -> RulesApplied {
 /// `change` applied to the tab (`input` as the model was built from): the new state, and a save to run.
 #[uniffi::export]
 pub fn rules_editor_apply(input: RulesEditorInput, change: RulesChange) -> RulesApplied {
-    let RulesEditorInput { state: mut s, rules: doc, profiles, .. } = input;
+    let RulesEditorInput { state: mut s, rules: doc, profiles, categories, .. } = input;
     let fresh = |mut s: RulesEditorState| {
         s.rule_draft = None;
         s.default_draft = None;
         s.tracker_draft = None;
+        s.content_draft = None;
+        s.category_draft = None;
+        s.run_report = None;
         RulesApplied { state: s, effect: None, clear_problems: true }
     };
+    let save = |s: RulesEditorState, rules: RulesDoc| RulesApplied { state: s, effect: Some(RulesEffect::SaveRules { rules }), clear_problems: false };
+    // A change of the entry shown makes what Run on Existing said last out of date.
+    if matches!(change, RulesChange::Set { .. } | RulesChange::AddTerm | RulesChange::RemoveTerm { .. }) {
+        s.run_report = None;
+    }
     match change {
         RulesChange::Section { section } => {
             s.section = section;
@@ -1050,7 +1569,88 @@ pub fn rules_editor_apply(input: RulesEditorInput, change: RulesChange) -> Rules
         }
         RulesChange::SelectRule { id } => {
             s.rule = id;
+            s.folder = None;
             fresh(s)
+        }
+        RulesChange::SelectFolder { id } => {
+            s.folder = Some(id);
+            fresh(s)
+        }
+        RulesChange::AddContent => {
+            let mut d = doc;
+            d.content.push(ContentGroupRecord {
+                rule: RuleRecord { name: "New group".into(), ..settings_blank_rule() },
+                icon: DEFAULT_CONTENT_ICON.into(),
+                terms: Vec::new(),
+                incomplete_location: None,
+            });
+            s.after_save = Some(RulesAfterSave::LastContent);
+            save(s, d)
+        }
+        RulesChange::RemoveContent => {
+            let Some(Folder::Group(g)) = saved_folder(&s, &doc) else { return applied(s) };
+            let id = g.rule.id.clone();
+            let mut d = doc;
+            d.content.retain(|g| g.rule.id != id);
+            s.after_save = Some(RulesAfterSave::FirstType);
+            save(s, d)
+        }
+        RulesChange::MoveContent { from, to } => {
+            let (from, to) = (from as usize, to as usize);
+            if from >= doc.content.len() || to > doc.content.len() || to == from || to == from + 1 {
+                return applied(s);
+            }
+            let mut d = doc;
+            let g = d.content.remove(from);
+            d.content.insert(if to > from { to - 1 } else { to }, g);
+            s.after_save = Some(RulesAfterSave::Keep);
+            save(s, d)
+        }
+        RulesChange::AddTerm | RulesChange::RemoveTerm { .. } => {
+            if let Some(mut g) = shown_content(&s, &doc) {
+                match change {
+                    RulesChange::RemoveTerm { index } if (index as usize) < g.terms.len() => {
+                        g.terms.remove(index as usize);
+                    }
+                    RulesChange::AddTerm => g.terms.push(String::new()),
+                    _ => {}
+                }
+                s.content_draft = Some(g);
+            }
+            applied(s)
+        }
+        RulesChange::RunOnExisting => {
+            let probe = RulesEditorInput { state: s.clone(), rules: doc.clone(), profiles: profiles.clone(), preview: blank_preview(), counts: Vec::new(), problems: Vec::new(), categories: categories.clone(), incomplete_dir: String::new(), finished_dir: String::new(), volume_warnings: Vec::new() };
+            if s.running || entry_dirty(&s, &probe) {
+                return applied(s);
+            }
+            let rule_id = entry_id(&s, &doc);
+            s.running = true;
+            s.run_report = None;
+            RulesApplied { state: s, effect: Some(RulesEffect::PlanRun { rule_id }), clear_problems: true }
+        }
+        RulesChange::RunPlanned { plan } => {
+            s.running = false;
+            if plan.nothing {
+                s.run_report = Some(RuleRunReport { text: plan.text, problem: false });
+                return applied(s);
+            }
+            let question = SettingsQuestion {
+                title: plan.title.clone(),
+                text: plan.text.clone(),
+                choices: vec![SettingsQuestionChoice { title: plan.run_title.clone(), command: rules_cmd(RulesChange::Run { plan }) }],
+                cancel_title: "Cancel".into(),
+            };
+            RulesApplied { state: s, effect: Some(RulesEffect::Ask { question }), clear_problems: false }
+        }
+        RulesChange::Run { plan } => {
+            s.running = true;
+            RulesApplied { state: s, effect: Some(RulesEffect::Run { plan }), clear_problems: false }
+        }
+        RulesChange::RunDone { report } => {
+            s.running = false;
+            s.run_report = Some(report);
+            applied(s)
         }
         RulesChange::SelectTracker { id } | RulesChange::EditTracker { id } => {
             s.section = RulesSection::Trackers;
@@ -1065,6 +1665,15 @@ pub fn rules_editor_apply(input: RulesEditorInput, change: RulesChange) -> Rules
                     && edit_tracker(&mut t, &key, &value)
                 {
                     s.tracker_draft = Some(t);
+                }
+            } else if let Some(mut g) = shown_content(&s, &doc) {
+                if edit_content(&mut g, &key, &value, &doc.default_rule.goal) {
+                    s.content_draft = Some(g);
+                }
+            } else if let Some(Folder::Type(c)) = saved_folder(&s, &doc) {
+                let mut x = s.category_draft.clone().filter(|d| d.category == c).unwrap_or_else(|| saved_category(c, &categories));
+                if edit_category(&mut x, &key, &value) {
+                    s.category_draft = Some(x);
                 }
             } else if let Some(mut r) = shown_rule(&s, &doc) {
                 if edit_rule(&mut r, &key, &value, &doc.default_rule.goal) {
@@ -1121,6 +1730,9 @@ pub fn rules_editor_apply(input: RulesEditorInput, change: RulesChange) -> Rules
                     s.after_save = Some(RulesAfterSave::Keep);
                 }
                 RulesApplied { state: s, effect: Some(RulesEffect::SaveProfiles { profiles: list }), clear_problems: false }
+            } else if let Some(Folder::Type(c)) = saved_folder(&s, &doc) {
+                let setting = s.category_draft.take().filter(|d| d.category == c).unwrap_or_else(|| saved_category(c, &categories));
+                RulesApplied { state: s, effect: Some(RulesEffect::SaveCategory { setting }), clear_problems: false }
             } else {
                 let q = rules_editor_preview_query(s.clone(), doc);
                 s.after_save = Some(RulesAfterSave::Keep);
@@ -1173,6 +1785,8 @@ pub fn rules_editor_apply(input: RulesEditorInput, change: RulesChange) -> Rules
             match s.after_save.take() {
                 Some(RulesAfterSave::LastRule) => s.rule = rules.rules.last().map(|r| r.id.clone()),
                 Some(RulesAfterSave::DefaultRule) => s.rule = None,
+                Some(RulesAfterSave::LastContent) => s.folder = rules.content.last().map(|g| g.rule.id.clone()),
+                Some(RulesAfterSave::FirstType) => s.folder = Some(format!("type.{}", category_id(CATEGORIES[0]))),
                 _ => {}
             }
             fresh(s)

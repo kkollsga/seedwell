@@ -1,20 +1,31 @@
 //! The Mac's one Finder entry for every synced folder (SPEC §7G.11, *The Mac's host*; the user's decision,
 //! 2026-11-05): a single File Provider domain, the hub, shown as *Seedwell* in the Finder's sidebar. Its root lists
-//! each synced folder, in name order: an on-demand folder as a folder of placeholders (served as a domain of its own
-//! was), a full folder as a link to its place, wherever that is (its files never move). Rust decides what the hub
-//! holds; the Mac's host registers the one domain and draws it. Windows keeps its sync root per folder
-//! (`sync_host_attach`): none of this reaches it.
+//! each synced folder, in name order, as a real folder (the user's decision, 2026-12-02: "Do like OneDrive"): an
+//! on-demand folder's items are placeholders fetched from the devices (served as a domain of its own was); a full
+//! folder's items are its index's, their content at its place, wherever that is (its files never move): opening one
+//! hands the system a clone of the file there, never asking a device. Copy, move, open and delete work in either.
+//! Rust decides what the hub holds; the Mac's host registers the one domain and draws it. Windows keeps its sync root
+//! per on-demand folder (`sync_host_attach`): none of this reaches it.
 //!
-//! **Identifiers.** `root` is the hub's root. An item of on-demand folder `F` is `F:<the core's id>` (its folder is
-//! `F:root`); a full folder's link is `F` alone. Folder ids never hold `:` (base32 and `-`), so a folder's ids can
-//! never be another's, whatever the core's ids are.
+//! **A full folder's changes.** Made through the hub, a new file, an edit, a new folder or a rename lands at the
+//! folder's place and is recorded as its scan records it (a rename keeps the items' identifiers); a delete moves the
+//! item at its place to the Trash and records nothing: the folder's scan finds it gone, as it finds any delete there,
+//! so every delete takes the path a guard against mass deletes watches. Deleting or trashing the folder's top item
+//! does the same with everything in it; the folder stays synced, and comes back empty. What changes at its place shows
+//! in the hub through its index's feed, as an on-demand folder's changes do: a change made through the hub is recorded
+//! once, so the feed names it once and nothing echoes back.
+//!
+//! **Identifiers.** `root` is the hub's root. An item of folder `F` is `F:<the core's id>` (its folder is `F:root`).
+//! Folder ids never hold `:` (base32 and `-`), so a folder's ids can never be another's, whatever the core's ids are.
+//! Up to 0.1.x a full folder was a link to its place, `F` alone: such an id names nothing any more.
 //!
 //! **The anchor.** A domain has one sync anchor of at most 500 bytes, so the system holds a short token
-//! (`h2.<epoch>.<n>`) and the core keeps what it stands for ([`AnchorStore`]): the top level reached, every on-demand
-//! folder's own anchor, the full folders shown as links. The changes since it are, for each on-demand folder, its own
-//! feed from its own anchor (a folder new to the hub from the start), the top level again when it changed (a folder
-//! added, renamed or switched), and the top item of a folder that left (its whole subtree goes with it; alone in its
-//! page, so no top item collides with a name still there). A folder's anchor moves only by what was handed out, a page
+//! (`h2.<epoch>.<n>`) and the core keeps what it stands for ([`AnchorStore`]): the top level reached, and every
+//! folder's own anchor (`links`: the full folders a token from before showed as links). The changes since it are, for
+//! each folder, its own feed from its own anchor (a folder new to the hub from the start), the top level again when it
+//! changed (a folder added, renamed or switched, a top item deleted), and the top item of a folder that left, or link
+//! that went (its whole subtree goes with it; alone in its page, so no top item collides with a name still there). An
+//! update from the links therefore hands the system the links' deletes first, then the folders in their place. A folder's anchor moves only by what was handed out, a page
 //! cut by the limit says `more`, a folder that cannot be read keeps its anchor, and one held for a save by replace is
 //! not read: no change of any folder is lost, and no temporary delete is handed out. One folder's anchor of an index
 //! made anew expires the hub's (the system lists everything again), as does a token the core no longer has.
@@ -78,15 +89,15 @@ pub(crate) struct Top {
 }
 
 /// The hub's id of folder `folder`'s top item.
-pub(crate) fn top_id(folder: &str, on_demand: bool) -> String {
-    if on_demand { hub_id(folder, ROOT) } else { folder.to_string() }
+pub(crate) fn top_id(folder: &str) -> String {
+    hub_id(folder, ROOT)
 }
 
-impl Top {
-    pub(crate) fn id(&self) -> String {
-        top_id(&self.folder, self.on_demand)
-    }
+/// The id a full folder's link had (up to 0.1.x), which the system may still hold: the folder's id alone.
+pub(crate) fn link_id(folder: &str) -> String {
+    folder.to_string()
 }
+
 
 /// The top level: every folder once, in name order (without case, then by name and id, so the order never depends on
 /// the configuration's), each with a name no other has (compared without case, as the Mac's disks do).
@@ -114,11 +125,13 @@ pub(crate) fn tops(mut folders: Vec<HubFolder>) -> Vec<Top> {
 }
 
 /// A digest of the top level (FNV-1a; never 0, which a first anchor carries): it changes when a folder is added, goes,
-/// is renamed, moved, switched or changes role.
-pub(crate) fn tops_hash(tops: &[Top]) -> u64 {
+/// is renamed, moved, switched or changes role, and from the links of up to 0.1.x (`l`) to the folders full folders
+/// are now (`f`). `generation` counts the top items deleted (each comes back, [`Host::hub_hash`]).
+pub(crate) fn tops_hash(tops: &[Top], generation: u64) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let generation = generation.to_string();
     for t in tops {
-        for part in [t.folder.as_str(), t.name.as_str(), t.path.as_str(), if t.on_demand { "d" } else { "l" }, if t.writable { "w" } else { "r" }] {
+        for part in [t.folder.as_str(), t.name.as_str(), t.path.as_str(), if t.on_demand { "d" } else { "f" }, if t.writable { "w" } else { "r" }, &generation] {
             for b in part.bytes().chain([0]) {
                 h ^= u64::from(b);
                 h = h.wrapping_mul(0x0100_0000_01b3);
@@ -132,9 +145,9 @@ pub(crate) fn tops_hash(tops: &[Top]) -> u64 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HubItem<'a> {
     Root,
-    /// An item of an on-demand folder: the folder, and the core's id.
+    /// An item of a folder: the folder, and the core's id.
     In(&'a str, &'a str),
-    /// A full folder's link.
+    /// A full folder's link of up to 0.1.x (or no item at all): nothing any more.
     Link(&'a str),
 }
 
@@ -152,12 +165,17 @@ pub(crate) fn hub_id(folder: &str, core: &str) -> String {
     format!("{folder}{SEP}{core}")
 }
 
-/// What the hub's anchor stands for: the top level it reached, each on-demand folder's own anchor, and the full
-/// folders shown as links. Kept on the core's side ([`AnchorStore`]); the system holds only a short token for it.
+/// What the hub's anchor stands for: the top level it reached, each folder's own anchor, and which of them were full
+/// (`full`). `links`: the full folders a token of up to 0.1.x showed as links (their deletes are still to hand out;
+/// `folders` held only the on-demand ones then); none in a token made now. Kept on the core's side ([`AnchorStore`]);
+/// the system holds only a short token for it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct HubAnchor {
     pub tops: u64,
     pub folders: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub full: BTreeSet<String>,
+    #[serde(default)]
     pub links: BTreeSet<String>,
 }
 
@@ -262,31 +280,57 @@ const NOT_RUNNING: &str = "Folder sync isn't running yet.";
 const TOP_LEVEL: &str = "Seedwell lists your synced folders here. Rename, move or remove a folder in Seedwell.";
 const NEW_AT_TOP: &str = "New items go inside one of your folders in Seedwell.";
 const ACROSS: &str = "Items can't be moved from one synced folder to another here. Copy them instead.";
-const LINK_HERE: &str = "This folder's files are on this Mac; open the folder itself.";
 const LETTING_GO: &str = "Seedwell is letting go of this folder.";
+/// A full folder's item asked to be kept on this Mac (the Finder hides the action for them).
+const ALL_HERE: &str = "This folder's files are all on this Mac already.";
+/// The Trash in an on-demand folder (the Finder offers it only for a full folder's items).
+const NO_TRASH: &str = "Items in an on-demand folder are deleted, not moved to the Trash.";
+/// The parent the extension names for the Finder's Trash (File Provider's trash container).
+pub(crate) const TRASH: &str = "trash";
 
 /// The identifiers in an answer of folder `f` made the hub's: items (`id`, `parent`), the deleted ids of a change
 /// page. The folder's own item is its top item: the hub's root is its parent, its name the top level's, and it is
-/// neither renamed, moved nor deleted from the Finder.
+/// neither renamed nor moved from the Finder; a full folder's may be deleted or trashed (its files go to the Trash, the
+/// folder stays synced). A full folder's items say so (`full`: the Finder keeps no copy of them kept, and offers the
+/// Trash for any it may delete).
 fn to_hub(v: &mut Value, f: &str, tops: &[Top]) {
     fn item(x: &mut Value, f: &str, tops: &[Top]) {
         let Some(o) = x.as_object_mut() else { return };
         let id = o.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
         let parent = o.get("parent").and_then(Value::as_str).unwrap_or_default().to_string();
+        let top = tops.iter().find(|t| t.folder == f);
+        let full = top.is_some_and(|t| !t.on_demand);
         if id == ROOT {
-            if let Some(t) = tops.iter().find(|t| t.folder == f) {
+            if let Some(t) = top {
                 o.insert("name".into(), json!(t.name));
                 // Its versions are the top level's, the same in every answer (whether the core could be read then
                 // changes nothing); a rename or a new role at the top level is a new version.
                 o.insert("content_version".into(), json!("t"));
-                o.insert("metadata_version".into(), json!(format!("t|{}|{}", if t.writable { "w" } else { "r" }, t.name)));
+                o.insert("metadata_version".into(), json!(format!("t|{}|{}|{}", if t.writable { "w" } else { "r" }, if t.on_demand { "d" } else { "f" }, t.name)));
             }
             o.insert("parent".into(), json!(ROOT));
             if let Some(Value::Array(caps)) = o.get_mut("caps") {
                 caps.retain(|c| matches!(c.as_str(), Some("read" | "write")));
+                // A full folder's may be deleted (its files go to the Trash). An item that may only be read is one
+                // fileproviderd locks (read only, immutable), and the Finder's copy of it then fails setting the copy's
+                // dates: a read-only member's on-demand folder may be "deleted" too, which is refused (it comes back).
+                if full || caps.len() == 1 {
+                    caps.push(json!("delete"));
+                }
             }
         } else {
             o.insert("parent".into(), json!(hub_id(f, &parent)));
+        }
+        if full {
+            o.insert("full".into(), json!(true));
+            // Pinned or kept means nothing here: every file is on this Mac, at its place.
+            o.insert("keep".into(), json!(false));
+            o.insert("pinned".into(), json!(false));
+            if let Some(Value::Array(caps)) = o.get_mut("caps")
+                && caps.iter().any(|c| c == "delete")
+            {
+                caps.push(json!("trash"));
+            }
         }
         o.insert("id".into(), json!(hub_id(f, &id)));
     }
@@ -399,14 +443,28 @@ fn systems_own(name: &str) -> bool {
 }
 
 impl Host {
-    /// The hub's top level now, without the folders being let go of; `None` while folder sync is not running.
+    /// The hub's top level now, without the folders being let go of; `None` while folder sync is not running. Notes
+    /// each full folder's place and role, for its items' answers ([`Self::writable`], [`Self::full_place`]).
     pub(crate) fn hub_tops(&self) -> Option<Vec<Top>> {
         let mut all = self.core.hub_folders()?;
         {
             let releasing = lock(&self.releasing);
             all.retain(|f| !releasing.contains(&f.id));
         }
-        Some(tops(all))
+        let tops = tops(all);
+        *lock(&self.full) = tops.iter().filter(|t| !t.on_demand).map(|t| (t.folder.clone(), FullFolder { place: PathBuf::from(&t.path), writable: t.writable })).collect();
+        Some(tops)
+    }
+
+    /// The top level's digest ([`tops_hash`]) with the number of top items deleted so far: each delete is a new top
+    /// level, so the system hears of the folder again.
+    pub(crate) fn hub_hash(&self, tops: &[Top]) -> u64 {
+        tops_hash(tops, self.top_gen.load(Ordering::SeqCst))
+    }
+
+    /// Whether `f` is a full folder of the hub (as its top level last said).
+    pub(crate) fn is_full(&self, f: &str) -> bool {
+        lock(&self.full).contains_key(f)
     }
 
     /// The hub's root. Its name is the app's: the domain has none of its own ([`hub_domain`]), and the extension
@@ -428,30 +486,13 @@ impl Host {
             symlink_target: None,
             // Nothing is made at the top level, and the hub itself is the system's.
             caps: vec!["read"],
+            full: false,
         }
     }
 
-    /// A top item: an on-demand folder as the core has its root (or, when it cannot say, a plain folder), named and
-    /// placed as the hub shows it; a full folder as a link to its absolute place, read only.
+    /// A top item: the folder as the core has its root (or, when it cannot say, a plain folder), named and placed as
+    /// the hub shows it.
     pub(crate) fn top_wire(&self, t: &Top, tops: &[Top]) -> Value {
-        if !t.on_demand {
-            return json!(WireItem {
-                id: t.id(),
-                parent: ROOT.into(),
-                name: t.name.clone(),
-                kind: "symlink",
-                size: 0,
-                mtime_ns: 0,
-                content_version: format!("l{}", t.path),
-                metadata_version: format!("l{}|{}", t.path, t.name),
-                state: "downloaded",
-                keep: false,
-                pinned: false,
-                exec: false,
-                symlink_target: Some(t.path.clone()),
-                caps: vec!["read"],
-            });
-        }
         let w = match self.core.item(&t.folder, ROOT) {
             Ok(Some(i)) => self.wire(&t.folder, &i).ok(),
             _ => None,
@@ -466,13 +507,14 @@ impl Host {
         w
     }
 
-    /// The hub's anchor now: the top level, and each on-demand folder's own (one that cannot be read: from the
-    /// start, so nothing of it is skipped).
+    /// The hub's anchor now: the top level, and each folder's own (one that cannot be read: from the start, so nothing
+    /// of it is skipped).
     pub(crate) fn hub_anchor_now(&self, tops: &[Top]) -> HubAnchor {
         HubAnchor {
-            tops: tops_hash(tops),
-            folders: tops.iter().filter(|t| t.on_demand).map(|t| (t.folder.clone(), self.core.anchor(&t.folder).unwrap_or(0))).collect(),
-            links: tops.iter().filter(|t| !t.on_demand).map(|t| t.folder.clone()).collect(),
+            tops: self.hub_hash(tops),
+            folders: tops.iter().map(|t| (t.folder.clone(), self.core.anchor(&t.folder).unwrap_or(0))).collect(),
+            full: tops.iter().filter(|t| !t.on_demand).map(|t| t.folder.clone()).collect(),
+            links: BTreeSet::new(),
         }
     }
 
@@ -506,23 +548,38 @@ impl Host {
         }
         let id = r.item.as_deref().ok_or_else(|| HostError::new(ErrKind::BadRequest, "The request names no item."))?;
         let gone = || HostError::new(ErrKind::NoSuchItem, format!("{NO_ITEM}{id} in Seedwell."));
-        let top = |f: &str, on_demand: bool| tops.iter().find(|t| t.folder == f && t.on_demand == on_demand).ok_or_else(gone);
+        let top = |f: &str| tops.iter().find(|t| t.folder == f).ok_or_else(gone);
+        let full = |f: &str| tops.iter().any(|t| t.folder == f && !t.on_demand);
         let target = parse_id(id);
+        // Moved to the Finder's Trash: a full folder's item goes to the Trash from its place (the top item: everything
+        // in it), and the system lets go of its copy; an on-demand folder's never (the Finder does not offer it).
+        if r.op == "modify" && r.parent.as_deref() == Some(TRASH) {
+            return match target {
+                HubItem::In(f, i) if full(f) && i == ROOT => {
+                    self.full_empty(f)?;
+                    // The folder stays where it is, synced: the system puts it back.
+                    Ok(json!({ "item": self.top_wire(top(f)?, &tops), "fetch_content": false, "conflict_copy": Value::Null }))
+                }
+                HubItem::In(f, i) if full(f) => {
+                    self.full_trash(f, i, r.base.as_deref())?;
+                    Ok(json!({ "item": Value::Null, "fetch_content": false, "conflict_copy": Value::Null }))
+                }
+                HubItem::In(..) => Err(HostError::new(ErrKind::Failed, NO_TRASH)),
+                _ => Err(HostError::new(ErrKind::Failed, TOP_LEVEL)),
+            };
+        }
         match (r.op.as_str(), target) {
             ("item", HubItem::Root) => Ok(json!(Self::hub_root_wire())),
-            ("item", HubItem::Link(f)) => Ok(self.top_wire(top(f, false)?, &tops)),
-            ("item", HubItem::In(f, i)) if i == ROOT => Ok(self.top_wire(top(f, true)?, &tops)),
+            ("item", HubItem::In(f, i)) if i == ROOT => Ok(self.top_wire(top(f)?, &tops)),
             ("children", HubItem::Root) => {
                 let start = r.cursor.as_deref().and_then(|c| c.parse::<usize>().ok()).unwrap_or(0).min(tops.len());
                 let end = (start + r.limit.unwrap_or(PAGE_MAX).clamp(1, PAGE_MAX) as usize).min(tops.len());
                 let items: Vec<Value> = tops[start..end].iter().map(|t| self.top_wire(t, &tops)).collect();
                 Ok(json!({ "items": items, "next": (end < tops.len()).then(|| end.to_string()) }))
             }
-            ("children", HubItem::Link(f)) => {
-                top(f, false)?;
-                Ok(json!({ "items": [], "next": Value::Null }))
-            }
-            ("modify", HubItem::Root | HubItem::Link(_)) => self.top_unchanged(r, target, &tops),
+            // A link of up to 0.1.x: there is none any more (a delete of one is done).
+            (_, HubItem::Link(_)) => Err(gone()),
+            ("modify", HubItem::Root) => self.top_unchanged(r, target, &tops),
             ("modify", HubItem::In(_, ROOT)) => self.top_unchanged(r, target, &tops),
             ("modify", HubItem::In(f, i)) => {
                 let parent = match r.parent.as_deref().map(parse_id) {
@@ -532,10 +589,20 @@ impl Host {
                 };
                 self.forward(&tops, f, r, Some(i), parent, progress)
             }
-            ("delete", HubItem::Root | HubItem::Link(_)) | ("delete", HubItem::In(_, ROOT)) => Err(HostError::new(ErrKind::DeletionRejected, TOP_LEVEL)),
-            ("cancel", HubItem::Root | HubItem::Link(_)) => Ok(json!({})),
-            ("pin", HubItem::Link(f)) => Ok(json!({ "item": self.top_wire(top(f, false)?, &tops) })),
-            ("fetch", HubItem::Link(_)) => Err(HostError::new(ErrKind::Failed, LINK_HERE)),
+            // A full folder's top item: everything in it goes to the Trash, the folder stays synced; the system hears
+            // of it again (empty, once its scan found the files gone) as a new top level.
+            ("delete", HubItem::In(f, ROOT)) if full(f) => {
+                let n = self.full_empty(f)?;
+                self.top_gen.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({ "deleted": n }))
+            }
+            ("delete", HubItem::Root) | ("delete", HubItem::In(_, ROOT)) => Err(HostError::new(ErrKind::DeletionRejected, TOP_LEVEL)),
+            ("delete", HubItem::In(f, i)) if full(f) => {
+                self.full_trash(f, i, r.base.as_deref())?;
+                Ok(json!({ "deleted": 1 }))
+            }
+            ("pin", HubItem::In(f, _)) if full(f) => Err(HostError::new(ErrKind::Failed, ALL_HERE)),
+            ("cancel", HubItem::Root) => Ok(json!({})),
             (_, HubItem::In(f, i)) => self.forward(&tops, f, r, Some(i), None, progress),
             ("fetch" | "pin", _) => Err(HostError::new(ErrKind::Failed, TOP_LEVEL)),
             (other, _) => Err(HostError::new(ErrKind::BadRequest, format!("Unknown request “{other}”."))),
@@ -559,8 +626,8 @@ impl Host {
         Ok(json!({ "item": item, "fetch_content": false, "conflict_copy": Value::Null }))
     }
 
-    /// Request `r` asked of on-demand folder `f` (the core's ids `item` and `parent`), answered as a folder's own
-    /// domain would be, its identifiers made the hub's.
+    /// Request `r` asked of folder `f` (the core's ids `item` and `parent`), answered as a folder's own domain would
+    /// be, its identifiers made the hub's.
     fn forward(&self, tops: &[Top], f: &str, r: &Request, item: Option<&str>, parent: Option<&str>, progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<Value, HostError> {
         // Being let go of (listed still, or gone from the hub already): refused, and content the system sends is kept
         // first, so nothing it hands over after the last look is lost when it deletes its copy.
@@ -568,7 +635,7 @@ impl Host {
             self.keep_refused(f, r, item, parent);
             return Err(HostError::new(ErrKind::Unreachable, LETTING_GO));
         }
-        if !tops.iter().any(|t| t.folder == f && t.on_demand) {
+        if !tops.iter().any(|t| t.folder == f) {
             return Err(HostError::new(ErrKind::NoSuchItem, format!("{NO_ITEM}{} in Seedwell.", r.item.as_deref().unwrap_or(f))));
         }
         let mut fr = r.clone();
@@ -580,43 +647,144 @@ impl Host {
         Ok(v)
     }
 
+    /// Where full folder `f`'s item `i` is ([`Self::full_path`] of its path).
+    pub(crate) fn full_place(&self, f: &str, i: &SyncItem) -> Result<PathBuf, HostError> {
+        self.full_path(f, &i.path)
+    }
+
+    /// Where `rel` is in full folder `f`: the folder's place, then the path one name after another (never a `.`, `..`
+    /// or an empty name), never through a link where a folder above it should be (a folder replaced by a link at the
+    /// place, not scanned yet): so nothing the hub does there lands outside the folder.
+    pub(crate) fn full_path(&self, f: &str, rel: &str) -> Result<PathBuf, HostError> {
+        let place = lock(&self.full).get(f).map(|x| x.place.clone()).ok_or_else(|| HostError::new(ErrKind::NoSuchItem, format!("{NO_ITEM}{rel} in Seedwell.")))?;
+        let names: Vec<&str> = rel.split('/').collect();
+        let mut at = place;
+        for (n, c) in names.iter().enumerate() {
+            if c.is_empty() || *c == "." || *c == ".." {
+                return Err(HostError::new(ErrKind::Failed, format!("“{rel}” is not a path in the folder.")));
+            }
+            at.push(c);
+            if n + 1 < names.len() && std::fs::symlink_metadata(&at).is_ok_and(|m| m.file_type().is_symlink()) {
+                return Err(HostError::new(ErrKind::Failed, format!("“{}” is a link at the folder's place now, not a folder; nothing was changed.", at.display())));
+            }
+        }
+        Ok(at)
+    }
+
+    /// Writes `from` (content the system sent) at `rel` in full folder `f`, replacing what is there: written aside in the
+    /// folder's state first, then put in place, so the file is never half written. For content at a name the folder
+    /// does not sync (the folder's scan never records it).
+    pub(crate) fn full_write(&self, f: &str, rel: &str, from: &mut std::fs::File) -> Result<(), HostError> {
+        let failed = |e: std::io::Error| HostError::new(ErrKind::Failed, format!("Seedwell could not write “{rel}” at the folder's place: {e}"));
+        let to = self.full_path(f, rel)?;
+        let place = lock(&self.full).get(f).map(|x| x.place.clone()).ok_or_else(|| HostError::new(ErrKind::NoSuchItem, format!("{NO_ITEM}{rel} in Seedwell.")))?;
+        let aside = place.join(seedwell_sync_proto::model::STATE_DIR).join(format!("hub-{}", self.fresh_name()));
+        (|| -> std::io::Result<()> {
+            let mut out = std::fs::File::options().write(true).create_new(true).open(&aside)?;
+            std::io::copy(from, &mut out)?;
+            out.sync_all()?;
+            std::fs::rename(&aside, &to)
+        })()
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&aside);
+            failed(e)
+        })
+    }
+
+    /// Moves `at` (an item of a full folder, at its place) to the Trash (the volume's own on the Mac: Put Back takes it
+    /// home; the folder's scan then records the delete, as any delete there). Already gone: done. Never deleted for
+    /// good: a Trash that refuses it leaves it where it is, and the system puts the item back.
+    fn to_trash(&self, at: &Path) -> Result<(), HostError> {
+        if std::fs::symlink_metadata(at).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+            return Ok(());
+        }
+        seedwell_platform::fs::move_to_trash(at, self.trash_dir.as_deref(), seedwell_platform::fs::OtherVolume::Refuse).map(|_| ()).map_err(|e| {
+            let name = at.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            HostError::new(ErrKind::DeletionRejected, format!("“{name}” could not be moved to the {}: {e}. It stays in the folder.", seedwell_platform::TRASH))
+        })
+    }
+
+    /// A full folder's item `id` deleted or trashed from the Finder: moved to the Trash from its place. A file whose
+    /// content moved on since the system saw it (`base`, another device's version arrived) is not: the system shows the
+    /// new version instead. A folder in it goes with everything below it.
+    fn full_trash(&self, f: &str, id: &str, base: Option<&str>) -> Result<(), HostError> {
+        let i = self.item_or_gone(f, id)?;
+        if i.kind == SyncItemKind::File && base.is_some_and(|b| b != i.content_version) {
+            return Err(HostError::new(ErrKind::DeletionRejected, format!("“{}”: a newer version arrived from another device, so it was not deleted.", i.name)));
+        }
+        let at = self.full_place(f, &i)?;
+        self.to_trash(&at)
+    }
+
+    /// Full folder `f`'s top item deleted or trashed: everything the folder holds at its top goes to the Trash from its
+    /// place (what it does not sync stays, and so do the folder and its state). The folder stays synced, empty once its
+    /// scan found the files gone. How many items went; the first that could not, after trying every one, is the error.
+    fn full_empty(&self, f: &str) -> Result<u64, HostError> {
+        let mut n = 0;
+        let mut first: Option<HostError> = None;
+        let mut cursor: Option<String> = None;
+        let mut all = Vec::new();
+        loop {
+            let page = self.core.children(f, ROOT, cursor.as_deref(), PAGE_MAX)?;
+            all.extend(page.items.into_iter().filter(|i| i.id != ROOT));
+            match page.next {
+                Some(c) => cursor = Some(c),
+                None => break,
+            }
+        }
+        for i in all {
+            match self.full_place(f, &i).and_then(|at| self.to_trash(&at)) {
+                Ok(()) => n += 1,
+                Err(e) => {
+                    first.get_or_insert(e);
+                }
+            }
+        }
+        match first {
+            Some(e) => Err(e),
+            None => Ok(n),
+        }
+    }
+
     /// What changed in the hub since the anchor in `r` (see the module's doc).
     fn hub_changes(&self, tops: &[Top], r: &Request) -> Result<Value, HostError> {
+        // The moves signalled before this read: once it reaches the end, the system has seen them all, and the watch
+        // stops signalling again ([`Host::watch_once`]). A move signalled meanwhile is signalled until the next read.
+        let asked = lock(&self.hub_signal).moves;
         let from = self.with_anchors(|a| a.resolve(r.anchor.as_deref()))?;
         let limit = r.limit.unwrap_or(PAGE_MAX).clamp(1, PAGE_MAX) as usize;
-        let hash = tops_hash(tops);
-        // A folder that left the top level (or changed kind): its top item goes, and the system deletes what is below.
+        let hash = self.hub_hash(tops);
+        // A folder that left the top level or changed kind (its items are another kind's: each says so, and only a new
+        // listing says it again), and a link of up to 0.1.x: its top item goes, and the system deletes what is below.
+        let stays = |f: &str| tops.iter().any(|t| t.folder == f && t.on_demand != from.full.contains(f));
         let mut gone: Vec<String> = Vec::new();
         for f in from.folders.keys() {
-            if !tops.iter().any(|t| &t.folder == f && t.on_demand) {
-                gone.push(top_id(f, true));
+            if !stays(f) {
+                gone.push(top_id(f));
             }
         }
-        for f in &from.links {
-            if !tops.iter().any(|t| &t.folder == f && !t.on_demand) {
-                gone.push(top_id(f, false));
-            }
-        }
+        gone.extend(from.links.iter().map(|f| link_id(f)));
         if !gone.is_empty() {
             // Alone in their page, before any top item comes (again): the extension reports a page's updates before
-            // its deletes, and a top item named as one that goes (a folder switched, "X 2" now "X") would collide
+            // its deletes, and a top item named as one that goes (a link become a folder, "X 2" now "X") would collide
             // with it, its rename refused and a wrong name kept. The next page has the top level as it is now.
             let mut next = from.clone();
-            next.folders.retain(|f, _| tops.iter().any(|t| &t.folder == f && t.on_demand));
-            next.links.retain(|f| tops.iter().any(|t| &t.folder == f && !t.on_demand));
+            next.folders.retain(|f, _| stays(f));
+            next.full.retain(|f| next.folders.contains_key(f));
+            next.links.clear();
             let token = self.with_anchors(|a| a.mint(next));
             return Ok(json!({ "items": [], "deleted": gone, "anchor": token, "more": true }));
         }
         let mut items: Vec<Value> = Vec::new();
         let mut deleted: Vec<String> = Vec::new();
-        let mut next = HubAnchor { tops: hash, folders: BTreeMap::new(), links: tops.iter().filter(|t| !t.on_demand).map(|t| t.folder.clone()).collect() };
+        let mut next = HubAnchor { tops: hash, folders: BTreeMap::new(), full: tops.iter().filter(|t| !t.on_demand).map(|t| t.folder.clone()).collect(), links: BTreeSet::new() };
         // The top level again when it changed: before anything below, so the system meets each parent first.
         if from.tops != hash {
             items.extend(tops.iter().map(|t| self.top_wire(t, tops)));
         }
         let mut more = false;
-        for t in tops.iter().filter(|t| t.on_demand) {
-            // A folder new to the hub (or one that was a link): from the start.
+        for t in tops {
+            // A folder new to the hub: from the start.
             let start = from.folders.get(&t.folder).copied().unwrap_or(0);
             // A delete a moment ago in it may be a save by replace: its feed is not read until that is settled (or
             // the watch let it through after a window), whatever moved in another folder.
@@ -666,6 +834,10 @@ impl Host {
             }
         }
         let token = self.with_anchors(|a| a.mint(next));
+        if !more {
+            let mut s = lock(&self.hub_signal);
+            s.caught = s.caught.max(asked);
+        }
         Ok(json!({ "items": items, "deleted": deleted, "anchor": token, "more": more }))
     }
 
@@ -940,6 +1112,13 @@ fn entry_digest(rel: &Path, m: &std::fs::Metadata) -> u64 {
 
 /// How many looks a let-go takes at most before it gives up on a folder that keeps changing (and keeps it).
 pub(crate) const LOOKS: usize = 5;
+
+/// A full folder of the hub, as its top level last said: where its files are, and whether this device may change it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FullFolder {
+    pub place: PathBuf,
+    pub writable: bool,
+}
 
 /// Where a let-go keeps what it finds: next to folder `name`'s place, made at the first thing found.
 pub(crate) struct KeptPlace {

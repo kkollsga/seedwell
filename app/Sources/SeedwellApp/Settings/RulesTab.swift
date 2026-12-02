@@ -23,13 +23,17 @@ struct RulesTab: View {
             GeometryReader { geo in
                 Group {
                     if geo.size.width < Self.sideBySide {
-                        VStack(alignment: .leading, spacing: 14) {
-                            list(m, maxRows: 4)
-                            ScrollView { editor(m).padding(.bottom, 12).environment(\.compactRows, true) }
+                        // One scroll for the lists and the editor under them: two scroll areas left the editor a strip
+                        // a couple of rows high in a window at its 600-point minimum height.
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 14) {
+                                list(m, scrolls: false)
+                                editor(m).padding(.bottom, 12).environment(\.compactRows, true)
+                            }
                         }
                     } else {
                         HStack(alignment: .top, spacing: 18) {
-                            list(m, maxRows: nil).frame(width: 280)
+                            list(m, scrolls: true).frame(width: 280)
                             ScrollView { editor(m).padding(.bottom, 12).environment(\.compactRows, true) }
                         }
                     }
@@ -74,105 +78,129 @@ struct RulesTab: View {
 
     // MARK: List
 
-    /// The list; with `maxRows` (above the editor), at most that many rows high, scrolling.
-    private func list(_ m: RulesEditorModel, maxRows: Int?) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(m.note).font(Theme.secondary).foregroundStyle(.secondary)
-            scrolling(maxRows.map { CGFloat($0) * 56 }, contentHeight: Self.rowsHeight(m)) { rows(m) }
-                .background(RoundedRectangle(cornerRadius: 10).fill(.primary.opacity(0.055)))
-                .clipShape(RoundedRectangle(cornerRadius: 10))
-            ControlGroup {
-                Button { act(m.listButtons.add.command) } label: { Image(systemName: "plus") }.help(m.listButtons.add.help)
-                Button { act(m.listButtons.remove.command) } label: { Image(systemName: "minus") }
-                    .disabled(!m.listButtons.remove.enabled).help(m.listButtons.remove.help)
+    /// The lists: the Rules section's groups (Seeding, Folders by content), each under its title, or the trackers;
+    /// `scrolls`: in a scroll view of their own (beside the editor), else as tall as they are (in the page's scroll).
+    @ViewBuilder private func list(_ m: RulesEditorModel, scrolls: Bool) -> some View {
+        if m.lists.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(m.note).font(Theme.secondary).foregroundStyle(.secondary)
+                trackerRows(m)
+                    .background(RoundedRectangle(cornerRadius: 10).fill(.primary.opacity(0.055)))
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                listButtons(m.listButtons)
             }
-            .fixedSize()
-        }
-    }
-
-    /// How tall the rows are (the reorderable list is drawn at a fixed height per row; the others are 52 high).
-    private static func rowsHeight(_ m: RulesEditorModel) -> CGFloat {
-        CGFloat(m.rows.count) * (m.reorderable ? 60 : 53) + (m.reorderable ? 3 : 0) + (m.defaultRow == nil ? 0 : 52)
-            + (m.empty == nil ? 0 : 46)
-    }
-
-    /// The content as it is, or (`limit`) in a scroll view at most `limit` high.
-    @ViewBuilder private func scrolling<C: View>(_ limit: CGFloat?, contentHeight: CGFloat, @ViewBuilder _ content: () -> C) -> some View {
-        if let limit, contentHeight > limit {
-            ScrollView { content() }.frame(height: limit)
         } else {
-            content()
+            let lists = VStack(alignment: .leading, spacing: 16) {
+                ForEach(m.lists, id: \.id) { l in ruleList(l) }
+            }
+            if scrolls {
+                ScrollView { lists.padding(.bottom, 8) }
+            } else {
+                lists
+            }
         }
     }
 
-    private func rows(_ m: RulesEditorModel) -> some View {
+    private func listButtons(_ b: SettingsListButtons) -> some View {
+        ControlGroup {
+            Button { act(b.add.command) } label: { Image(systemName: "plus") }.help(b.add.help)
+            Button { act(b.remove.command) } label: { Image(systemName: "minus") }
+                .disabled(!b.remove.enabled).help(b.remove.help)
+        }
+        .fixedSize()
+    }
+
+    /// One titled list of the Rules section: its reorderable entries, then its fixed ones apart.
+    private func ruleList(_ l: RulesList) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(l.title).font(Theme.headline)
+            Text(l.note).font(Theme.secondary).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            VStack(spacing: 0) {
+                if !l.rows.isEmpty {
+                    List(selection: Binding(get: { l.rows.first(where: \.selected)?.id },
+                                            set: { id in if let r = l.rows.first(where: { $0.id == id }) { act(r.select) } })) {
+                        ForEach(l.rows, id: \.id) { r in
+                            row(r).tag(r.id).listRowSeparator(.visible)
+                        }
+                        .onMove { from, to in
+                            guard let f = from.first else { return }
+                            if l.id == "content" {
+                                model.rules(.moveContent(from: UInt32(f), to: UInt32(to)))
+                            } else {
+                                model.rules(.moveRule(from: UInt32(f), to: UInt32(to)))
+                            }
+                        }
+                    }
+                    .listStyle(.plain)
+                    .scrollDisabled(true)
+                    .frame(height: CGFloat(l.rows.count) * 60 + 2)
+                    Divider()
+                } else if let empty = l.empty {
+                    Text(empty).foregroundStyle(.secondary).padding(14).frame(maxWidth: .infinity)
+                }
+                ForEach(Array(l.fixed.enumerated()), id: \.element.id) { n, f in
+                    if n > 0 { Divider() }
+                    row(f)
+                        .padding(.horizontal, 8)
+                        .background(f.selected ? Color.accentColor.opacity(0.28) : .clear)
+                        .contentShape(Rectangle())
+                        .onTapGesture { act(f.select) }
+                }
+            }
+            .background(RoundedRectangle(cornerRadius: 10).fill(.primary.opacity(0.055)))
+            .clipShape(RoundedRectangle(cornerRadius: 10))
+            listButtons(l.buttons)
+        }
+    }
+
+    private func trackerRows(_ m: RulesEditorModel) -> some View {
         VStack(spacing: 0) {
             if let empty = m.empty {
                 Text(empty).foregroundStyle(.secondary).padding(14).frame(maxWidth: .infinity)
             }
-            if m.reorderable {
-                List(selection: Binding(get: { m.rows.first(where: \.selected)?.id },
-                                        set: { id in if let r = m.rows.first(where: { $0.id == id }) { act(r.select) } })) {
-                    ForEach(m.rows, id: \.id) { r in
-                        row(r).tag(r.id).listRowSeparator(.visible)
-                    }
-                    .onMove { from, to in
-                        if let f = from.first { model.rules(.moveRule(from: UInt32(f), to: UInt32(to))) }
-                    }
-                }
-                .listStyle(.plain)
-                .scrollDisabled(true)
-                .frame(height: CGFloat(m.rows.count) * 60 + 2)
-                Divider()
-            } else {
-                ForEach(m.rows, id: \.id) { r in
-                    row(r).padding(.horizontal, 2)
-                        .background(r.selected ? Color.accentColor.opacity(0.28) : .clear)
-                        .contentShape(Rectangle())
-                        .onTapGesture { act(r.select) }
-                    Divider()
-                }
-            }
-            if let d = m.defaultRow {
-                row(d)
-                    .padding(.horizontal, 8)
-                    .background(d.selected ? Color.accentColor.opacity(0.28) : .clear)
+            ForEach(m.rows, id: \.id) { r in
+                row(r).padding(.horizontal, 2)
+                    .background(r.selected ? Color.accentColor.opacity(0.28) : .clear)
                     .contentShape(Rectangle())
-                    .onTapGesture { act(d.select) }
+                    .onTapGesture { act(r.select) }
+                Divider()
             }
         }
     }
 
-    @ViewBuilder private func row(_ r: RulesListRow) -> some View {
-        if let badge = r.badge {
-            HStack(spacing: 10) {
-                Text(badge)
-                    .font(Theme.caption.weight(.semibold)).monospacedDigit()
-                    .frame(width: 22, height: 22)
-                    .background(Circle().fill(.primary.opacity(0.1)))
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(r.title).font(Theme.headline).lineLimit(1)
+    /// An entry's image: a content group's icon, a content type's symbol, a rule's place, or a tracker's image.
+    @ViewBuilder private func badge(_ r: RulesListRow) -> some View {
+        if let icon = r.icon {
+            Image(systemName: ContentIcon.symbol(icon)).frame(width: 22, height: 22)
+                .background(Circle().fill(Color.accentColor.opacity(0.18)))
+        } else if let c = r.category {
+            Image(systemName: c.symbol).frame(width: 22, height: 22).foregroundStyle(.secondary)
+        } else if let badge = r.badge {
+            Text(badge)
+                .font(Theme.caption.weight(.semibold)).monospacedDigit()
+                .frame(width: 22, height: 22)
+                .background(Circle().fill(.primary.opacity(0.1)))
+        } else {
+            Image(systemName: r.new ? "plus.circle" : "dot.radiowaves.left.and.right").frame(width: 22)
+                .foregroundStyle(r.new ? Color.primary : .secondary)
+        }
+    }
+
+    private func row(_ r: RulesListRow) -> some View {
+        HStack(spacing: 10) {
+            badge(r)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(r.title).font(Theme.headline).lineLimit(1)
+                if !r.subtitle.isEmpty {
                     Text(r.subtitle).font(Theme.caption).foregroundStyle(.secondary).lineLimit(1)
                 }
-                Spacer(minLength: 4)
-                if let count = r.count { Text("\(count)").font(Theme.secondary).foregroundStyle(.secondary).monospacedDigit() }
             }
-            .opacity(r.enabled ? 1 : 0.5)
-            .frame(height: 52)
-        } else {
-            HStack(spacing: 10) {
-                Image(systemName: r.new ? "plus.circle" : "dot.radiowaves.left.and.right").frame(width: 22)
-                    .foregroundStyle(r.new ? Color.primary : .secondary)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(r.title).font(Theme.headline).lineLimit(1)
-                    if !r.subtitle.isEmpty {
-                        Text(r.subtitle).font(Theme.caption).foregroundStyle(.secondary).lineLimit(1)
-                    }
-                }
-                Spacer()
-            }
-            .padding(.horizontal, 8).frame(height: 52)
+            Spacer(minLength: 4)
+            if let count = r.count { Text("\(count)").font(Theme.secondary).foregroundStyle(.secondary).monospacedDigit() }
         }
+        .opacity(r.enabled ? 1 : 0.5)
+        .padding(.horizontal, r.badge == nil && r.icon == nil && r.category == nil ? 8 : 0)
+        .frame(height: 52)
     }
 
     // MARK: Editor
@@ -195,14 +223,23 @@ struct RulesTab: View {
         }
     }
 
+    /// What saving would do (or why it was refused, or what Run on Existing did) over the buttons: Run on Existing
+    /// apart on the left, Revert and Save on the right.
     private func footer(_ f: RulesFooter) -> some View {
-        HStack(alignment: .center, spacing: 12) {
-            Image(systemName: "info.circle").foregroundStyle(Color.accentColor)
-            f.runs.reduce(Text("")) { t, r in t + (r.bold ? Text(r.text).bold() : Text(r.text)) }
-                .foregroundStyle(f.problem ? Color.red : .primary)
-                .font(Theme.secondary).frame(maxWidth: .infinity, alignment: .leading)
-            ModelButton(button: f.revert, act: act)
-            ModelButton(button: f.save, act: act)
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                Image(systemName: "info.circle").foregroundStyle(Color.accentColor)
+                f.runs.reduce(Text("")) { t, r in t + (r.bold ? Text(r.text).bold() : Text(r.text)) }
+                    .foregroundStyle(f.problem ? Color.red : .primary)
+                    .font(Theme.secondary).frame(maxWidth: .infinity, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            HStack(spacing: 8) {
+                if let run = f.run { ModelButton(button: run, act: act) }
+                Spacer()
+                ModelButton(button: f.revert, act: act)
+                ModelButton(button: f.save, act: act)
+            }
         }
         .padding(12)
         .background(RoundedRectangle(cornerRadius: 10).fill(Color.accentColor.opacity(0.12)))

@@ -662,8 +662,8 @@ impl AnnounceMachine {
     /// An input while no session is open.
     fn handle_idle(&mut self, input: Input, now: Millis, out: &mut Vec<Intent>) {
         match input {
-            Input::Torrent(TorrentEvent::Start | TorrentEvent::Resume) => {
-                let mut s = Box::new(self.new_session(now));
+            Input::Torrent(ev @ (TorrentEvent::Start | TorrentEvent::Resume)) => {
+                let mut s = Box::new(self.new_session(now, ev == TorrentEvent::Resume));
                 self.drive(&mut s, now, out);
                 if s.active {
                     self.session = Some(s);
@@ -1187,13 +1187,18 @@ impl AnnounceMachine {
     }
 
     /// A fresh session (the machine has none, or the previous one just ended).
-    fn new_session(&mut self, now: Millis) -> Session {
+    ///
+    /// `prompt`: the user asked for this start, so there is no start jitter (the jitter staggers
+    /// automatic starts only). The unclean-shutdown hold below still applies.
+    fn new_session(&mut self, now: Millis, prompt: bool) -> Session {
         // Counters are per session (FINDINGS.md): `started` carries 0/0 even
         // when the engine has not pushed fresh numbers yet.
         self.leech_seen = self.effective_left() > 0;
-        let jitter = self
-            .rng_for(4, now)
-            .below(self.cfg.start_jitter.as_millis() as u64);
+        let jitter = if prompt {
+            0
+        } else {
+            self.rng_for(4, now).below(self.cfg.start_jitter.as_millis() as u64)
+        };
         let mut start_at = now + Duration::from_millis(jitter);
         let full = std::mem::take(&mut self.hold_full);
         if std::mem::take(&mut self.unclean)
@@ -1226,7 +1231,7 @@ impl AnnounceMachine {
         out.push(Intent::Report(Report::SessionClosed));
         if s.restart_pending {
             let now = s.now;
-            *s = self.new_session(now);
+            *s = self.new_session(now, false);
         }
     }
 
@@ -2327,6 +2332,54 @@ mod tests {
         let s = r2.ev(TorrentEvent::Start);
         let s2 = r2.respond(&s[0], Ok(ok(1800, None)));
         assert_eq!(s2[0].params.event, Some(Event::Completed));
+    }
+
+    /// Failure caught: the start jitter delays a start the user asked for ("Start now" waited a
+    /// random 0..5 s before the tracker saw `started`). A user start (`Resume`) sends at once;
+    /// an automatic `Start` of the same machine stays inside the jitter window.
+    #[test]
+    fn user_start_skips_the_jitter_automatic_start_keeps_it() {
+        for seed in 0..20u32 {
+            let mut cfg = MachineConfig::new(H, [9; 20], seed, 6881);
+            cfg.start_jitter = secs(10);
+            let mut r = Rig::with(cfg, None);
+            r.stats(0, 0, 100, 100);
+            let s = r.ev(TorrentEvent::Resume);
+            assert_eq!(s.len(), 1, "seed {seed}: user start waits");
+            assert_eq!(s[0].params.event, Some(Event::Started));
+            assert_eq!(r.sent[0].0, Millis::ZERO);
+        }
+        // Automatic: some seed draws a nonzero jitter, and none sends later than the window.
+        let mut delayed = 0;
+        for seed in 0..20u32 {
+            let mut cfg = MachineConfig::new(H, [9; 20], seed, 6881);
+            cfg.start_jitter = secs(10);
+            let mut r = Rig::with(cfg, None);
+            r.stats(0, 0, 100, 100);
+            if r.ev(TorrentEvent::Start).is_empty() {
+                delayed += 1;
+                assert!(!r.at(10).is_empty(), "seed {seed}: not sent within the jitter window");
+            }
+        }
+        assert!(delayed > 10, "automatic starts must keep the jitter, {delayed} of 20 delayed");
+    }
+
+    /// Failure caught: a user start sending `started` inside the hold after an unclean shutdown
+    /// (the tracker's min interval): the hold still applies to it.
+    #[test]
+    fn user_start_still_respects_the_unclean_hold() {
+        let mut cfg = MachineConfig::new(H, [9; 20], 1, 6881);
+        cfg.start_jitter = secs(10);
+        let rec = TimingRecord {
+            session_open: true,
+            min_allowed_at: Some(Millis::from_secs(30)),
+            ..Default::default()
+        };
+        let mut r = Rig::with(cfg, Some(rec));
+        r.stats(0, 0, 100, 100);
+        assert!(r.ev(TorrentEvent::Resume).is_empty());
+        assert!(r.at(29).is_empty());
+        assert!(!r.at(30).is_empty());
     }
 
     #[test]

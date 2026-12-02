@@ -23,6 +23,7 @@ fuzz_target!(|data: &[u8]| {
             linked_rule: if b(3) % 2 == 0 { Some(linked) } else { None },
             private: b(4) % 2 == 0,
             category: Category::ALL[(b(5) as usize) % Category::ALL.len()],
+            name: ["Below.Deck.S01E01", "below_deck", "Other", ""][(b(8) % 4) as usize],
         };
         let r1 = p.value.resolve(&a);
         assert_eq!(r1, p.value.resolve(&a));

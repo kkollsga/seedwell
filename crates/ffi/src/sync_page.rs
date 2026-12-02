@@ -75,6 +75,11 @@ pub enum SyncPageCommand {
     RevealConflict { path: String },
     /// Keeps a version of a conflict: `Core::sync_resolve_conflict(id, copy, keep)` (`sync_resolve_failed`).
     Resolve { copy: String, keep: SyncKeep },
+    /// The held deletes go to every device: `Core::sync_delete_everywhere` (`sync_deletes_failed`), off the main thread.
+    DeleteEverywhere,
+    /// The files whose deletes are held come back from the other devices: `Core::sync_restore_files`
+    /// (`sync_deletes_failed`), off the main thread.
+    RestoreFiles,
 }
 
 /// A question the host asks before it runs an item's command: the title, what it does, and Cancel and the confirming
@@ -234,6 +239,18 @@ pub struct SyncPageNotice {
     pub button: Option<SyncPageButton>,
 }
 
+/// Deletes held for the user (SPEC §7G.2, *Mass deletes*): a box under the header with what happened and the answers.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct SyncPageDeletes {
+    /// "Waiting for you: 1234 of 1800 files deleted here" (drawn bold, in the warning colour's symbol).
+    pub title: String,
+    /// What holding them means.
+    pub text: String,
+    /// In order, left to right: Stop Syncing… (opens the Stop Syncing question), Delete Everywhere… (asks first,
+    /// destructive), Restore Files (the default: nothing is lost by it).
+    pub buttons: Vec<SyncPageButton>,
+}
+
 /// The selected folder's page, top to bottom.
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
 pub struct SyncFolderPage {
@@ -255,6 +272,8 @@ pub struct SyncFolderPage {
     pub note: Option<String>,
     /// An on-demand folder the system keeps out of the file manager (only with `HostFeature::OnDemandFolders`).
     pub on_demand_off: Option<SyncPageNotice>,
+    /// Deletes held for the user: drawn first under the header, above everything else, while they wait.
+    pub deletes: Option<SyncPageDeletes>,
     /// The box under the header: devices gone, then the Share Again prompt. Drawn while either is there.
     pub gone: Vec<SyncPageGone>,
     pub reshare: Option<SyncPageReshare>,
@@ -581,6 +600,7 @@ fn page(i: &SyncPageInput, f: &SyncFolder, removal: Option<SyncMenuConfirm>, clo
         note: (f.state == SyncState::Missing)
             .then(|| "The folder or its disk is not there. Nothing is deleted on other devices; syncing starts again when it is back.".into()),
         on_demand_off,
+        deletes: deletes_box(f),
         gone,
         reshare,
         removal,
@@ -588,6 +608,33 @@ fn page(i: &SyncPageInput, f: &SyncFolder, removal: Option<SyncMenuConfirm>, clo
         conflicts,
         issues,
     }
+}
+
+/// The held deletes' box ([`SyncPageDeletes`]).
+fn deletes_box(f: &SyncFolder) -> Option<SyncPageDeletes> {
+    let h = f.deletes_held?;
+    let choice = |id: &str| seedwell_control::sync::DELETE_CHOICES.iter().find(|c| c.0 == id).map_or(("", ""), |c| (c.1, c.2));
+    let (del, del_help) = choice("delete_everywhere");
+    let (restore, restore_help) = choice("restore");
+    let (_, stop_help) = choice("stop_syncing");
+    let files = d::count(h.files, "file");
+    Some(SyncPageDeletes {
+        title: d::deletes_held(h.files, h.of),
+        text: d::deletes_held_why(h.files, h.of, computer!()),
+        buttons: vec![
+            button(STOP, stop_help, SyncPageCommand::AskRemove),
+            SyncPageButton {
+                question: Some(question(
+                    format!("Delete {files} everywhere?"),
+                    format!("They are deleted on every device that syncs “{}”. Each device keeps them in its archive for a while.", f.name),
+                    del,
+                    true,
+                )),
+                ..button(format!("{del}…"), del_help, SyncPageCommand::DeleteEverywhere)
+            },
+            button(restore, restore_help, SyncPageCommand::RestoreFiles),
+        ],
+    })
 }
 
 /// The question under the header, for the folder it is open for.

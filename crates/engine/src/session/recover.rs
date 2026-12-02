@@ -6,7 +6,9 @@
 //!   starting an actor to find out.
 //! * Writes that fail because the disk is full, read-only or not permitted: the actor keeps
 //!   serving what it has verified and asks for nothing more ("upload mode", libtorrent-like); the
-//!   session tries again at 10, 20, 40, then every 60 minutes, first checking the free space.
+//!   session tries again at 10, 20, 40, then every 60 minutes, first checking, for a full disk, that
+//!   what it still needs fits by the space rule (`space.rs`, which also keeps downloads from
+//!   reaching a full disk in the first place).
 //! * A download that moves under 2 KiB/s for a minute stops counting toward the queue limit.
 //!
 //! All of it is per-torrent bookkeeping in small maps that only hold torrents that are in trouble;
@@ -214,13 +216,12 @@ impl Session {
         self.schedule_after(window, Job::Retry(id));
     }
 
-    /// Enough room to write again? (Unknown free space counts as "yes": the attempt finds out.)
-    fn space_back(&self, id: TorrentId) -> bool {
-        let Some(e) = self.table.get(&id) else { return false };
-        let need = (u64::from(e.cold.piece_len) * 4).max(32 << 20);
-        let dest = self.save_path(&e.cold);
-        let free = self.sh.cfg().smart_add.free_space_override.or_else(|| seedwell_storage::available_space(&dest).ok());
-        free.is_none_or(|f| f >= need)
+    /// Enough room to write again: what it still has to download fits, by the space rule (`space.rs`). Unknown free
+    /// space counts as "yes": the attempt finds out.
+    fn space_back(&mut self, id: TorrentId) -> bool {
+        let Some(need) = self.table.get(&id).map(|e| super::space::need_of(&e.cold)) else { return false };
+        let reserved = self.space_reserved();
+        self.space_verdict(&id, need, &reserved, false).is_ok()
     }
 
     /// Put a torrent that was waiting for its files back to work (no replan; the caller does one).
@@ -323,6 +324,7 @@ impl Session {
     pub(super) fn queue_inactive(&self, id: &TorrentId) -> bool {
         self.stall.get(id).is_some_and(|s| s.inactive())
             || self.retries.get(id).is_some_and(|r| r.kind == RetryKind::Disk && !r.probing)
+            || self.space_held.contains_key(id)
     }
 
     /// Look at the rate of every running download once; flip the ones that stalled or recovered.
@@ -379,6 +381,11 @@ impl Session {
     /// What holds a torrent that is not paused (engine text; `None` = nothing special).
     pub(super) fn hold_note(&self, id: &TorrentId, state: TorrentState, waiting_verify: bool) -> Option<String> {
         let e = self.table.get(id)?;
+        if e.cold.want == Want::Active
+            && let Some(note) = self.space_note(id)
+        {
+            return Some(note);
+        }
         if let Some(r) = self.retries.get(id)
             && r.kind == RetryKind::Disk && e.cold.want == Want::Active && !r.probing {
                 let left = r.at.saturating_sub(unix_secs());

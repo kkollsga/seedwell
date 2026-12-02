@@ -20,9 +20,10 @@ enum UIAction {
 }
 
 /// When the main thread was busy with the renderer's own captures (`SnapshotWindow.settled`: a window drawn at 2x every
-/// 50 ms until two drawings match, each a few hundred milliseconds under load): the work a snapshot render or a QA shot
-/// was asked to do, not the app holding the user up, so the watchdog leaves it out of a stutter. A stall is a stall all
-/// the same, and the app's own work between two captures still counts. Times in `CFAbsoluteTimeGetCurrent` seconds.
+/// 50 ms until two drawings match, each a few hundred milliseconds, over two seconds under load): the work a snapshot
+/// render or a QA shot was asked to do, not the app holding the user up, so the watchdog leaves each capture's first
+/// `capture_excused_ms` out of a stall and a stutter. The app's own work between two captures still counts, and so does
+/// a capture past that (one that hangs). Times in `CFAbsoluteTimeGetCurrent` seconds.
 final class RendererCaptures: @unchecked Sendable {
     /// The renderer's and QA's (the app's watchdog reads it).
     static let shared = RendererCaptures()
@@ -101,6 +102,8 @@ struct HangDetector {
     /// A stutter: held up for `busyShare` (0…1) of any `stutterWindow` seconds in shorter stalls.
     let stutterWindow: Double
     let busyShare: Double
+    /// How much of each renderer capture is not the app's (seconds from its start): counted toward neither.
+    let captureExcused: Double
     /// When the beat on its way was asked for.
     private(set) var askedAt: Double?
     private var failed = false
@@ -108,50 +111,62 @@ struct HangDetector {
     /// surely was busy (a beat waiting for it) is counted, never more.
     private var held: [(from: Double, to: Double)] = []
 
-    init(report: Double, fail: Double?, stutterWindow: Double = 3, busyShare: Double = 0.6) {
+    init(report: Double, fail: Double?, stutterWindow: Double = 3, busyShare: Double = 0.6, captureExcused: Double = 4) {
         self.report = report
         self.fail = fail
         self.stutterWindow = stutterWindow
         self.busyShare = busyShare
+        self.captureExcused = captureExcused
     }
 
-    /// The watch thread's turn at `now`.
-    mutating func turn(now: Double) -> Turn {
+    /// The parts of `captures` that are not the app's: each one's first `captureExcused` seconds.
+    private func excusedParts(_ captures: [(from: Double, to: Double)]) -> [(from: Double, to: Double)] {
+        captures.map { ($0.from, min($0.to, $0.from + captureExcused)) }
+    }
+
+    /// The time from `from` to `to` that is the app's: all of it but the `excused` parts in it (they never overlap: each
+    /// capture runs on the main thread).
+    private static func appTime(from: Double, to: Double, excused: [(from: Double, to: Double)]) -> Double {
+        let own = excused.reduce(0) { $0 + max(0, min(to, $1.to) - max(from, $1.from)) }
+        return max(0, to - from - own)
+    }
+
+    /// The watch thread's turn at `now`. `excused`: the renderer's captures (`RendererCaptures`), whose first
+    /// `captureExcused` seconds each do not count toward the limit: a QA shot drawing under load does not fail the run,
+    /// the app holding the main thread around it, or a capture that hangs, does.
+    mutating func turn(now: Double, excused: [(from: Double, to: Double)] = []) -> Turn {
         guard let asked = askedAt else {
             askedAt = now
             return .ping
         }
-        if let fail, !failed, now - asked >= fail {
+        let held = Self.appTime(from: asked, to: now, excused: excusedParts(excused))
+        if let fail, !failed, held >= fail {
             failed = true
-            return .fail(ms: UInt64((now - asked) * 1000))
+            return .fail(ms: UInt64(held * 1000))
         }
         return .wait
     }
 
     /// The main thread gave the beat at `now`: a stall (this beat was that late), a stutter (the short stalls of the
     /// last `stutterWindow` add up to `busyShare` of it: said once, the next one needs a span of its own), or nothing.
-    /// `excused`: when the main thread was busy with the renderer's own captures (`RendererCaptures`), left out of a
-    /// stutter's time; a stall counts whole.
+    /// `excused`: when the main thread was busy with the renderer's own captures (`RendererCaptures`): each one's first
+    /// `captureExcused` seconds are left out of a stall's length and a stutter's time.
     mutating func beat(now: Double, excused: [(from: Double, to: Double)] = []) -> Late? {
         guard let asked = askedAt else { return nil }
         askedAt = nil
         failed = false
-        let late = now - asked
+        let parts = excusedParts(excused)
+        let late = Self.appTime(from: asked, to: now, excused: parts)
         if late >= report {
             // Said as a stall: the time around it is not said again as a stutter.
             held.removeAll()
             return .stall(ms: UInt64(late * 1000))
         }
-        guard late > 0 else { return nil }
+        guard now > asked else { return nil }
         let start = now - stutterWindow
         held.append((asked, now))
         held.removeAll { $0.to <= start }
-        let busy = held.reduce(0) { sum, h in
-            let from = max(h.from, start)
-            // The captures in it (they never overlap: each runs on the main thread).
-            let own = excused.reduce(0) { $0 + max(0, min(h.to, $1.to) - max(from, $1.from)) }
-            return sum + max(0, h.to - from - own)
-        }
+        let busy = held.reduce(0) { sum, h in sum + Self.appTime(from: max(h.from, start), to: h.to, excused: parts) }
         guard busy >= busyShare * stutterWindow else { return nil }
         held.removeAll()
         return .stutter(busyMs: UInt64((busy * 1000).rounded()), windowMs: UInt64((stutterWindow * 1000).rounded()))
@@ -162,7 +177,8 @@ struct HangDetector {
 /// own asks the main queue for a beat every `ping_ms` of the core's `uiWatchdog()` (menus and modal alerts drain it, so
 /// they count as answering); a beat later than `report_ms` is a stall, told to `onLate` with its length when it ends;
 /// short stalls that hold the main thread up for `stutter_busy_pct` of `stutter_window_ms` are a stutter, told the same
-/// way; the main thread's time in the renderer's own captures (`captures`) is left out of a stutter. With `failing`
+/// way; the main thread's time in the renderer's own captures (`captures`, the first `capture_excused_ms` of each) is left
+/// out of both. With `failing`
 /// (snapshot renders and QA runs), a stall that reaches `fail_ms` goes to `onFail` at once, from the watch thread (a
 /// hang may never end), and so does a stutter, from the main thread. Cheap: one block every quarter second.
 final class HangWatchdog: @unchecked Sendable {
@@ -171,7 +187,7 @@ final class HangWatchdog: @unchecked Sendable {
     private var running = false
     private let ping: Double
     private let failing: Bool
-    /// The renderer's captures (not a stutter), and how far back a stutter looks.
+    /// The renderer's captures (not the app's time), and how far back a stutter looks.
     private let captures: RendererCaptures
     private let stutterWindow: Double
     /// The queue watched: the main queue (tests: a queue of their own, so they never hold the real main thread).
@@ -192,7 +208,8 @@ final class HangWatchdog: @unchecked Sendable {
         stutterWindow = Double(policy.stutterWindowMs) / 1000
         self.lastAction = lastAction
         detector = HangDetector(report: Double(policy.reportMs) / 1000, fail: failing ? Double(policy.failMs) / 1000 : nil,
-                                stutterWindow: Double(policy.stutterWindowMs) / 1000, busyShare: Double(policy.stutterBusyPct) / 100)
+                                stutterWindow: Double(policy.stutterWindowMs) / 1000, busyShare: Double(policy.stutterBusyPct) / 100,
+                                captureExcused: Double(policy.captureExcusedMs) / 1000)
         self.onLate = onLate
         self.onFail = onFail
     }
@@ -217,9 +234,11 @@ final class HangWatchdog: @unchecked Sendable {
 
     private func watch() {
         while true {
+            let now = CFAbsoluteTimeGetCurrent()
+            let own = captureSpans(now: now)
             lock.lock()
             guard running else { lock.unlock(); return }
-            let turn = detector.turn(now: CFAbsoluteTimeGetCurrent())
+            let turn = detector.turn(now: now, excused: own)
             lock.unlock()
             switch turn {
             case .ping:
@@ -235,10 +254,18 @@ final class HangWatchdog: @unchecked Sendable {
         }
     }
 
+    /// The renderer's captures since the beat on its way was asked for, or in the stutter window, whichever is longer.
+    private func captureSpans(now: Double) -> [(from: Double, to: Double)] {
+        lock.lock()
+        let asked = detector.askedAt ?? now
+        lock.unlock()
+        return captures.spans(since: min(asked, now - stutterWindow), now: now)
+    }
+
     /// On the watched queue (the main thread): the beat.
     private func beat() {
         let now = CFAbsoluteTimeGetCurrent()
-        let own = captures.spans(since: now - stutterWindow, now: now)
+        let own = captureSpans(now: now)
         lock.lock()
         let late = detector.beat(now: now, excused: own)
         lock.unlock()

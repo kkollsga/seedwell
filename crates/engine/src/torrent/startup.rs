@@ -26,8 +26,6 @@ pub(super) enum Flow {
 pub(super) enum Fail {
     /// Data is gone (unplugged volume, deleted files): nothing is rewritten.
     Missing(String),
-    /// The disk cannot take what is still to come (full, read-only, not permitted); may clear.
-    Blocked(String),
     /// Anything else.
     Error(String),
 }
@@ -149,6 +147,7 @@ impl Torrent {
                     Some(TorrentMsg::Cmd(TorrentCmd::SetFilePriorities(p))) => {
                         self.pending_prios = Some(p);
                     }
+                    Some(TorrentMsg::Cmd(TorrentCmd::Admit(on))) => self.set_admitted(on),
                     Some(TorrentMsg::Cmd(TorrentCmd::SwitchLocation(sw))) => {
                         self.pending_switch = Some(sw);
                     }
@@ -320,30 +319,13 @@ impl Torrent {
             piece_count,
             (0..nfiles).map(|i| (layout.file_start(i), layout.file_len(i), file_prio[i], layout.file_is_padding(i))),
         );
-        // Resumed or re-added: the bytes still to come must fit where they are written. Say so now,
-        // on the row, instead of failing in the middle of a write.
-        if !complete {
-            let need: u64 = (0..piece_count)
-                .filter(|&i| prio[i as usize] > 0 && !have.has(i))
-                .map(|i| u64::from(piece_size(&mi, i)))
-                .sum();
-            // Unfinished data is written to staging (when staged) and ends up in the save folder: both
-            // volumes must hold what is still to come (one volume is checked once, by the same number).
-            let mut places = vec![self.save_path.clone()];
-            if let (Some(stage), true) = (&self.staging, staged) {
-                places.insert(0, stage.clone());
-            }
-            for dest in places {
-                if let Some(msg) = space_shortfall(self.cfg.smart_add.free_space_override, &dest, need) {
-                    return Err(Fail::Blocked(msg));
-                }
-            }
-        }
         let max_open = (self.cfg.write_cache_bytes / mi.piece_length.max(1) as usize).clamp(8, 512);
         let picker = (!complete).then(|| {
             let mut seed = [0u8; 8];
             seed.copy_from_slice(&self.id[8..16]);
-            Picker::new(mi.piece_length, mi.total_length, have.clone(), prio, max_open, u64::from_le_bytes(seed))
+            let mut pk = Picker::new(mi.piece_length, mi.total_length, have.clone(), prio, max_open, u64::from_le_bytes(seed));
+            pk.set_padding(crate::picker::PiecePadding::new(mi.piece_length, mi.files().map(|f| (f.offset, f.length, f.is_padding()))));
+            pk
         });
         let wanted_done = picker.as_ref().is_none_or(Picker::wanted_done);
         let left = mi.total_length - have.iter_ones().map(|i| u64::from(piece_size(&mi, i))).sum::<u64>();
@@ -512,29 +494,6 @@ impl Torrent {
         });
     }
 
-}
-
-/// `Some(message)` when `need` bytes do not fit on the volume holding `dest`. `override_free` is the
-/// test hook of `smart_add.free_space_override`.
-pub(crate) fn space_shortfall(override_free: Option<u64>, dest: &std::path::Path, need: u64) -> Option<String> {
-    if need == 0 {
-        return None;
-    }
-    let free = override_free.or_else(|| seedwell_storage::available_space(dest).ok())?;
-    (need > free).then(|| {
-        format!("Not enough space: {} still to download, {} free", human_bytes(need), human_bytes(free))
-    })
-}
-
-fn human_bytes(b: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
-    let mut v = b as f64;
-    let mut u = 0;
-    while v >= 1000.0 && u < UNITS.len() - 1 {
-        v /= 1000.0;
-        u += 1;
-    }
-    if u == 0 { format!("{b} B") } else { format!("{v:.1} {}", UNITS[u]) }
 }
 
 fn piece_size(mi: &Metainfo, i: u32) -> u32 {

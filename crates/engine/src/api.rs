@@ -583,6 +583,9 @@ pub enum EngineError {
     ShuttingDown,
     /// Operating-system error (sockets, directories).
     Io(String),
+    /// What the torrent would download does not fit (the space rule, SPEC §7.3 *Disk space*): the words say what it
+    /// needs and the room there is. Nothing changed.
+    NoSpace(String),
 }
 
 impl std::fmt::Display for EngineError {
@@ -596,6 +599,7 @@ impl std::fmt::Display for EngineError {
             Self::Store(m) => write!(f, "state store: {m}"),
             Self::ShuttingDown => f.write_str("engine is shutting down"),
             Self::Io(m) => write!(f, "i/o error: {m}"),
+            Self::NoSpace(m) => f.write_str(m),
         }
     }
 }
@@ -707,6 +711,9 @@ pub struct TorrentRow {
     /// `seed_goal` is the user's own choice for this torrent; `false` = it follows the rule
     /// ([`EngineHandle::clear_seed_goal`] puts it back).
     pub seed_goal_user: bool,
+    /// `priority` is the user's own choice for this torrent; `false` = it follows the rule
+    /// ([`EngineHandle::follow_rules`] puts it back).
+    pub priority_user: bool,
     /// The grace period while the state is [`TorrentState::Pending`].
     pub pending: Option<PendingStatus>,
     /// Every tracker of the torrent fails or has halted, in words ("Tracker: Unregistered
@@ -1263,6 +1270,17 @@ pub enum EngineEvent {
         /// Id.
         id: TorrentId,
     },
+    /// Running downloads stopped because the disk is nearly full (SPEC §7.3, *Disk space*): one event per volume and
+    /// look, at most one per `space_notice_every` per volume. The app notifies; the words are
+    /// [`crate::space::paused_notice`].
+    SpaceLow {
+        /// What the volume is called (`crate::space::volume_name`).
+        volume: String,
+        /// Free bytes on it.
+        free: u64,
+        /// How many downloads stopped.
+        waiting: u32,
+    },
     /// A torrent was removed.
     Removed {
         /// Id.
@@ -1549,7 +1567,7 @@ pub enum ChoiceReason {
         /// The limit.
         limit: u64,
     },
-    /// More than the free space at the destination (or at the incomplete location).
+    /// More than the room at the destination (or at the incomplete location): its free space less the 1 GB kept free.
     NotEnoughSpace {
         /// Bytes the torrent needs.
         needed: u64,
@@ -1644,6 +1662,17 @@ pub struct ChoiceGroup {
     pub items: Vec<ChoiceItem>,
 }
 
+/// One file of the torrent as the chooser lists it in the torrent's own folders.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChoiceFile {
+    /// Path inside the torrent, `/`-separated, without the torrent's own top folder.
+    pub path: String,
+    /// Bytes.
+    pub length: u64,
+    /// A BEP 47 padding file (never listed, never chosen).
+    pub padding: bool,
+}
+
 /// The chooser's content (SPEC 7A.6, concept 10): structure, preselection, reasons.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct ChoicePreview {
@@ -1669,7 +1698,8 @@ pub struct ChoicePreview {
     pub selected_files: u32,
     /// Whole torrent size.
     pub total_bytes: u64,
-    /// Free bytes at the destination (and the incomplete location: the smaller of the two).
+    /// Room at the destination (and the incomplete location: the smaller of the two): the free space less the 1 GB the
+    /// space rule always keeps free ([`crate::space::RESERVE`]). What the selection is compared with.
     pub free_bytes: Option<u64>,
     /// Where the files will be saved (library folder, or the download folder).
     pub destination: Option<PathBuf>,
@@ -1683,6 +1713,9 @@ pub struct ChoicePreview {
     pub rule_name: String,
     /// The seeding goal that rule gives (or the user's own, for a torrent that exists).
     pub goal: SeedGoal,
+    /// Every file by index, for the chooser's folder tree. Filled only by [`crate::EngineHandle::choice`] (the chooser
+    /// asks for it); empty in the plan of an add.
+    pub file_list: Vec<ChoiceFile>,
 }
 
 impl ChoicePreview {
@@ -1747,6 +1780,9 @@ pub struct MoveProposal {
     pub total_bytes: u64,
     /// How many of them cross volumes (copies; the rest are renames).
     pub cross_volume: u32,
+    /// Torrents that could not be planned now, with the reason in words ("its files are missing", "already moving",
+    /// "placed by hand…"): they stay where they are.
+    pub skipped: Vec<(TorrentId, String)>,
 }
 
 /// Answer of [`crate::EngineHandle::move_torrents`] and [`crate::EngineHandle::move_to`].
@@ -1830,6 +1866,11 @@ pub struct Diagnostics {
     pub demotions: u64,
     /// Wake-ups of the session, tracker and torrent actors (idle wake-up accounting).
     pub wakeups: u64,
+    /// Tracker sessions opened for a start the user asked for (`started` goes out without the start jitter).
+    pub tracker_starts_prompt: u64,
+    /// Tracker sessions opened by an automatic start (launch, queue, rules, countdown end): `started` waits out the
+    /// start jitter.
+    pub tracker_starts_jittered: u64,
     /// Incoming connections accepted.
     pub incoming_accepted: u64,
     /// Incoming connections refused (budget, unknown torrent, bad handshake).

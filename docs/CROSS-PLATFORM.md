@@ -34,10 +34,11 @@ that changes saved state (a page marks what it shows read) saves it on the core'
 services) off its UI thread too, quits on a thread of its own with a deadline, and runs the core's hang watchdog
 (`ui_watchdog`, `Core::ui_stall`, `Core::ui_stutter`: a stall over a second is logged, and so is a stutter, shorter stalls that
 hold the UI thread up for 60 % of three seconds; a test run that hangs two seconds, or stutters, fails). The renderer's
-own captures are not a stutter: the time the UI thread spends drawing a snapshot or QA shot (the Mac's
-`SnapshotWindow.settled` draws a window at 2x every 50 ms until two drawings match, a few hundred milliseconds each
-under load) is marked as it runs (`RendererCaptures`) and taken out of the stutter's busy time; what the UI thread does
-between two captures still counts, and a single stall counts whole. A dialog the host draws from a core model asks
+own captures are neither a stall nor a stutter: the time the UI thread spends drawing a snapshot or QA shot (the Mac's
+`SnapshotWindow.settled` draws a window at 2x every 50 ms until two drawings match, a few hundred milliseconds each,
+over two seconds under load) is marked as it runs (`RendererCaptures`), and each capture's first `capture_excused_ms`
+(4 s) is taken out of a stall's length, the run's two-second limit and a stutter's busy time; what the UI thread does
+around a capture still counts, and so does a capture past its allowance (one that hangs fails the run 2 s later). A dialog the host draws from a core model asks
 the core after a change only, never once per render (the Mac's Share window draws its last `sync_share_window`; a
 render of a view is not a change), and again after the model's `refresh_ms` while it is open (the Share dialog's
 countdown, and its folder changed elsewhere), off the UI thread, drawn only when the result differs.

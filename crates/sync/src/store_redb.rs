@@ -38,8 +38,9 @@
 //!   index batches (the peer's `max_seq` rolls back with its entries, so they are asked for again).
 //!
 //! **The puller's guarantee.** The puller keeps the records of finished steps pending, makes the
-//! directories they touched durable (`Fs::sync_dir`), then records them in one batch (every 64
-//! steps and at the end of a round). A record is never ahead of the disk. A crash before that
+//! directories they touched durable (each synced without order, `Fs::sync_dir_unordered`, then one full
+//! flush per drive), then records them in one batch (every 1024 steps or 1 GB of files, and at the end
+//! of a round). A record is never ahead of the disk. A crash before that
 //! commit loses only records; the need still points at the version the file now holds (it rolled
 //! back with it), and the scanner adopts the finished file as that version instead of making a new
 //! one (`scan.rs`). With `Eventual`, a crash can lose several such batches; each is recovered by the
@@ -109,6 +110,8 @@ const FEED_FLOOR_KEY: &str = "feed_floor";
 const IGNORE_APPLIED_KEY: &str = "ignore_applied";
 /// [`IndexStore::held`] (absent: not held; an earlier build ignores the key).
 const HELD_KEY: &str = "held_read_only";
+/// [`IndexStore::delete_guard`] (absent: off; an earlier build ignores the key, and so holds nothing back).
+const DELETE_GUARD_KEY: &str = "delete_guard";
 
 /// Most holders one need record may list.
 const MAX_HOLDERS: usize = 1 << 16;
@@ -999,6 +1002,13 @@ impl<'t> Writing<'t> {
                     self.meta.remove(HELD_KEY).map_err(dbe)?;
                 }
             }
+            Op::SetDeleteGuard(g) => {
+                if g.is_off() {
+                    self.meta.remove(DELETE_GUARD_KEY).map_err(dbe)?;
+                } else {
+                    self.meta.insert(DELETE_GUARD_KEY, g.to_bytes().as_slice()).map_err(dbe)?;
+                }
+            }
         }
         Ok(())
     }
@@ -1430,6 +1440,15 @@ impl IndexStore for RedbStore {
             let rtx = self.rtx()?;
             let t = rtx.open_table(META).map_err(dbe)?;
             Ok(t.get(HELD_KEY).map_err(dbe)?.is_some())
+        })
+    }
+
+    fn delete_guard(&self) -> io::Result<crate::guard::GuardState> {
+        guard(&self.path, || {
+            let rtx = self.rtx()?;
+            let t = rtx.open_table(META).map_err(dbe)?;
+            let Some(v) = t.get(DELETE_GUARD_KEY).map_err(dbe)? else { return Ok(Default::default()) };
+            crate::guard::GuardState::from_bytes(v.value()).ok_or_else(|| bad("meta", DELETE_GUARD_KEY, "unknown state"))
         })
     }
 

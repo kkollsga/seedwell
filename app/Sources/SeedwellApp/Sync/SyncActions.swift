@@ -78,6 +78,26 @@ import os
         }
     }
 
+    /// The user's answer to the deletes held in a folder (SPEC 7G.2, *Mass deletes*): Delete Everywhere, or Restore
+    /// Files. Errors, and files that can't come back, are told in an alert.
+    func answerDeletes(_ folder: SyncFolder, deleteEverywhere: Bool) {
+        Task {
+            let core = self.core
+            let id = folder.id
+            if deleteEverywhere {
+                if case .failure(let e) = await run({ try await core.syncDeleteEverywhere(id: id) }) {
+                    alert(syncDeletesFailed(name: folder.name, error: SyncText.message(e)))
+                }
+                return
+            }
+            switch await run({ try await core.syncRestoreFiles(id: id) }) {
+            case .failure(let e): alert(syncDeletesFailed(name: folder.name, error: SyncText.message(e)))
+            // Files only this Mac had can't come back: the core says so.
+            case .success(let told): if let a = told { alert(a) }
+            }
+        }
+    }
+
     /// The system Share menu shared `path`: the Share dialog of the synced folder it is in (or why this Mac may not
     /// share it), else the Share dialog of that folder (or the file's folder) as a new one: Copy Link adds it and makes the link.
     func share(path: String) {

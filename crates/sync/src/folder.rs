@@ -204,6 +204,19 @@ pub struct FolderCore {
     not_members: BTreeSet<ShortId>,
     /// On demand: this device's deletes through the host a moment ago (SPEC §7G.11, *Save by replace*).
     replacing: ondemand::Replacing,
+    /// Paths scans found gone and did not record, not decided over yet ([`Self::settle_deletes`]).
+    gone: BTreeSet<String>,
+    /// The scopes of the scans that found them (a held path in one of them that is not found gone again is back).
+    scanned: Vec<String>,
+    /// The deletes held for the user (SPEC §7G.2, *Mass deletes*): records that say the path is here, and nothing is
+    /// there. Found again by the scans after a restart (the state is in the index, [`IndexStore::delete_guard`]).
+    held: BTreeSet<String>,
+    /// `held` is every path held: the hold began here, or a whole scan was decided over since this core opened (until
+    /// then, after a restart, the paths are found again and the count the index keeps stands).
+    held_known: bool,
+    /// The new files this device's own scans recorded since the last decision ([`crate::scan::ScanReport::arrived`]):
+    /// where a file gone in the same pass went by a rename ([`Self::moved`]).
+    arrived: Vec<crate::scan::Arrival>,
 }
 
 impl FolderCore {
@@ -226,7 +239,8 @@ impl FolderCore {
         }
         let me = cfg.me.short();
         let mut store = store;
-        store.set_feeds_host(cfg.on_demand);
+        // Every folder feeds a host: the Mac's hub shows full folders too (SPEC §7G.11).
+        store.set_feeds_host(true);
         let ignore = Arc::new(ignore);
         store.set_ignore(Some(ignore.clone()));
         let mut core = FolderCore {
@@ -257,6 +271,11 @@ impl FolderCore {
             avail_seq: 0,
             not_members: BTreeSet::new(),
             replacing: ondemand::Replacing::default(),
+            gone: BTreeSet::new(),
+            scanned: Vec::new(),
+            held: BTreeSet::new(),
+            held_known: false,
+            arrived: Vec::new(),
         };
         if core.cfg.access == Access::Write
             && let Some(key) = core.device_key.clone()
@@ -496,10 +515,18 @@ impl FolderCore {
 
     /// One step of a scan in steps ([`ScanJob`]): true when it is done. Between steps the caller may let go of the core
     /// (and hash [`ScanJob::take_to_hash`] with [`Self::fs`] meanwhile).
+    ///
+    /// What the scan finds gone is not recorded: once it is done, it waits with what other scans found for the folder
+    /// to decide over them all ([`Self::settle_deletes`], which the driver calls when the scans of a pass are done).
+    /// A scan that does not finish (stopped, or the folder went missing) leaves nothing to decide: the next one finds
+    /// it again.
     pub fn scan_step(&mut self, job: &mut ScanJob) -> Result<bool, ScanError> {
         self.refresh_ignore()?;
         let done = self.with_scanner(false, |s, store| s.step(store, job))?;
         if done {
+            self.gone.extend(job.take_gone());
+            self.arrived.extend(job.take_arrived());
+            self.scanned.push(job.scope().to_string());
             self.scanned(job.scope())?;
         }
         Ok(done)
@@ -532,16 +559,265 @@ impl FolderCore {
     }
 
     fn scan_with(&mut self, scope: &str, host_write: bool) -> Result<ScanReport, ScanError> {
-        self.scan_reusing(scope, host_write, None)
+        self.scan_reusing(scope, host_write, None, true)
+    }
+
+    /// Scans `scope` for a host's change in a full folder (the Mac's hub: the name before a write, both names before a
+    /// rename): what is there is recorded at once, so the change sees its own target as it is, but what is found gone
+    /// is only collected. The folder's loop decides over it with the rest of its pass ([`Self::settle_deletes`]), so a
+    /// host's write in the middle of a big delete at the place (the Finder writes as it moves things to the Trash)
+    /// never lets the first part of that delete out on its own.
+    pub fn scan_deferred(&mut self, scope: &str) -> Result<ScanReport, ScanError> {
+        self.scan_reusing(scope, false, None, false)
     }
 
     /// [`Self::scan_with`]; `reuse`: the file id the first new record gets (a host's new item that takes the place of
     /// one it deleted a moment ago, [`Self::replaced_at`]).
-    fn scan_reusing(&mut self, scope: &str, host_write: bool, reuse: Option<[u8; 16]>) -> Result<ScanReport, ScanError> {
+    ///
+    /// With `settle`, what it finds gone is decided over at once, with whatever earlier scans left
+    /// ([`Self::settle_deletes`]): the report counts the deletes recorded in `deleted`, those held for the user in
+    /// `gone`. Without, it waits for the folder's next decision ([`Self::scan_deferred`]).
+    fn scan_reusing(&mut self, scope: &str, host_write: bool, reuse: Option<[u8; 16]>, settle: bool) -> Result<ScanReport, ScanError> {
         self.refresh_ignore()?;
-        let report = self.with_scanner_reusing(host_write, reuse, |s, store| s.scan(store, scope))?;
+        let mut job = self.with_scanner_reusing(host_write, reuse, |s, store| s.scan_job(store, scope))?;
+        self.gone.extend(job.take_gone());
+        self.arrived.extend(job.take_arrived());
+        self.scanned.push(scope.to_string());
         self.scanned(scope)?;
+        if !settle {
+            return Ok(job.into_report());
+        }
+        let settled = self.settle_deletes()?;
+        let mut report = job.into_report();
+        report.deleted += settled.recorded;
+        report.gone = if settled.holding.is_some() { report.gone } else { 0 };
         Ok(report)
+    }
+
+    /// Decides over the deletes the scans found since the last call (SPEC §7G.2, *Mass deletes*; [`crate::guard`]):
+    /// - an answer a restart cut off is carried out first, over the paths it was given for (and no others);
+    /// - a file gone that this device's own scans found under a new name in the same pass, with the same content, was
+    ///   renamed or moved: its old name is recorded deleted at once and never counts;
+    /// - while deletes are held for the user, the others join them (and a held path that a scan since found back on
+    ///   disk, or whose record changed, is no longer held; none left, the hold ends);
+    /// - else, when the files among them and those this device recorded deleted in the last [`crate::guard::WINDOW_S`]
+    ///   are more than [`crate::guard::SHARE_PERCENT`] of the folder's files when that window began (and at least
+    ///   [`crate::guard::MIN_FILES`]), they are held: nothing is recorded or announced, the hold is kept in the index,
+    ///   and [`Settled::began`](crate::guard::Settled::began) says so once;
+    /// - else they are recorded as deletes, and counted in the window.
+    ///
+    /// The driver calls it once the scans of a pass are done, so the deletes of one pass (the watcher sends removes
+    /// together) count together however many scans they took; the window catches a slow delete's later passes.
+    pub fn settle_deletes(&mut self) -> Result<crate::guard::Settled, ScanError> {
+        use crate::guard::{Hold, Settled, Window};
+        let mut gone = std::mem::take(&mut self.gone);
+        let scopes = std::mem::take(&mut self.scanned);
+        let arrived = std::mem::take(&mut self.arrived);
+        let mut st = self.store.delete_guard()?;
+        let mut out = Settled::default();
+        if let Some(a) = st.answer.clone() {
+            self.carry_out(&a, &mut out)?;
+            let answered: BTreeSet<&String> = a.paths.iter().collect();
+            gone.retain(|p| !answered.contains(p));
+            self.held.clear();
+            self.held_known = true;
+            st = crate::guard::GuardState::default();
+            self.store.apply(vec![Op::SetDeleteGuard(st.clone())])?;
+        }
+        // Renamed or moved, not deleted: never counted, never held (Restore Files would bring a second copy back).
+        let newly: BTreeSet<String> = gone.iter().filter(|p| !self.held.contains(*p)).cloned().collect();
+        let moved = self.moved(&newly, &arrived)?;
+        if !moved.is_empty() {
+            gone.retain(|p| !moved.contains(p));
+            let paths: Vec<String> = moved.into_iter().collect();
+            out.recorded += self.with_scanner(false, |s, store| s.record_gone(store, &paths))?.0;
+        }
+        let before = self.held.len();
+        // A held path a scan looked at and did not find gone: back on disk, or its record changed (no longer ours).
+        let back: Vec<String> = self.held.iter().filter(|p| !gone.contains(*p) && scopes.iter().any(|s| crate::index::under(p, s))).cloned().collect();
+        for p in &back {
+            self.held.remove(p);
+        }
+        self.show_again(&back)?;
+        let kept = self.held.len();
+        let whole = scopes.iter().any(|s| s.is_empty());
+        if let Some(h) = st.holding {
+            self.held.extend(gone);
+            let known = self.held_known;
+            self.held_known |= whole;
+            // (The same paths found again, as every full scan finds them: the count kept stands, nothing is read.)
+            let same = known && before == kept && kept == self.held.len();
+            out.holding = if same { self.deletes_held()? } else { self.hold_counts(h.of)? };
+        } else if !gone.is_empty() {
+            let files = self.count_files(&gone)?;
+            let now = self.now_s();
+            let window = st.window.filter(|w| now.saturating_sub(w.start_s) < crate::guard::WINDOW_S);
+            // The folder as it was when the window began: a slow delete's later passes are measured against it.
+            let of = window.map_or(self.local_totals()?.0, |w| w.of);
+            let earlier = window.map_or(0, |w| w.files);
+            if self.signer.is_some() && crate::guard::is_mass(earlier + files, of) {
+                self.held = gone;
+                self.held_known = true;
+                st.holding = Some(Hold { files, of });
+                st.window = window;
+                self.store.apply(vec![Op::SetDeleteGuard(st)])?;
+                out.holding = Some((files, of));
+                out.began = true;
+            } else {
+                let paths: Vec<String> = gone.into_iter().collect();
+                let (records, recorded_files) = self.with_scanner(false, |s, store| s.record_gone(store, &paths))?;
+                out.recorded += records;
+                if recorded_files > 0 && self.signer.is_some() {
+                    st.window = Some(window.map_or(Window { start_s: now, of, files: recorded_files }, |w| Window { files: w.files + recorded_files, ..w }));
+                    self.store.apply(vec![Op::SetDeleteGuard(st)])?;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Of `gone` (paths newly gone this pass), the files this device's own scans found under a new name in the same pass
+    /// (`arrived`): same size and modification time, and the same first chunk (both read; an empty file has none). A
+    /// directory whose every gone path below moved moved too. Anything else is a delete.
+    fn moved(&self, gone: &BTreeSet<String>, arrived: &[crate::scan::Arrival]) -> io::Result<BTreeSet<String>> {
+        let mut out = BTreeSet::new();
+        if gone.is_empty() || arrived.is_empty() {
+            return Ok(out);
+        }
+        let mut by_key: std::collections::HashMap<(u64, i64), Vec<Option<[u8; 32]>>> = std::collections::HashMap::new();
+        for (size, mtime, first) in arrived {
+            by_key.entry((*size, *mtime)).or_default().push(*first);
+        }
+        for p in gone {
+            let Some(r) = self.store.local(p)? else { continue };
+            let i = &r.file.info;
+            if i.kind != FileKind::File || i.deleted {
+                continue;
+            }
+            let first = i.chunks.first().map(|c| c.hash);
+            let same = |h: &Option<[u8; 32]>| if i.size == 0 { true } else { first.is_some() && *h == first };
+            if by_key.get(&(i.size, i.mtime_ns)).is_some_and(|v| v.iter().any(same)) {
+                out.insert(p.clone());
+            }
+        }
+        // A directory goes with them when everything gone below it moved (a renamed folder), deepest first.
+        for d in gone.iter().rev() {
+            if out.contains(d) || !self.store.local(d)?.is_some_and(|r| r.file.info.kind == FileKind::Dir) {
+                continue;
+            }
+            let mut below = gone.range::<String, _>(format!("{d}/")..).take_while(|q| crate::index::under(q, d));
+            let mut any = false;
+            if below.all(|q| {
+                any = true;
+                out.contains(q)
+            }) && any
+            {
+                out.insert(d.clone());
+            }
+        }
+        Ok(out)
+    }
+
+    /// The host's feed names `paths` again (SPEC §7G.11): a held file put back, unchanged in the index, so a host that
+    /// let go of it (a File Provider showing the folder) shows it again.
+    fn show_again(&mut self, paths: &[String]) -> io::Result<()> {
+        for chunk in paths.chunks(1000) {
+            let mut batch = Batch::new(&*self.store, self.me)?;
+            for p in chunk {
+                batch.shown(p);
+            }
+            let ops = batch.finish()?;
+            self.store.apply(ops)?;
+        }
+        Ok(())
+    }
+
+    /// Carries out `answer` over the paths it was given for, still gone: records them as deletes, or makes them wanted
+    /// so they are fetched again (one no other device has is recorded deleted).
+    fn carry_out(&mut self, answer: &crate::guard::Answer, out: &mut crate::guard::Settled) -> Result<(), ScanError> {
+        let paths = &answer.paths;
+        if answer.delete {
+            let (records, files) = self.with_scanner(false, |s, store| s.record_gone(store, paths))?;
+            out.recorded += records;
+            out.files += files;
+        } else {
+            let (changed, files, only_here) = self.with_scanner(false, |s, store| s.restore_gone(store, paths))?;
+            out.restored += changed;
+            out.files += files;
+            out.only_here += only_here;
+        }
+        Ok(())
+    }
+
+    /// The hold as it is now, kept in the index: (files deleted here, of the folder's `of`). The hold ends (`None`)
+    /// once no path is held any more (all back on disk, or other devices' deletes taken). Until every held path is known
+    /// again after a restart, the count the index keeps stands.
+    fn hold_counts(&mut self, of: u64) -> io::Result<Option<(u64, u64)>> {
+        if !self.held_known {
+            return self.deletes_held();
+        }
+        let files = self.count_files(&self.held)?;
+        let mut st = self.store.delete_guard()?;
+        let holding = (!self.held.is_empty()).then_some(crate::guard::Hold { files, of });
+        if st.holding != holding {
+            st.holding = holding;
+            self.store.apply(vec![Op::SetDeleteGuard(st)])?;
+        }
+        Ok(holding.map(|h| (h.files, h.of)))
+    }
+
+    /// The live files among `paths` (as their records say).
+    fn count_files<'a>(&self, paths: impl IntoIterator<Item = &'a String>) -> io::Result<u64> {
+        let mut files = 0;
+        for p in paths {
+            if self.store.local(p)?.is_some_and(|r| r.file.info.kind == FileKind::File && !r.file.info.deleted && !r.invalid && !r.dataless) {
+                files += 1;
+            }
+        }
+        Ok(files)
+    }
+
+    /// The deletes held for the user (SPEC §7G.2, *Mass deletes*): (files deleted here, of the folder's files), as the
+    /// index keeps them. One read of the index's state.
+    pub fn deletes_held(&self) -> io::Result<Option<(u64, u64)>> {
+        Ok(self.store.delete_guard()?.holding.map(|h| (h.files, h.of)))
+    }
+
+    /// The user's *Delete Everywhere* for the deletes held: they are recorded and go to every device. The answer, with
+    /// the paths it covers, is kept in the index first, so a restart before every delete is recorded records the rest
+    /// at the first decision after it, and nothing else. [`Decided::Busy`](crate::guard::Decided::Busy) while the
+    /// scan after a start has not found which paths are held yet.
+    pub fn confirm_deletes(&mut self) -> Result<crate::guard::Decided, ScanError> {
+        self.decide(true)
+    }
+
+    /// The user's *Restore Files* for the deletes held: this device records them as wanted and not here (as an
+    /// online-only file asked for, announced as not served from here), so it fetches them again from the devices that
+    /// have them, as it fetches any file it lacks. A held file no other device has a version of can come from nowhere:
+    /// it is recorded as deleted (no device loses anything by it), and counted apart so the user is told. Nothing
+    /// changes on the other devices. Kept in the index first, as [`Self::confirm_deletes`] is.
+    pub fn restore_deleted(&mut self) -> Result<crate::guard::Decided, ScanError> {
+        self.decide(false)
+    }
+
+    fn decide(&mut self, delete: bool) -> Result<crate::guard::Decided, ScanError> {
+        use crate::guard::{Answer, Decided, GuardState};
+        let mut st = self.store.delete_guard()?;
+        if st.holding.is_none() {
+            return Ok(Decided::NotHeld);
+        }
+        if !self.held_known {
+            return Ok(Decided::Busy);
+        }
+        let answer = Answer { delete, paths: self.held.iter().cloned().collect() };
+        st.answer = Some(answer.clone());
+        self.store.apply(vec![Op::SetDeleteGuard(st)])?;
+        let mut out = crate::guard::Settled::default();
+        self.carry_out(&answer, &mut out)?;
+        self.held.clear();
+        // Answered: what goes from now on is judged afresh.
+        self.store.apply(vec![Op::SetDeleteGuard(GuardState::default())])?;
+        Ok(Decided::Done { files: out.files, only_here: out.only_here })
     }
 
     fn with_scanner<T>(&mut self, host_write: bool, f: impl FnOnce(&Scanner<'_>, &mut dyn IndexStore) -> T) -> T {
@@ -569,12 +845,19 @@ impl FolderCore {
             on_demand: self.cfg.on_demand.then_some(&pinned as &dyn Fn(&str) -> bool),
             list_first: self.list_first || self.cfg.on_demand,
             host_write,
+            defer_deletes: true,
         };
         f(&scanner, &mut *self.store)
     }
 
-    /// One pull round. `device_name` names devices in conflict copies.
-    pub fn pull(&mut self, source: &dyn ChunkSource, device_name: &dyn Fn(ShortId) -> String, window: u64) -> io::Result<PullReport> {
+    /// The puller over this folder, for `f`.
+    fn with_puller<T>(
+        &mut self,
+        source: &dyn ChunkSource,
+        device_name: &dyn Fn(ShortId) -> String,
+        window: u64,
+        f: impl FnOnce(&Puller<'_>, &mut dyn IndexStore) -> io::Result<T>,
+    ) -> io::Result<T> {
         let pins = &self.pins;
         let wanted = |p: &str| ondemand::pinned(pins, p);
         let ignore = self.ignore.get();
@@ -600,21 +883,73 @@ impl FolderCore {
             fetch_apart: self.fetch_apart,
             not_members: &self.not_members,
             ignore: &ignore,
+            held: &self.held,
+            gone: &self.gone,
             round: Default::default(),
         };
-        let report = puller.pull(&mut *self.store);
-        // What the round took to place is recorded now (or the round failed, and a later one places it again).
-        crate::lazy::lock(&self.streams).placing.clear();
-        let report = report?;
+        let r = f(&puller, &mut *self.store);
+        drop(puller);
+        // What the round took to place is recorded now (or the round failed, and a later one places it again); what it
+        // placed no longer counts as here for the time left (its bytes are not needed any more either).
+        let store = &*self.store;
+        crate::lazy::lock(&self.streams).placed(|p, v| store.need(p).ok().flatten().is_some_and(|n| n.file.info.version == *v));
+        r
+    }
+
+    /// One pull round. `device_name` names devices in conflict copies.
+    pub fn pull(&mut self, source: &dyn ChunkSource, device_name: &dyn Fn(ShortId) -> String, window: u64) -> io::Result<PullReport> {
+        let report = self.with_puller(source, device_name, window, |p, store| p.pull(store))?;
+        self.released(&report.released)?;
         self.follow_availability(&report.holderless)?;
-        if self.cfg.on_demand {
-            self.prune_feed()?;
-        }
+        self.prune_feed()?;
         self.unsupported = report.unsupported.iter().map(|u| (u.path.clone(), u.clone())).collect();
         self.retrying.clear();
         // A `.seedwellignore` that arrived (the round ends after it) applies to the next round.
         self.refresh_ignore()?;
         Ok(report)
+    }
+
+    /// A placing round ([`Puller::place`]): what [`Self::pull`] does with the files whose downloads finished with the
+    /// core let go ([`Self::take_jobs`], [`Self::job_ended`]), and with the failures and lost temp files of those jobs,
+    /// reading only those paths, not every need: run it when jobs ended and nothing else changed. The same checks, the
+    /// same report, the same records; an empty report when no job ended. While the folder's `.seedwellignore` is needed
+    /// this is a full round: that file goes first and ends the round, so what it ignores is never placed.
+    pub fn place(&mut self, source: &dyn ChunkSource, device_name: &dyn Fn(ShortId) -> String, window: u64) -> io::Result<PullReport> {
+        if self.store.need(crate::ignore::FILE)?.is_some_and(|n| n.need != crate::global::Need::Nothing) {
+            return self.pull(source, device_name, window);
+        }
+        let paths = crate::lazy::lock(&self.streams).ready();
+        if paths.is_empty() {
+            return Ok(PullReport::default());
+        }
+        let report = self.with_puller(source, device_name, window, |p, store| p.place(store, &paths))?;
+        self.released(&report.released)?;
+        self.follow_availability(&report.holderless)?;
+        self.prune_feed()?;
+        // What a full round says of the paths it looked at, said of these (the others' stays as it was).
+        for p in &paths {
+            self.unsupported.remove(p);
+            self.retrying.remove(p);
+        }
+        self.unsupported.extend(report.unsupported.iter().map(|u| (u.path.clone(), u.clone())));
+        self.refresh_ignore()?;
+        Ok(report)
+    }
+
+    /// Held deletes that another device's delete took over ([`PullReport::released`]): held no more; none left, the
+    /// hold ends.
+    fn released(&mut self, paths: &[String]) -> io::Result<()> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        for p in paths {
+            self.held.remove(p);
+            self.gone.remove(p);
+        }
+        if let Some(h) = self.store.delete_guard()?.holding {
+            self.hold_counts(h.of)?;
+        }
+        Ok(())
     }
 
     /// The next pull tries the unsupported paths again (a rescan was asked for).
@@ -734,15 +1069,27 @@ impl FolderCore {
     /// back ([`Self::job_ended`]); until then a round leaves its path alone. What was cut off longer than
     /// [`crate::lazy::STREAM_IDLE`] ago (the maker has let its read go) is forgotten.
     pub fn take_jobs(&mut self) -> Vec<crate::lazy::Job> {
+        {
+            // What was done or failed for paths that need nothing any more (the fetch was cancelled, another version
+            // came): a lookup each, so after full rounds only (their needs changed); placing rounds leave none behind.
+            let mut s = crate::lazy::lock(&self.streams);
+            let store = &self.store;
+            s.prepared.retain(|p, _| store.need(p).ok().flatten().is_some());
+            s.failed.retain(|p, (v, _)| store.need(p).ok().flatten().is_some_and(|n| n.file.info.version == *v));
+            s.chunks.retain(|p, _| store.need(p).ok().flatten().is_some());
+        }
+        self.take_noted_jobs()
+    }
+
+    /// [`Self::take_jobs`] without the look at every download kept between rounds: what a placing round
+    /// ([`Self::place`]) noted. Those it kept stay for the next full round to clear: a placing round changes no need but
+    /// its own paths' (placed, they are taken off), and one whose need changed started a full round. Costs the jobs
+    /// noted, not the downloads kept (thousands of partial ones while their device is away).
+    pub fn take_noted_jobs(&mut self) -> Vec<crate::lazy::Job> {
         let now = self.clock.now_ns();
         let idle = i64::try_from(crate::lazy::STREAM_IDLE.as_nanos()).unwrap_or(i64::MAX);
         let mut s = crate::lazy::lock(&self.streams);
         s.resume.retain(|_, (_, at)| now.saturating_sub(*at) < idle);
-        // What was done or failed for paths that need nothing any more (the fetch was cancelled, another version came).
-        let store = &self.store;
-        s.prepared.retain(|p, _| store.need(p).ok().flatten().is_some());
-        s.failed.retain(|p, (v, _)| store.need(p).ok().flatten().is_some_and(|n| n.file.info.version == *v));
-        s.chunks.retain(|p, _| store.need(p).ok().flatten().is_some());
         let jobs = std::mem::take(&mut s.jobs);
         let mut out = Vec::with_capacity(jobs.len());
         for (path, wanted) in jobs {
@@ -1140,7 +1487,6 @@ impl FolderCore {
     /// and the cache are different places) and saves the setting.
     pub fn set_on_demand(&mut self, on: bool) -> io::Result<u64> {
         self.cfg.on_demand = on;
-        self.store.set_feeds_host(on);
         if !on {
             // Only an on-demand folder's pulls look up online-only files by content.
             self.online_only.take();
@@ -1719,10 +2065,11 @@ impl FolderCore {
         self.cfg.on_demand && self.signer.is_none()
     }
 
+    /// A host's change may be made here: a writer, a name the folder can sync. Any folder, on demand or full: the
+    /// driver decides which folders a host serves (the Mac's hub serves full folders too, their place being the
+    /// folder's root, SPEC §7G.11). A full folder's deletes never come this way: the hub puts them in the Trash and
+    /// its scan records them, as any delete in the folder.
     fn host_check(&self, path: &str) -> Result<(), HostError> {
-        if !self.cfg.on_demand {
-            return Err(HostError::NotOnDemand);
-        }
         if self.signer.is_none() {
             return Err(HostError::ReadOnly);
         }
@@ -1760,9 +2107,6 @@ impl FolderCore {
     /// Refuses a new item or new content at a path this folder does not sync ([`HostError::Ignored`]): nothing is
     /// recorded or touched, and the host keeps it as an ordinary file of this device (SPEC §7G.11).
     pub fn host_refuse_ignored(&mut self, path: &str, dir: bool) -> Result<(), HostError> {
-        if !self.cfg.on_demand {
-            return Err(HostError::NotOnDemand);
-        }
         match self.host_ignored(path, dir)? {
             Some(why) => Err(HostError::Ignored(format!("“{}” is not synced: {}", ondemand::name_of(path), why.words()))),
             None => Ok(()),
@@ -1794,7 +2138,10 @@ impl FolderCore {
             Some(k) => self.replaced_at(path, k)?,
             None => None,
         };
-        let scanned = self.scan_reusing(path, true, reuse);
+        // A full folder's (the Mac's hub) waits for the folder's loop to decide over anything found gone, as
+        // [`Self::scan_deferred`]; an on-demand folder's cache has no watcher whose pass would, so it decides now.
+        let settle = self.cfg.on_demand;
+        let scanned = self.scan_reusing(path, true, reuse, settle);
         // The name is taken now (stored above): a delete there no longer waits to be announced. Not before: an
         // announcement made between would find the delete as the record there, and send it.
         self.replacing.forget(path);
@@ -1924,7 +2271,13 @@ impl FolderCore {
     /// the cache lets go of their content. What cannot be removed from the cache (open elsewhere) stays, with the
     /// folders above it, and is reported. On a read-only member (it cannot delete for everyone) the delete frees the
     /// content instead, as [`Self::evict`] does, after unpinning what is pinned there: [`Deleted::Freed`].
+    ///
+    /// On demand only: a full folder's files are the user's own, and a delete of them goes through its scan (the
+    /// path a guard against mass deletes watches), never straight to the records.
     pub fn host_delete(&mut self, path: &str, confirmed: &[HeldFile]) -> Result<Deleted, HostError> {
+        if !self.cfg.on_demand {
+            return Err(HostError::NotOnDemand);
+        }
         if self.frees_on_delete() && !path.is_empty() {
             // Pinned itself or below: unpinned; pinned by a folder above: that pin is split. Only when something can
             // go: otherwise every pin stays.
@@ -2065,9 +2418,6 @@ impl FolderCore {
     /// Would [`Self::host_rename`] take `from` → `to`? Returns the records that move. The driver asks before it
     /// touches the cache.
     pub fn host_check_rename(&self, from: &str, to: &str) -> Result<Vec<LocalRecord>, HostError> {
-        if !self.cfg.on_demand {
-            return Err(HostError::NotOnDemand);
-        }
         self.rename_check(from, to)
     }
 
@@ -2207,6 +2557,33 @@ impl FolderCore {
         if let Some(why) = self.host_ignored(to, dir)? {
             // Never a record at a name this folder does not sync: a rename onto one leaves the folder
             // ([`Self::host_leave`], asked first). Refused as a name, never "ignored", which tells the host the item left.
+            return Err(HostError::BadName(format!("{to} ({})", why.words())));
+        }
+        if !self.holds_all(&recs)? {
+            return Err(HostError::NeedsHolder);
+        }
+        self.rename_held(from, to, recs, true)
+    }
+
+    /// [`Self::host_rename`] onto `to`, whose file left the folder's place a moment ago while its record still says it is
+    /// there (the Finder's *Replace* through the hub: the old file went to the Trash, and the folder's decision over that
+    /// delete is still to come): the moved item takes the name, as an edit of it (the record there follows the old one's
+    /// version), so no delete is recorded here. Refused when `to` is a delete held for the user (its record is the user's
+    /// to decide on), a directory, or anything is at `to` on disk.
+    pub fn host_rename_onto_gone(&mut self, from: &str, to: &str) -> Result<u64, HostError> {
+        let to = &self.rename_target(to)?;
+        if self.held.iter().any(|h| crate::index::under(to, h)) || self.fs.lstat(to)?.is_some() {
+            return Err(HostError::Exists(to.to_string()));
+        }
+        if self.store.local(to)?.is_some_and(|r| r.file.info.kind == FileKind::Dir) {
+            return Err(HostError::Exists(to.to_string()));
+        }
+        let recs = self.rename_check_onto(from, to, true)?;
+        let dir = recs.first().is_some_and(|r| r.file.info.kind == FileKind::Dir);
+        if dir || recs.len() != 1 {
+            return Err(HostError::Exists(to.to_string()));
+        }
+        if let Some(why) = self.host_ignored(to, false)? {
             return Err(HostError::BadName(format!("{to} ({})", why.words())));
         }
         if !self.holds_all(&recs)? {

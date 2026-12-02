@@ -6,13 +6,23 @@ import UniformTypeIdentifiers
 public enum FPIdentifiers {
     /// The core's id of the folder itself.
     public static let root = "root"
+    /// The core's name for the Finder's Trash (File Provider's trash container), as a new parent.
+    public static let trash = "trash"
 
     public static func core(_ id: NSFileProviderItemIdentifier) -> String {
-        id == .rootContainer ? root : id.rawValue
+        switch id {
+        case .rootContainer: return root
+        case .trashContainer: return trash
+        default: return id.rawValue
+        }
     }
 
     public static func provider(_ id: String) -> NSFileProviderItemIdentifier {
-        id == root ? .rootContainer : NSFileProviderItemIdentifier(id)
+        switch id {
+        case root: return .rootContainer
+        case trash: return .trashContainer
+        default: return NSFileProviderItemIdentifier(id)
+        }
     }
 }
 
@@ -48,6 +58,7 @@ public enum FPErrors {
             case "rename": c.insert(.allowsRenaming)
             case "reparent": c.insert(.allowsReparenting)
             case "delete": c.insert(.allowsDeleting)
+            case "trash": c.insert(.allowsTrashing)
             default: break
             }
         }
@@ -95,9 +106,12 @@ public final class FPProviderItem: NSObject, NSFileProviderItem, @unchecked Send
         NSFileProviderItemVersion(contentVersion: Data(wire.contentVersion.utf8), metadataVersion: Data(wire.metadataVersion.utf8))
     }
 
-    /// Kept on this Mac: downloaded ahead and never evicted. The folder itself downloads lazily (the default).
+    /// Kept on this Mac: downloaded ahead and never evicted. The folder itself downloads lazily (the default). A full
+    /// folder's item is a copy of a file that is on this Mac already: let go of when that file changes, never fetched
+    /// again until it is opened.
     public var contentPolicy: NSFileProviderContentPolicy {
         if wire.keep { return .downloadEagerlyAndKeepDownloaded }
+        if wire.isFull { return .downloadLazilyAndEvictOnRemoteUpdate }
         return isRoot ? .downloadLazily : .inherited
     }
 
@@ -111,7 +125,8 @@ public final class FPProviderItem: NSObject, NSFileProviderItem, @unchecked Send
     }
 
     /// For the Finder actions' rules (Always Keep on This Mac, Stop Keeping).
-    public var userInfo: [AnyHashable: Any]? { ["keep": wire.keep, "pinned": wire.pinned, "state": wire.state] }
+    /// `full`: a full folder's item, which the Finder never offers to keep (its file is on this Mac already).
+    public var userInfo: [AnyHashable: Any]? { ["keep": wire.keep, "pinned": wire.pinned, "state": wire.state, "full": wire.isFull] }
 }
 
 /// A page token: a cursor or an anchor the app gave, marked so the system's own initial pages read as "from the start".

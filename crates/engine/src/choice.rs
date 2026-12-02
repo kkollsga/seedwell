@@ -211,17 +211,12 @@ fn cpu_name(c: seedwell_classify::Cpu) -> &'static str {
     }
 }
 
-/// Free bytes at the destination and the staging root (the smaller), when known.
+/// The room for the torrent at the destination and the staging root (the smaller), when known: the free space less
+/// the reserve the space rule keeps (`crate::space`). Other downloads are not counted: a torrent that fits alone
+/// starts and waits for them.
 fn free_space(cfg: &EngineConfig, destination: Option<&Path>, stage: Option<&Path>) -> Option<u64> {
-    if let Some(v) = cfg.smart_add.free_space_override {
-        return Some(v);
-    }
-    let a = destination.and_then(|p| seedwell_storage::available_space(p).ok());
-    let b = stage.and_then(|p| seedwell_storage::available_space(p).ok());
-    match (a, b) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (a, b) => a.or(b),
-    }
+    let paths: Vec<&Path> = [destination, stage].into_iter().flatten().collect();
+    crate::space::room_alone(cfg.smart_add.free_space_override, &paths)
 }
 
 /// Classify `mi` the way an add does (the info-dict `source` is the tracker hint).
@@ -467,7 +462,46 @@ pub(crate) fn build(mi: &Metainfo, b: &BuildIn<'_>) -> ChoicePreview {
     // A torrent that exists is not held: its chooser (Get Info > Files) only edits the selection.
     out.needs_choice = b.prios.is_none() && !reasons.is_empty() && (ss.mode != AskMode::Never || b.folder_ask);
     out.reasons = reasons;
+    if out.needs_choice {
+        nothing_when_too_big(&mut out, mi);
+    }
     out
+}
+
+/// The bytes a torrent writes: its files without the padding (BEP 47 padding is never written). The one size the
+/// space rule compares with the free space, here, in the app's default ticks and in its chooser.
+pub(crate) fn written_bytes(mi: &Metainfo) -> u64 {
+    mi.files().filter(|f| !f.is_padding()).map(|f| f.length).sum()
+}
+
+/// A torrent held for a choice that is bigger than the free space at its destination starts with nothing ticked
+/// (SPEC 7A.6): the user chooses what fits. The preselection is emptied (padding files stay `true`, as always) and its
+/// counts follow; the reasons, worked out before, still say why it asks.
+pub(crate) fn nothing_when_too_big(c: &mut ChoicePreview, mi: &Metainfo) {
+    if !c.free_bytes.is_some_and(|free| written_bytes(mi) > free) {
+        return;
+    }
+    for it in c.groups.iter_mut().flat_map(|g| g.items.iter_mut()) {
+        it.selected = false;
+    }
+    let (mut bytes, mut files) = (0u64, 0u32);
+    for f in mi.files() {
+        let pad = f.is_padding();
+        if let Some(slot) = c.files.get_mut(f.index) {
+            *slot = pad;
+        }
+        if pad {
+            bytes = bytes.saturating_add(f.length);
+            files += 1;
+        }
+    }
+    c.selected_bytes = bytes;
+    c.selected_files = files;
+}
+
+/// Every file of `mi` by index, for the chooser's folder tree.
+pub(crate) fn file_list(mi: &Metainfo) -> Vec<ChoiceFile> {
+    mi.files().map(|f| ChoiceFile { path: f.path.to_owned(), length: f.length, padding: f.is_padding() }).collect()
 }
 
 #[cfg(test)]

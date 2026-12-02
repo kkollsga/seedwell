@@ -12,7 +12,7 @@ use super::{DetailParts, PeerHave, Torrent, TorrentMsg, TorrentReport};
 use crate::api::{FileInfo, FilePriority, PeerInfo};
 use crate::choker::PeerView;
 use crate::peer::PeerCmd;
-use crate::picker::piece_priorities;
+use crate::picker::{Picker, piece_priorities};
 use crate::tier::{self, Tier, TierInputs};
 
 /// A peer that owes us blocks and sends none for this long is snubbed.
@@ -670,6 +670,23 @@ impl Torrent {
                     message: format!("moving the finished files failed: {e}"),
                 });
             }
+        }
+    }
+
+    /// The session's leave to download (the space rule): with it the actor asks for the blocks it wants; without it,
+    /// it serves what it has and asks for nothing (blocks already on their way are still written).
+    pub(super) fn set_admitted(&mut self, on: bool) {
+        self.download_allowed = on && !self.disk_blocked;
+        let wanted_done = self.meta.as_ref().is_none_or(|m| m.picker.as_ref().is_none_or(Picker::wanted_done));
+        let was = self.downloading;
+        self.downloading = self.download_allowed && !wanted_done;
+        if was == self.downloading || self.meta.is_none() {
+            return;
+        }
+        self.refresh_all_interest();
+        if self.downloading {
+            self.refill_all();
+            self.connect_more(Instant::now());
         }
     }
 

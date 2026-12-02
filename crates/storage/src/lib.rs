@@ -33,7 +33,7 @@ pub use error::{Result, StorageError, leaf, os_error_is_write_blocked};
 pub use fdcache::{FdCache, FdCacheStats};
 pub use finalize::{FaultHook, FinalizeOptions, FinalizeReport, Journal};
 pub use fsutil::{
-    NOFILE_SAFE_CAP, available_space, copy_metadata, dev_of_nearest_existing, perf_core_count, preallocate,
+    NOFILE_SAFE_CAP, available_space, copy_metadata, dev_of_nearest_existing, space_pool_of_nearest_existing, perf_core_count, preallocate,
     raise_nofile_limit, release_free_memory, remove_dir_if_empty, rename_excl, same_volume, volume_mount_point,
 };
 pub use layout::{

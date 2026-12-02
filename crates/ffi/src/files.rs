@@ -188,6 +188,54 @@ pub(crate) fn standard_order(a: &str, b: &str) -> std::cmp::Ordering {
     }
 }
 
+/// A text as the file filters compare it (the chooser's search, the window's filter): lower case and without accents, so
+/// "cafe" finds "Café", "CAFÉ" and a name whose accent is a separate combining mark (macOS writes names decomposed).
+/// Latin letters lose their marks (é → e, ø → o, å → a) and the ligatures are spelt out (æ → ae, œ → oe, ß → ss, þ →
+/// th); other scripts are only lower-cased.
+pub(crate) fn search_fold(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c.is_ascii() {
+            out.push(c.to_ascii_lowercase());
+            continue;
+        }
+        let plain: &str = match c {
+            // Combining marks (a decomposed accent): dropped.
+            '\u{0300}'..='\u{036F}' => "",
+            'À'..='Å' | 'à'..='å' | '\u{0100}'..='\u{0105}' => "a",
+            'Æ' | 'æ' => "ae",
+            'Ç' | 'ç' | '\u{0106}'..='\u{010D}' => "c",
+            'Ð' | 'ð' | '\u{010E}'..='\u{0111}' => "d",
+            'È'..='Ë' | 'è'..='ë' | '\u{0112}'..='\u{011B}' => "e",
+            '\u{011C}'..='\u{0123}' => "g",
+            '\u{0124}'..='\u{0127}' => "h",
+            'Ì'..='Ï' | 'ì'..='ï' | '\u{0128}'..='\u{0131}' => "i",
+            '\u{0132}' | '\u{0133}' => "ij",
+            '\u{0134}' | '\u{0135}' => "j",
+            '\u{0136}'..='\u{0138}' => "k",
+            '\u{0139}'..='\u{0142}' => "l",
+            'Ñ' | 'ñ' | '\u{0143}'..='\u{014B}' => "n",
+            'Ò'..='Ö' | 'Ø' | 'ò'..='ö' | 'ø' | '\u{014C}'..='\u{0151}' => "o",
+            'Œ' | 'œ' => "oe",
+            '\u{0154}'..='\u{0159}' => "r",
+            'ß' => "ss",
+            '\u{015A}'..='\u{0161}' | '\u{017F}' => "s",
+            '\u{0162}'..='\u{0167}' => "t",
+            'Ù'..='Ü' | 'ù'..='ü' | '\u{0168}'..='\u{0173}' => "u",
+            '\u{0174}' | '\u{0175}' => "w",
+            'Ý' | 'ý' | 'ÿ' | '\u{0176}'..='\u{0178}' => "y",
+            '\u{0179}'..='\u{017E}' => "z",
+            'Þ' | 'þ' => "th",
+            _ => {
+                out.extend(c.to_lowercase());
+                continue;
+            }
+        };
+        out.push_str(plain);
+    }
+    out
+}
+
 /// "↓ 1.2 MB/s" or "↑ 340 KB/s" (download first); empty below 1 KB/s so a quiet file shows nothing.
 fn rate_label(down: f64, up: f64) -> String {
     if down >= 1_000.0 {
@@ -310,23 +358,38 @@ impl Tree {
                 n.prio_mask = bit(n.prio());
             }
         }
+        // The numbers only: a clone of the node would copy its three strings, which costs more than the sums in a tree
+        // of 200 000 files.
         for i in (1..self.nodes.len()).rev() {
-            let n = self.nodes[i].clone();
-            let p = &mut self.nodes[n.parent];
-            p.length += n.length;
-            p.done += n.done;
-            p.file_count += n.file_count;
-            p.wanted_count += n.wanted_count;
-            p.wanted_length += n.wanted_length;
-            p.wanted_done += n.wanted_done;
-            p.prio_mask |= n.prio_mask;
-            p.uploaded += n.uploaded;
-            p.down_rate += n.down_rate;
-            p.up_rate += n.up_rate;
+            let n = &self.nodes[i];
+            let (parent, length, done, file_count, wanted_count, wanted_length, wanted_done, prio_mask, uploaded, down_rate, up_rate) = (
+                n.parent,
+                n.length,
+                n.done,
+                n.file_count,
+                n.wanted_count,
+                n.wanted_length,
+                n.wanted_done,
+                n.prio_mask,
+                n.uploaded,
+                n.down_rate,
+                n.up_rate,
+            );
+            let p = &mut self.nodes[parent];
+            p.length += length;
+            p.done += done;
+            p.file_count += file_count;
+            p.wanted_count += wanted_count;
+            p.wanted_length += wanted_length;
+            p.wanted_done += wanted_done;
+            p.prio_mask |= prio_mask;
+            p.uploaded += uploaded;
+            p.down_rate += down_rate;
+            p.up_rate += up_rate;
         }
     }
 
-    fn check(&self, id: usize) -> FileCheck {
+    pub(crate) fn check(&self, id: usize) -> FileCheck {
         let n = &self.nodes[id];
         if n.wanted_count == 0 {
             FileCheck::Off
@@ -411,7 +474,8 @@ impl Tree {
         }
     }
 
-    fn file_nodes(&self, ids: &[usize]) -> Vec<usize> {
+    /// The files at or below `ids` (node ids).
+    pub(crate) fn file_nodes(&self, ids: &[usize]) -> Vec<usize> {
         let mut out = Vec::new();
         let mut stack: Vec<usize> = ids.iter().copied().filter(|&i| i < self.nodes.len()).collect();
         while let Some(i) = stack.pop() {
@@ -510,12 +574,66 @@ impl Tree {
         if self.signature() == before { FileRefresh::Same } else { FileRefresh::Changed }
     }
 
+    /// How many nodes there are, the invisible root (0) included.
+    pub(crate) fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub(crate) fn children(&self, id: usize) -> &[usize] {
+        &self.nodes[id].children
+    }
+
+    /// The folder a node is in (0 for the top level and for the root itself).
+    pub(crate) fn parent(&self, id: usize) -> usize {
+        let p = self.nodes[id].parent;
+        if p == usize::MAX { 0 } else { p }
+    }
+
+    pub(crate) fn name(&self, id: usize) -> &str {
+        &self.nodes[id].name
+    }
+
+    /// Path inside the torrent, `/`-separated (empty for the root).
+    pub(crate) fn path(&self, id: usize) -> &str {
+        &self.nodes[id].path
+    }
+
+    pub(crate) fn is_folder(&self, id: usize) -> bool {
+        self.nodes[id].is_folder()
+    }
+
+    /// The torrent's file index of a file node.
+    pub(crate) fn file_index(&self, id: usize) -> Option<u32> {
+        self.nodes[id].file
+    }
+
+    /// Bytes at or below the node.
+    pub(crate) fn length(&self, id: usize) -> u64 {
+        self.nodes[id].length
+    }
+
+    /// Files at or below the node, and how many of them are wanted (not skipped).
+    pub(crate) fn counts(&self, id: usize) -> (u32, u32) {
+        let n = &self.nodes[id];
+        (n.file_count, n.wanted_count)
+    }
+
+    /// Bytes of the wanted files at or below the node.
+    pub(crate) fn wanted_length(&self, id: usize) -> u64 {
+        self.nodes[id].wanted_length
+    }
+
+    /// A file node is wanted (its priority is not Skip).
+    pub(crate) fn is_wanted(&self, id: usize) -> bool {
+        self.nodes[id].prio() != FilePriority::Skip
+    }
+
     pub(crate) fn top(&self) -> &[usize] {
         &self.nodes[0].children
     }
 
     pub(crate) fn rows(&self, expanded: &HashSet<usize>, filter: &str) -> Vec<FileRow> {
-        let needle = filter.trim().to_lowercase();
+        let needle = search_fold(filter.trim());
         let mut out = Vec::new();
         if needle.is_empty() {
             let mut stack: Vec<(usize, u32)> = self.top().iter().rev().map(|&i| (i, 0)).collect();
@@ -531,7 +649,7 @@ impl Tree {
         // A filter shows the files whose path holds the text, with the folders above them open.
         let mut hit = vec![false; self.nodes.len()];
         for (i, n) in self.nodes.iter().enumerate() {
-            if !n.is_folder() && n.path.to_lowercase().contains(&needle) {
+            if !n.is_folder() && search_fold(&n.path).contains(&needle) {
                 let mut p = i;
                 while p > 0 && !hit[p] {
                     hit[p] = true;
@@ -548,7 +666,7 @@ impl Tree {
     }
 
     /// The node whose children are the menu's top level: a lone wrapper folder ("Show.S01/") is stepped into.
-    fn menu_start(&self) -> usize {
+    pub(crate) fn menu_start(&self) -> usize {
         let mut n = 0;
         while let [only] = self.nodes[n].children[..] {
             if !self.nodes[only].is_folder() {
@@ -915,6 +1033,18 @@ mod tests {
         assert!(v[0].is_open);
         assert!(t.rows(&HashSet::new(), "zzz").is_empty());
         assert_eq!(t.rows(&HashSet::new(), "extras").len(), 3, "a folder name matches everything inside it");
+    }
+
+    /// The file filters find a name whatever its case and accents, also an accent written as a separate mark (macOS
+    /// writes names decomposed): "cafe" finds "Café" and "CAFÉ". Fails when the window's filter compares raw text.
+    #[test]
+    fn the_filter_ignores_case_and_accents() {
+        assert_eq!(search_fold("Café Scène ÆØÅ ß"), "cafe scene aeoa ss");
+        assert_eq!(search_fold("Cafe\u{301}"), "cafe", "a combining accent is dropped");
+        assert_eq!(search_fold("Łódź Ñandú"), "lodz nandu");
+        assert_eq!(search_fold("Мир"), "мир", "other scripts are lower-cased");
+        let t = tree(&[file(0, "Bonus/Café.mkv", 1, 0, Normal), file(1, "Bonus/Tea.mkv", 1, 0, Normal)]);
+        assert_eq!(t.rows(&HashSet::new(), "CAFE").iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["Bonus", "Café.mkv"]);
     }
 
     #[test]

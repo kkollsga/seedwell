@@ -583,6 +583,12 @@ impl RealBackend {
                                 }
                                 pending.get_or_insert(tokio::time::Instant::now());
                             }
+                            EngineEvent::SpaceLow { volume, free, waiting } => {
+                                if let Some(l) = &l {
+                                    l.on_space_low(volume, free, waiting);
+                                }
+                                pending.get_or_insert(tokio::time::Instant::now());
+                            }
                             EngineEvent::ChoiceNeeded { id, .. } => {
                                 if let (Some(l), Ok(d)) = (&l, engine.torrent_detail(id).await) {
                                     let pol = lock(&policy).clone();
@@ -772,7 +778,9 @@ impl RealBackend {
         let now = now_secs();
         let loaded = match snap {
             Ok(s) => {
-                let mut rows: Vec<TransferRow> = s.rows.iter().map(|r| convert(r, &pol, now)).collect();
+                // The content groups' terms keyed once for the whole list, not once per row.
+                let groups = pol.rules.content_index();
+                let mut rows: Vec<TransferRow> = s.rows.iter().map(|r| convert_in(r, &pol, now, Some(&groups))).collect();
                 self.mark_videos(&mut rows);
                 let groups = s
                     .rows
@@ -792,6 +800,11 @@ impl RealBackend {
                         profile: r.tracker_profile.clone(),
                         private: r.private,
                         category: category_to_ffi(r.category.unwrap_or(seedwell_classify::Category::Other)),
+                        name: r.name.clone(),
+                        goal_user: r.seed_goal_user,
+                        priority_user: r.priority_user,
+                        forced_rule: r.rule.clone(),
+                        path: r.save_path.display().to_string(),
                     })
                     .collect();
                 let recent = self.recent_of(&s.rows, &rows, now);
@@ -910,6 +923,11 @@ fn seedwell_tracker_policy_local() -> seedwell_tracker::policy::DestinationPolic
 
 /// Engine row to FFI row.
 fn convert(r: &TorrentRow, pol: &Policy, now: u64) -> TransferRow {
+    convert_in(r, pol, now, None)
+}
+
+/// [`convert`], asking a row's content group of `groups` when it is given (a list of rows).
+fn convert_in(r: &TorrentRow, pol: &Policy, now: u64, groups: Option<&seedwell_state::rules::ContentIndex<'_>>) -> TransferRow {
     let direct = r.kind == RowKind::Direct;
     let size = if r.wanted_bytes > 0 { r.wanted_bytes } else { r.total_bytes };
     // What the wanted files hold (skipped files do not count): the base a reopened download
@@ -1019,6 +1037,11 @@ fn convert(r: &TorrentRow, pol: &Policy, now: u64) -> TransferRow {
         held_bytes: r.done_bytes,
         session_done: r.session_done.min(r.session_size),
         session_size: r.session_size,
+        content: match (direct, groups) {
+            (true, _) => None,
+            (false, Some(g)) => crate::content::tag_in(g, &pol.profiles, &r.name, category_to_ffi(category), r.private, r.tracker_profile.as_deref()),
+            (false, None) => crate::content::tag_of(&pol.rules, &pol.profiles, &r.name, category_to_ffi(category), r.private, r.tracker_profile.as_deref()),
+        },
     }
 }
 
@@ -1072,6 +1095,7 @@ fn choice_info(id: &str, row: Option<&TransferRow>, c: &eng::ChoicePreview) -> C
         })
         .collect();
     ChoiceInfo {
+        content: row.and_then(|r| r.content.clone()),
         id: id.to_string(),
         name: row.map(|r| r.name.clone()).unwrap_or_default(),
         display_name: row.map(|r| r.display_name.clone()).unwrap_or_default(),
@@ -1109,6 +1133,11 @@ fn choice_info(id: &str, row: Option<&TransferRow>, c: &eng::ChoicePreview) -> C
                     })
                     .collect(),
             })
+            .collect(),
+        files: c
+            .file_list
+            .iter()
+            .map(|f| crate::types::ChoiceFileInfo { path: f.path.clone(), bytes: f.length, padding: f.padding })
             .collect(),
         file_count: c.files.len() as u32,
         total_bytes: c.total_bytes,
@@ -1154,6 +1183,11 @@ impl Backend for RealBackend {
     #[cfg(test)]
     fn test_stall_engine(&self, d: Duration) {
         self.engine.test_stall(d);
+    }
+
+    #[cfg(test)]
+    fn test_free_space(&self, free: Option<u64>) {
+        self.engine.update_config(move |c| c.smart_add.free_space_override = free);
     }
 
     fn sync(&self) -> Arc<dyn crate::sync::SyncBackend> {
@@ -1610,9 +1644,10 @@ impl Backend for RealBackend {
 
     fn location_moves(&self) -> MoveProposalInfo {
         let Ok(p) = self.rt.block_on(self.engine.location_moves()) else {
-            return MoveProposalInfo { items: Vec::new(), total_bytes: 0, cross_volume: 0 };
+            return MoveProposalInfo { items: Vec::new(), total_bytes: 0, cross_volume: 0, skipped: Vec::new() };
         };
         MoveProposalInfo {
+            skipped: p.skipped.iter().map(|(id, reason)| crate::types::MoveSkipInfo { id: hex(id), reason: reason.clone() }).collect(),
             total_bytes: p.total_bytes,
             cross_volume: p.cross_volume,
             items: p
@@ -1752,6 +1787,11 @@ impl Backend for RealBackend {
         self.engine.cancel_moves(&ids(ids_));
     }
 
+    fn follow_rules(&self, ids_: &[String], goal: bool, priority: bool) {
+        self.engine.follow_rules(&ids(ids_), goal, priority);
+        self.invalidate();
+    }
+
     fn choice(&self, id: &str, reopen: bool) -> Result<ChoiceInfo, CoreError> {
         let tid = parse_id(id).ok_or_else(|| CoreError::NotFound { id: id.into() })?;
         let c = if reopen {
@@ -1832,6 +1872,11 @@ impl Backend for RealBackend {
 
     fn settings_saved(&self) {
         reload_policy(&self.policy, &self.dir);
+        // The engine applies the saved rules and trackers now, not at its next look at the files (2 s or more later):
+        // what the app does right after a save (Run on Existing's plan, a preview) sees the rules just saved.
+        let p = lock(&self.policy).clone();
+        let cfg = self.settings.config();
+        self.engine.apply_policy(seedwell_engine::PolicyData::new(p.rules, p.profiles, cfg.transfers.private_min_seed_secs).with_idle(&cfg.transfers));
         self.invalidate();
         // Developer mode follows the switch at once; the settings poller applies the rest of the
         // file within a couple of seconds and sets the same value.

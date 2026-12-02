@@ -1,21 +1,28 @@
 import SwiftUI
 
-/// Choose what to download (concept 10, SPEC §7A.6), as the core lays it out (`Chooser.view`): structure groups with
-/// tri-state checkboxes, "In library" badges, quick picks, a footer with size and free space, and Cancel and Start.
-/// Nothing is downloaded or announced before it is confirmed. Every tick goes to the shared chooser in the core.
+/// Choose what to download (concept 10, SPEC §7A.6), as the core lays it out (`Chooser.page`): the torrent's folder
+/// tree with tri-state checkboxes, "In library" badges, quick picks, the filter, a footer with size and free space,
+/// then Pause, Cancel and Start. Nothing is downloaded or announced before it is confirmed. Every tick goes to the
+/// shared chooser in the core.
 struct ChooserView: View {
     let chooser: Chooser
+    /// The torrent (the shared chooser's id in `ChoiceStore`).
+    var id: String = ""
     /// Cancel would move a `.torrent` file to the Trash, so ⇧ has something to keep.
     var hasSourceFile = false
     var confirm: () -> Void = {}
     /// The flag is ⇧-Cancel: keep the `.torrent` file (SPEC 7A.6).
     var cancel: (_ keepFile: Bool) -> Void = { _ in }
+    /// Pause: decide later (the window closes, the torrent waits).
+    var pause: () -> Void = {}
     var changeCategory: (Category) -> Void = { _ in }
+
+    static let rowHeight: CGFloat = 34
 
     var body: some View {
         // Read again whenever a chooser changed (here, in the notifier or in the window's list).
         let _ = ChoiceStore.shared.revision
-        let page = chooser.view(hasSourceFile: hasSourceFile)
+        let page = chooser.page(hasSourceFile: hasSourceFile, offset: 0, limit: 0)
         VStack(alignment: .leading, spacing: 0) {
             header(page)
             categoryCard(page).padding(.top, 14)
@@ -30,7 +37,8 @@ struct ChooserView: View {
                 .padding(.top, 12)
             }
             if !page.picks.isEmpty { quickPicks(page).padding(.top, 12) }
-            list(page).padding(.top, 10)
+            listHeader(page).padding(.top, 12)
+            list(page).padding(.top, 6)
             footer(page).padding(.top, 12)
         }
         .padding(22)
@@ -52,7 +60,7 @@ struct ChooserView: View {
 
     private func categoryCard(_ page: ChooserPage) -> some View {
         HStack(spacing: 12) {
-            Image(systemName: page.category.symbol)
+            Image(systemName: page.categoryIcon.map(ContentIcon.symbol) ?? page.category.symbol)
                 .font(.system(size: Theme.Icon.large)).frame(width: 46, height: 46)
                 .background(RoundedRectangle(cornerRadius: 10).fill(.primary.opacity(0.08)))
             VStack(alignment: .leading, spacing: 2) {
@@ -108,59 +116,46 @@ struct ChooserView: View {
         .background(RoundedRectangle(cornerRadius: 9).fill(.primary.opacity(0.06)))
     }
 
-    private func list(_ page: ChooserPage) -> some View {
-        ScrollView {
-            VStack(spacing: 0) {
-                ForEach(Array(page.rows.enumerated()), id: \.element.id) { n, item in
-                    if n > 0, item.level == 0 { Divider().opacity(0.5) }
-                    row(item)
+    /// The list's header, as in the notifier's checklist: the filter, then "Select all / none".
+    private func listHeader(_ page: ChooserPage) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let field = page.filter {
+                FileFilterBox(field: field, set: { t in edit { $0.setFilter(text: t) } }, escape: {
+                    guard chooser.filterEscape() else { return false }
+                    ChoiceStore.shared.changed()
+                    return true
+                })
+                .frame(maxWidth: .infinity)
+            }
+            selectAll(page)
+        }
+    }
+
+    private func selectAll(_ page: ChooserPage) -> some View {
+        HStack(spacing: 10) {
+            Button { edit { $0.toggleAll() } } label: {
+                HStack(spacing: 8) {
+                    TriCheck(state: page.all.check, help: page.all.checkHelp, value: page.all.checkValue) { edit { $0.toggleAll() } }
+                    Text(page.all.title).font(Theme.body)
                 }
             }
+            .buttonStyle(.plain)
+            .help(page.all.help)
+            .padding(.leading, 12 + 28 + 8 - 2)
+            Spacer()
         }
-        .frame(height: listHeight(page))
+    }
+
+    private func list(_ page: ChooserPage) -> some View {
+        ChooserRowList(chooser: chooser, page: page, store: ChoiceStore.shared, rowHeight: Self.rowHeight,
+                       height: ChooserRowList<ChooserRowView>.height(rows: page.rowCount, rowHeight: Self.rowHeight, limit: 330)) { item in
+            ChooserRowView(item: item, roomy: true,
+                           toggle: { edit { $0.toggle(id: item.id) } },
+                           fold: { edit { $0.toggleFolded(id: item.id) } })
+                .padding(.leading, 8)
+        }
         .background(RoundedRectangle(cornerRadius: 12).fill(.primary.opacity(0.05)))
         .clipShape(RoundedRectangle(cornerRadius: 12))
-    }
-
-    /// A ScrollView has no height of its own: size it to its rows, at most ~7 of them.
-    private func listHeight(_ page: ChooserPage) -> CGFloat {
-        let h = page.rows.reduce(CGFloat(0)) { $0 + ($1.level == 0 ? 41 : 34) }
-        return min(330, h + 4)
-    }
-
-    private func row(_ item: ChooserRow) -> some View {
-        HStack(spacing: 10) {
-            if item.level == 0 {
-                FoldChevron(open: item.open, size: Theme.Size.micro, width: 28, height: 28, help: item.foldHelp, label: item.foldLabel) {
-                    edit { $0.toggleFolded(id: item.id) }
-                }
-                .opacity(item.foldable ? 1 : 0).allowsHitTesting(item.foldable)
-            } else {
-                Spacer().frame(width: 44)
-            }
-            TriCheck(state: item.check, help: item.checkHelp, value: item.checkValue) { edit { $0.toggle(id: item.id) } }
-            // Only the title area ticks the row: the chevron and the box have their own buttons, and
-            // a click that misses their glyphs must not fall through to this tap.
-            HStack(spacing: 10) {
-                Text(item.title).font(Theme.body)
-                    .foregroundStyle(item.dimmed ? .secondary : .primary)
-                if !item.detail.isEmpty {
-                    Text(item.detail).font(Theme.body).foregroundStyle(.secondary)
-                }
-                if let badge = item.badge {
-                    Text(badge).font(Theme.secondary).foregroundStyle(Color.green)
-                        .padding(.horizontal, 8).padding(.vertical, 2)
-                        .background(Capsule().fill(Color.green.opacity(0.16)))
-                }
-                Spacer()
-                Text(item.size).font(Theme.body).foregroundStyle(.secondary).monospacedDigit()
-            }
-            .frame(maxHeight: .infinity)
-            .contentShape(Rectangle())
-            .onTapGesture { edit { $0.toggle(id: item.id) } }
-        }
-        .padding(.horizontal, 12).padding(.vertical, 6)
-        .frame(minHeight: item.level == 0 ? 40 : 34)
     }
 
     private func footer(_ page: ChooserPage) -> some View {
@@ -170,16 +165,32 @@ struct ChooserView: View {
                     .font(Theme.body).foregroundStyle(page.notEnoughSpace ? Color.orange : .secondary).monospacedDigit()
                 if page.notEnoughSpace { Text(page.spaceWarning).font(Theme.secondary).foregroundStyle(Color.orange) }
                 Spacer()
-                if page.awaiting {
-                    HeldButtons(actions: page.buttons, cancel: cancel, start: confirm)
-                        .fixedSize()
-                } else {
-                    Button(page.buttons.cancel.title, role: .cancel) { cancel(false) }.keyboardShortcut(.cancelAction)
-                        .help(page.buttons.cancel.help)
+            }
+            if page.notEnoughSpace, page.canConfirm == false {
+                Text(page.spaceNote).font(Theme.secondary).foregroundStyle(Color.orange)
+            }
+            if page.awaiting {
+                // Pause at the leading edge, Cancel and Start right-aligned: the notifier's bottom line.
+                HeldButtons(actions: page.buttons, cancel: cancel, start: confirm, pause: pause)
+            } else {
+                HStack {
+                    Spacer()
+                    // The keys are the core's: none while the filter field holds text (it owns Return and Escape).
+                    if page.buttons.cancel.keys.contains(.escape) {
+                        Button(page.buttons.cancel.title, role: .cancel) { cancel(false) }.keyboardShortcut(.cancelAction)
+                            .help(page.buttons.cancel.help)
+                    } else {
+                        Button(page.buttons.cancel.title, role: .cancel) { cancel(false) }.help(page.buttons.cancel.help)
+                    }
                     if let primary = page.buttons.start {
-                        Button(primary.title, action: confirm)
-                            .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction).disabled(!primary.enabled)
-                            .help(primary.help)
+                        if primary.keys.contains(.return) {
+                            Button(primary.title, action: confirm)
+                                .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction).disabled(!primary.enabled)
+                                .help(primary.help)
+                        } else {
+                            Button(primary.title, action: confirm)
+                                .buttonStyle(.borderedProminent).disabled(!primary.enabled).help(primary.help)
+                        }
                     }
                 }
             }
@@ -264,6 +275,7 @@ struct TriCheck: View {
         let awaiting = chooser.awaiting()
         let view = ChooserView(
             chooser: chooser,
+            id: id,
             hasSourceFile: awaiting && (hasSource ?? store.hasSource(id)),
             confirm: {
                 // The window closes once the engine took the ticks (`didResolve`); a start it refused is said in an alert
@@ -272,7 +284,7 @@ struct TriCheck: View {
             },
             cancel: { [weak self] keepFile in
                 if chooser.awaiting() {
-                    let name = chooser.view(hasSourceFile: false).name
+                    let name = chooser.page(hasSourceFile: false, offset: 0, limit: 0).name
                     let q = cancelQuestion(name: name, hasSourceFile: store.hasSource(id), keepFile: keepFile)
                     let a = NSAlert()
                     a.messageText = q.title
@@ -286,6 +298,11 @@ struct TriCheck: View {
                 } else {
                     self?.close(id)
                 }
+            },
+            pause: { [weak self] in
+                // Decide later: the window closes and the notifier's block is put away; the torrent waits, held.
+                self?.close(id)
+                store.pause(id)
             },
             changeCategory: change)
         let host = NSHostingController(rootView: view)

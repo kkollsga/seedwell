@@ -173,6 +173,11 @@ pub struct TrackerSet {
     #[allow(clippy::box_collection)] // a thin pointer on purpose: 8 bytes per torrent, not 24
     layout: Option<Box<Vec<u16>>>,
     session_wanted: bool,
+    /// Bit per slot: the user asked for this start (`TorrentEvent::Resume`), so the slot's next
+    /// `started` skips the start jitter. A slot whose previous `stopped` is still out keeps its
+    /// bit until that session closes and the start is fed; every other bit is cleared at the end
+    /// of the input, and all of them by a stop, a pause or a quit.
+    prompt_slots: u32,
     /// BEP 27 private flag (kept for reporting; set by the hub).
     pub(crate) private: bool,
 }
@@ -257,6 +262,7 @@ impl TrackerSet {
             layout: (slots.len() > 1).then(|| Box::new(layout)),
             slots: slots.into_boxed_slice(),
             session_wanted: false,
+            prompt_slots: 0,
             private: false,
         }
     }
@@ -402,12 +408,16 @@ impl TrackerSet {
             SetInput::Torrent(ev) => match ev {
                 TorrentEvent::Start | TorrentEvent::Resume => {
                     self.session_wanted = true;
+                    if ev == TorrentEvent::Resume {
+                        self.prompt_slots = u32::MAX >> (32 - u32::from(n).clamp(1, 32));
+                    }
                     for i in 0..n {
                         self.feed(i, Input::ClearHalt, now, out);
                     }
                 }
                 TorrentEvent::Stop | TorrentEvent::Pause => {
                     self.session_wanted = false;
+                    self.prompt_slots = 0;
                     for i in 0..n {
                         if self.slots[usize::from(i)].machine.session_open() {
                             self.feed(i, Input::Torrent(ev), now, out);
@@ -422,6 +432,7 @@ impl TrackerSet {
             },
             SetInput::Quit => {
                 self.session_wanted = false;
+                self.prompt_slots = 0;
                 for i in 0..n {
                     if self.slots[usize::from(i)].machine.session_open() && !self.slots[usize::from(i)].machine.stopping() {
                         self.feed(i, Input::Suspend, now, out);
@@ -488,6 +499,16 @@ impl TrackerSet {
             }
         }
         self.reconcile(now, out);
+        if self.prompt_slots != 0 {
+            // Only a slot still waiting for its `stopped` to end keeps the user's mark.
+            let mut keep = 0;
+            for (i, s) in self.slots.iter().enumerate() {
+                if self.prompt_slots & (1 << i) != 0 && s.machine.stopping() {
+                    keep |= 1 << i;
+                }
+            }
+            self.prompt_slots = keep;
+        }
     }
 
     /// Move a working tracker to the front of its tier (BEP 12).
@@ -563,7 +584,10 @@ impl TrackerSet {
                         && m.health() != Health::Tripped
                         && m.health() != Health::Halted
                     {
-                        self.feed(s, Input::Torrent(TorrentEvent::Start), now, out);
+                        let bit = 1u32 << s;
+                        let ev = if self.prompt_slots & bit != 0 { TorrentEvent::Resume } else { TorrentEvent::Start };
+                        self.prompt_slots &= !bit;
+                        self.feed(s, Input::Torrent(ev), now, out);
                         changed = true;
                     }
                 } else if m.session_open() && !m.stopping() {

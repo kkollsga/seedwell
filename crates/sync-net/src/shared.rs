@@ -364,8 +364,9 @@ pub struct FolderShared {
     pub index: RedbReader,
     /// Our latest local sequence: sessions wake on changes and send the new entries.
     pub local_seq: watch::Sender<u64>,
-    /// A peer's index changed what we need: the runtime pulls.
-    pub remote_changed: Notify,
+    /// The runtime pulls: a full pass when a peer's index (or anything else) changed what we need
+    /// ([`PullWake::notify_one`]), a placing pass when only jobs ended ([`PullWake::jobs_settled`]).
+    pub remote_changed: PullWake,
     /// What the runtime is doing, for the snapshot.
     pub live: Mutex<Live>,
     /// Who listed the folder, as its index says, read off the status's thread ([`ListedLook`]).
@@ -407,29 +408,120 @@ pub struct FolderShared {
     pub closed: Closed,
 }
 
+/// What wakes a folder's pulls ([`FolderShared::remote_changed`]), and why: a full pass reads and checks every need, a
+/// placing pass only the files whose downloads finished (`FolderCore::place`). Anything that may have changed what the
+/// folder needs (a peer's index, a scan, a setting, a request, the ignore file, a retry) asks for a full pass; the
+/// fetch lanes ask for a placing pass when jobs settle. A placing pass runs only when nothing asked for a full one since
+/// the last full pass began, so it never stands in for one.
+#[derive(Default)]
+pub struct PullWake {
+    notify: Notify,
+    full: AtomicBool,
+    placing: AtomicBool,
+}
+
+/// The pass a [`PullWake`] asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PullKind {
+    /// Every need ([`seedwell_sync::folder::FolderCore::pull`]).
+    Full,
+    /// The finished downloads alone ([`seedwell_sync::folder::FolderCore::place`]).
+    Placing,
+}
+
+impl PullWake {
+    /// Something may have changed what the folder needs: a full pass.
+    pub fn notify_one(&self) {
+        self.full.store(true, Ordering::SeqCst);
+        self.notify.notify_one();
+    }
+
+    /// Jobs came to their end (done, failed, temp file gone): a placing pass, unless a full one is asked for too.
+    pub fn jobs_settled(&self) {
+        self.placing.store(true, Ordering::SeqCst);
+        self.notify.notify_one();
+    }
+
+    /// Wakes after [`Self::notify_one`] or [`Self::jobs_settled`]; [`Self::take`] then says which pass.
+    pub async fn notified(&self) {
+        self.notify.notified().await;
+    }
+
+    /// The pass asked for since the last call (a full one wins), and none is asked for any more; `None` when a pass
+    /// that began since took it already.
+    pub fn take(&self) -> Option<PullKind> {
+        let full = self.full.swap(false, Ordering::SeqCst);
+        let placing = self.placing.swap(false, Ordering::SeqCst);
+        if full {
+            Some(PullKind::Full)
+        } else if placing {
+            Some(PullKind::Placing)
+        } else {
+            None
+        }
+    }
+}
+
 /// The jobs queued and running in one lane of one folder ([`FolderShared::streamer`], [`FolderShared::fetcher`]).
 #[derive(Default)]
 pub struct Streamer {
-    /// Waiting their turn.
-    pub queue: std::collections::VecDeque<seedwell_sync::lazy::Job>,
-    /// The path whose job runs now.
-    pub current: Option<String>,
+    /// Waiting their turn: the paths in order, each one's job in [`Self::queued`] (so a job for a path queued already
+    /// is found at once: a pull can queue hundreds of thousands).
+    order: std::collections::VecDeque<String>,
+    /// The job of each path in [`Self::order`].
+    queued: HashMap<String, seedwell_sync::lazy::Job>,
+    /// The paths whose jobs run now (a batch of hashed files' builds, or one stream).
+    pub current: Vec<String>,
     /// A task runs the lane.
     pub running: bool,
 }
 
 impl Streamer {
     /// Queues `job`. A job of the same path already queued is replaced (returned: the caller tells the core it will
-    /// not run, [`seedwell_sync::lazy::Streams::cancelled`]); one of the path running now is no reason to drop it (the
-    /// core took it after that one ended: it runs after it).
+    /// not run, [`seedwell_sync::lazy::Streams::cancelled`]), keeping its turn; one of the path running now is no
+    /// reason to drop it (the core took it after that one ended: it runs after it). Takes the same time however many
+    /// are queued.
     pub fn push(&mut self, job: seedwell_sync::lazy::Job) -> Option<seedwell_sync::lazy::Job> {
-        match self.queue.iter_mut().find(|q| q.path() == job.path()) {
-            Some(q) => Some(std::mem::replace(q, job)),
-            None => {
-                self.queue.push_back(job);
+        match self.queued.entry(job.path().to_string()) {
+            std::collections::hash_map::Entry::Occupied(mut q) => Some(std::mem::replace(q.get_mut(), job)),
+            std::collections::hash_map::Entry::Vacant(q) => {
+                self.order.push_back(q.key().clone());
+                q.insert(job);
                 None
             }
         }
+    }
+
+    /// Jobs waiting their turn.
+    pub fn len(&self) -> usize {
+        self.order.len()
+    }
+
+    /// None waits.
+    pub fn is_empty(&self) -> bool {
+        self.order.is_empty()
+    }
+
+    /// The jobs to run next, in their turn: the first, and the hashed files' builds that follow it as long as there are
+    /// at most `files` of them and `bytes` of their files ([`seedwell_sync::lazy::build_chunks_many`] runs them
+    /// together); a stream, or a build bigger than that, alone. Empty when none waits.
+    pub fn take_batch(&mut self, files: usize, bytes: u64) -> Vec<seedwell_sync::lazy::Job> {
+        use seedwell_sync::lazy::Job;
+        let mut out: Vec<Job> = Vec::new();
+        let mut size = 0u64;
+        while let Some(path) = self.order.front() {
+            let n = match &self.queued[path] {
+                Job::Chunks(j) => j.size(),
+                Job::Stream(_) => u64::MAX,
+            };
+            if !out.is_empty() && (out.len() >= files || size.saturating_add(n) > bytes) {
+                break;
+            }
+            size = size.saturating_add(n);
+            let path = self.order.pop_front().expect("a front");
+            out.push(self.queued.remove(&path).expect("queued with its path"));
+        }
+        out
     }
 }
 
@@ -539,6 +631,9 @@ impl std::ops::Deref for FolderShared {
 pub struct Live {
     /// What it is doing.
     pub state: crate::status::FolderState,
+    /// Its watcher runs, and the scan that caught up once it did is decided over: changes come as the watcher's passes
+    /// from now on, no longer as the whole scans of every few seconds while it starts.
+    pub watching: bool,
     /// Paths that cannot be synced, with the reason (from the last scan and pull).
     pub issues: Vec<(String, String)>,
     /// The entries of `issues` a pull put there, by path: taken out again once the path no longer
@@ -552,11 +647,12 @@ pub struct Live {
     /// added as it makes them; the index is read for all of them at start, on every full scan and
     /// when the list is asked for ([`crate::runtime::refresh_conflicts`]).
     pub conflicts: BTreeMap<String, String>,
-    /// Paths and bytes still needed (as of the last scan or pull).
+    /// Paths and bytes still needed (as of the last scan or pull, moved by each pull round that placed something).
     pub need: (u64, u64),
-    /// The folder's fetched-bytes counter ([`FolderShared::fetched`]) when `need` was worked out: what came since is
-    /// off the bytes still needed for the time left (`need` itself is worked out again only when a pull settles).
-    pub need_mark: u64,
+    /// Of the paths and bytes the index counts as needed, those `need` leaves out (unsupported steps, versions no
+    /// device can give), as of the last time it was worked out exactly (settling): a round moves `need` from the
+    /// index's counters less these.
+    pub need_left_out: (u64, u64),
     /// Files no device can give right now (not in `need`).
     pub unavailable: u64,
     /// The first needed paths in path order, at most [`PENDING_SAMPLE`], for Finder's badges; `true` when
@@ -576,6 +672,9 @@ pub struct Live {
     pub kept_checked: Option<std::time::Instant>,
     /// While it scans: the phase and how far it is (SPEC §7G.2: the app shows it, never a bare spinner).
     pub scan: Option<seedwell_sync::scan::ScanProgress>,
+    /// Deletes held for the user (SPEC §7G.2, *Mass deletes*): (files deleted here, of the folder's files). From the
+    /// index when the folder opens, and after each decision over the deletes found.
+    pub deletes: Option<(u64, u64)>,
 }
 
 /// What a folder's index says of who listed it: this device files of its own, and which devices sent their first list
@@ -692,13 +791,14 @@ impl Default for Live {
     fn default() -> Self {
         Live {
             state: crate::status::FolderState::Starting,
+            watching: false,
             issues: Vec::new(),
             pull_issues: BTreeMap::new(),
             error: None,
             last_synced_s: None,
             conflicts: BTreeMap::new(),
             need: (0, 0),
-            need_mark: 0,
+            need_left_out: (0, 0),
             unavailable: 0,
             pending: (Vec::new(), false),
             local: (0, 0),
@@ -707,6 +807,7 @@ impl Default for Live {
             kept: BTreeMap::new(),
             kept_checked: None,
             scan: None,
+            deletes: None,
         }
     }
 }
@@ -1430,6 +1531,39 @@ impl Drop for Freeing {
 mod tests {
     use super::*;
 
+    /// The failure: a peer's index change and a job's end both wake the folder's pulls (one wake: they coalesce), and the
+    /// pass that runs is the placing one, which reads only the finished downloads: the peer's new file is never noted
+    /// to fetch, and waits for the retry timer (minutes once it has backed off). A full pass wins whichever came first,
+    /// a placing pass runs only when nothing else asked, and a pass that began since leaves nothing to run again.
+    #[tokio::test]
+    async fn a_change_that_comes_with_a_jobs_end_still_gets_a_full_pass() {
+        for full_first in [true, false] {
+            let w = PullWake::default();
+            if full_first {
+                w.notify_one();
+                w.jobs_settled();
+            } else {
+                w.jobs_settled();
+                w.notify_one();
+            }
+            w.notified().await;
+            assert_eq!(w.take(), Some(PullKind::Full), "a full pass (the change came first: {full_first})");
+            assert_eq!(w.take(), None, "and nothing is left to run");
+        }
+        let w = PullWake::default();
+        w.jobs_settled();
+        w.notified().await;
+        assert_eq!(w.take(), Some(PullKind::Placing), "only jobs ended: a placing pass");
+        // A full pass that began (it takes what was asked) covers a job's end that came before it.
+        w.jobs_settled();
+        assert_eq!(w.take(), Some(PullKind::Placing));
+        w.notify_one();
+        w.jobs_settled();
+        assert_eq!(w.take(), Some(PullKind::Full));
+        w.notified().await;
+        assert_eq!(w.take(), None, "the wake left behind runs nothing");
+    }
+
     /// The failure: a session closed (the service stopped, the device went away) while a download waited for a
     /// file's piece left that wait standing until the piece's time ran out (30 s): the download held its channel past
     /// the service's stop (`a folder or channel was still in use 10 s after the service stopped`) and, under load, a
@@ -1492,11 +1626,17 @@ mod tests {
     }
 
     fn chunk_job(path: &str) -> seedwell_sync::lazy::Job {
+        sized_job(path, 0)
+    }
+
+    /// A hashed file's build of a file of `size` bytes (one chunk).
+    fn sized_job(path: &str, size: u32) -> seedwell_sync::lazy::Job {
+        let chunks = if size == 0 { Vec::new() } else { vec![seedwell_sync_proto::model::ChunkRef { len: size, hash: [0; 32] }] };
         seedwell_sync::lazy::Job::Chunks(Box::new(seedwell_sync::lazy::ChunkJob {
             path: path.into(),
             tmp: seedwell_sync::pull::temp_path(path),
             version: seedwell_sync_proto::model::Version::new(),
-            chunks: Vec::new(),
+            chunks,
             old: None,
             known: None,
             holders: Vec::new(),
@@ -1504,18 +1644,99 @@ mod tests {
         }))
     }
 
+    fn stream_job(path: &str) -> seedwell_sync::lazy::Job {
+        let info = seedwell_sync_proto::model::FileInfo {
+            path: path.into(),
+            kind: seedwell_sync_proto::model::FileKind::File,
+            size: 10,
+            mtime_ns: 0,
+            exec: false,
+            deleted: false,
+            version: seedwell_sync_proto::model::Version::new(),
+            modified_by: seedwell_sync_proto::ids::ShortId(1),
+            file_id: [0; 16],
+            symlink_target: String::new(),
+            conflict_of: None,
+            chunks: Vec::new(),
+        };
+        let want = seedwell_sync_proto::model::SignedFile { info, sig: [0; 64] };
+        seedwell_sync::lazy::Job::Stream(Box::new(seedwell_sync::lazy::StreamJob { path: path.into(), want, resume: None }))
+    }
+
+    fn paths(jobs: &[seedwell_sync::lazy::Job]) -> Vec<&str> {
+        jobs.iter().map(|j| j.path()).collect()
+    }
+
     /// The failure (a race): a job's end reaches the core while its lane still names its path as the one running; a
     /// round takes a job for the path again in between (the core marks it running), and the lane drops it as the one it
     /// runs already, so the path stays "running" in the core and no round touches it again until the folder reopens.
-    /// A job for the path running now is queued; one for a path queued already replaces it (handed back to be told off).
+    /// A job for the path running now is queued; one for a path queued already replaces it (handed back to be told off)
+    /// and keeps its turn.
     #[test]
     fn a_job_for_the_path_running_now_is_queued_never_dropped() {
-        let mut lane = Streamer { current: Some("film.bin".into()), running: true, ..Default::default() };
+        let mut lane = Streamer { current: vec!["film.bin".into()], running: true, ..Default::default() };
         assert!(lane.push(chunk_job("film.bin")).is_none());
-        assert_eq!(lane.queue.len(), 1, "queued behind the one running");
+        assert_eq!(lane.len(), 1, "queued behind the one running");
+        assert!(lane.push(chunk_job("doc.bin")).is_none());
         let replaced = lane.push(chunk_job("film.bin")).expect("the queued one, replaced");
         assert_eq!(replaced.path(), "film.bin");
-        assert_eq!(lane.queue.len(), 1);
+        assert_eq!(lane.len(), 2);
+        assert_eq!(paths(&lane.take_batch(10, 1 << 20)), ["film.bin", "doc.bin"], "in their turn");
+        assert!(lane.is_empty());
+    }
+
+    /// The failures of taking a batch: more files or bytes in one than its limits (a batch that never ends, a film
+    /// held up by a thousand small files and the other way round), a stream run in a batch (its lane runs them one at
+    /// a time), jobs skipped or taken twice, or a job of a path left behind in the index of queued paths (so a later
+    /// job for it is taken for a replacement and never runs).
+    #[test]
+    fn a_batch_takes_the_small_builds_in_their_turn_within_its_limits() {
+        let mut lane = Streamer::default();
+        for i in 0..10 {
+            lane.push(sized_job(&format!("s{i}"), 1000));
+        }
+        lane.push(sized_job("film", 50_000));
+        lane.push(sized_job("t0", 1000));
+        lane.push(stream_job("raw"));
+        lane.push(sized_job("t1", 1000));
+        assert_eq!(paths(&lane.take_batch(4, 1 << 20)), ["s0", "s1", "s2", "s3"], "at most 4 files");
+        assert_eq!(paths(&lane.take_batch(100, 5000)), ["s4", "s5", "s6", "s7", "s8"], "at most 5000 bytes");
+        assert_eq!(paths(&lane.take_batch(100, 5000)), ["s9"], "the film does not fit with it");
+        assert_eq!(paths(&lane.take_batch(100, 5000)), ["film"], "bigger than a batch: alone");
+        assert_eq!(paths(&lane.take_batch(100, 5000)), ["t0"], "a stream does not join a batch");
+        assert_eq!(paths(&lane.take_batch(100, 5000)), ["raw"], "nor do builds join it");
+        // Every path taken is out of the index: a new job for one is queued, not taken for a replacement.
+        assert!(lane.push(sized_job("s0", 1000)).is_none());
+        assert_eq!(paths(&lane.take_batch(100, 5000)), ["t1", "s0"]);
+        assert!(lane.take_batch(100, 5000).is_empty());
+    }
+
+    /// The failure: queuing a job looks for a queued job of its path one by one, so a pull that queues the builds of
+    /// 400 000 small files takes minutes (n² comparisons) with the lane's lock held, and the lane and the pull wait. 200
+    /// 000 jobs, and each replaced once, are queued in well under the bound (a quadratic queue takes minutes).
+    #[test]
+    fn queuing_many_jobs_takes_time_in_proportion_to_them() {
+        let n = 200_000;
+        let names: Vec<String> = (0..n).map(|i| format!("d{}/f{i}", i % 100)).collect();
+        let t = std::time::Instant::now();
+        let mut lane = Streamer::default();
+        for p in &names {
+            assert!(lane.push(chunk_job(p)).is_none());
+        }
+        for p in &names {
+            assert!(lane.push(chunk_job(p)).is_some());
+        }
+        let mut taken = 0;
+        loop {
+            let b = lane.take_batch(seedwell_sync::lazy::BATCH_FILES, seedwell_sync::lazy::BATCH_BYTES);
+            if b.is_empty() {
+                break;
+            }
+            taken += b.len();
+        }
+        assert_eq!(taken, n);
+        // (A debug build does this in well under a second; under load a few. A search through the queue: minutes.)
+        assert!(t.elapsed() < std::time::Duration::from_secs(20), "{:?} for {n} jobs", t.elapsed());
     }
 }
 

@@ -20,13 +20,26 @@ pub struct UiWatchdog {
     /// thread really was busy.
     pub stutter_window_ms: u32,
     pub stutter_busy_pct: u32,
+    /// The renderer's own captures (a snapshot render or QA shot drawing its window, a few hundred milliseconds each,
+    /// over two seconds under load) are the work the run asked for, not the app holding the UI thread up: the first
+    /// this many milliseconds of each capture count toward neither a stall nor a stutter. A capture that runs longer
+    /// counts from then on, so a capture that hangs still fails the run (at `fail_ms` past this).
+    pub capture_excused_ms: u32,
 }
 
 /// The watchdog's timing (a ping every 250 ms; a stall over 1 s is noted; over 2 s a test run fails; the UI thread held
-/// up for 60 % of 3 s in shorter stalls is a stutter, noted, and a test run fails).
+/// up for 60 % of 3 s in shorter stalls is a stutter, noted, and a test run fails; each renderer capture's first 4 s
+/// are left out of both).
 #[uniffi::export]
 pub fn ui_watchdog() -> UiWatchdog {
-    UiWatchdog { ping_ms: 250, report_ms: 1_000, fail_ms: 2_000, stutter_window_ms: 3_000, stutter_busy_pct: 60 }
+    UiWatchdog {
+        ping_ms: 250,
+        report_ms: 1_000,
+        fail_ms: 2_000,
+        stutter_window_ms: 3_000,
+        stutter_busy_pct: 60,
+        capture_excused_ms: 4_000,
+    }
 }
 
 /// The line for a stall of `stalled_ms` after the UI action `last_action` (empty: none known): "the UI thread did not
@@ -97,6 +110,16 @@ mod tests {
         let w = ui_watchdog();
         assert!(w.stutter_window_ms >= 4 * w.ping_ms && w.stutter_window_ms > w.report_ms, "{w:?}");
         assert!((1..100).contains(&w.stutter_busy_pct), "{w:?}");
+    }
+
+    /// The two ways the capture allowance fails: shorter than one capture of a QA shot under load (one took 2.3 s on
+    /// 2026-12-02 at a load average of 8 to 13, and the run failed as a hang), or so long that a capture that really
+    /// hangs keeps a run waiting for minutes instead of failing it.
+    #[test]
+    fn a_capture_under_load_is_excused_and_a_hung_one_still_fails_soon() {
+        let w = ui_watchdog();
+        assert!(w.capture_excused_ms >= 3_000, "a loaded capture would fail the run: {w:?}");
+        assert!(w.capture_excused_ms + w.fail_ms <= 10_000, "a hung capture would keep the run waiting: {w:?}");
     }
 
     #[test]

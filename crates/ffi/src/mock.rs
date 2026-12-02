@@ -91,6 +91,18 @@ pub struct MockBackend {
     sync: Arc<crate::sync::MockSync>,
     /// Where Cancel puts a `.torrent` file: `Trash` in the state folder, never the real Trash.
     trash: std::path::PathBuf,
+    /// The rules and trackers of the state folder, read again on every save: the rows' content groups come from them.
+    policy: Mutex<(seedwell_state::RuleSet, seedwell_state::TrackerProfiles)>,
+    config_dir: std::path::PathBuf,
+    /// Torrents handed back to their rules (`follow_rules`), for tests.
+    pub(crate) followed: Mutex<Vec<String>>,
+}
+
+impl MockBackend {
+    fn read_policy(dir: &std::path::Path) -> (seedwell_state::RuleSet, seedwell_state::TrackerProfiles) {
+        let s = crate::settings::SettingsStore::new(dir);
+        (s.load_rules_set(), s.load_profiles_set())
+    }
 }
 
 /// The mock's request: Claude asks for Full, a few minutes ago.
@@ -324,6 +336,7 @@ impl State {
             held_bytes: it.done,
             session_done: it.done.min(it.size),
             session_size: it.size,
+            content: None,
             files_done: if it.ext.is_empty() { it.files_total.max(2) } else { it.files_total.max(1) },
         }
     }
@@ -815,6 +828,9 @@ impl MockBackend {
             offline: std::sync::atomic::AtomicBool::new(false),
             sync: crate::sync::MockSync::new(),
             trash: std::path::Path::new(&config_dir).join("Trash"),
+            policy: Mutex::new(Self::read_policy(std::path::Path::new(&config_dir))),
+            config_dir: std::path::PathBuf::from(&config_dir),
+            followed: Mutex::new(Vec::new()),
         });
         {
             // Prime rates so the first snapshot already shows speeds and ETAs.
@@ -905,7 +921,7 @@ impl Backend for MockBackend {
         recent.truncate(MENU_RECENT);
         let recent = recent.into_iter().map(|i| s.row(i)).collect();
         let profiles: Vec<rows::Favorite> = Vec::new();
-        rows::snapshot(
+        let mut snap = rows::snapshot(
             &all,
             recent,
             &profiles,
@@ -920,7 +936,11 @@ impl Backend for MockBackend {
                 online: !self.offline.load(std::sync::atomic::Ordering::Relaxed),
                 offline_since_ms: self.offline.load(std::sync::atomic::Ordering::Relaxed).then_some(0),
             },
-        )
+        );
+        drop(s);
+        let p = self.policy.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::content::tag_snapshot(&p.0, &p.1, &mut snap);
+        snap
     }
 
     fn set_listener(&self, listener: Arc<dyn CoreListener>) {
@@ -928,7 +948,10 @@ impl Backend for MockBackend {
     }
 
     fn rows(&self, q: &RowQuery) -> Vec<TransferRow> {
-        rows::query(&self.lock().all_rows(), q, &rows::Hidden::default())
+        let mut out = rows::query(&self.lock().all_rows(), q, &rows::Hidden::default());
+        let p = self.policy.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::content::tag_rows(&p.0, &p.1, out.iter_mut());
+        out
     }
 
     fn sharing_counts(&self, tracker_id: Option<&str>, category: Option<Category>, text: &str) -> SharingCounts {
@@ -1301,6 +1324,11 @@ impl Backend for MockBackend {
                 profile: (TRACKERS[i.tracker].0 != "public").then(|| TRACKERS[i.tracker].0.to_string()),
                 private: TRACKERS[i.tracker].0 != "public",
                 category: i.category,
+                name: i.name.clone(),
+                goal_user: false,
+                priority_user: false,
+                forced_rule: None,
+                path: String::new(),
             })
             .collect()
     }
@@ -1357,7 +1385,7 @@ impl Backend for MockBackend {
     }
 
     fn location_moves(&self) -> MoveProposalInfo {
-        MoveProposalInfo { items: Vec::new(), total_bytes: 0, cross_volume: 0 }
+        MoveProposalInfo { items: Vec::new(), total_bytes: 0, cross_volume: 0, skipped: Vec::new() }
     }
 
     fn move_torrents(&self, _ids: &[String]) -> MoveResult {
@@ -1369,6 +1397,14 @@ impl Backend for MockBackend {
     }
 
     fn cancel_moves(&self, _ids: &[String]) {}
+
+    fn follow_rules(&self, ids: &[String], _goal: bool, _priority: bool) {
+        self.followed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).extend(ids.iter().cloned());
+    }
+
+    fn settings_saved(&self) {
+        *self.policy.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Self::read_policy(&self.config_dir);
+    }
 
     fn choice(&self, id: &str, _reopen: bool) -> Result<ChoiceInfo, CoreError> {
         Err(CoreError::NotFound { id: id.into() })

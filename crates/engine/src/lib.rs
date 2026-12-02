@@ -40,6 +40,7 @@ mod peer;
 mod portmap;
 mod session;
 mod shared;
+pub mod space;
 mod state_store;
 mod status;
 mod stream_source;
@@ -48,6 +49,7 @@ mod tracker_driver;
 mod tracker_log;
 mod watch;
 
+pub use space::not_enough_space_text;
 pub use engine::{BlockingHandle, Engine, EngineHandle, build_runtime};
 pub use persist::{MemStore, Store};
 pub use probe::EngineProbe;

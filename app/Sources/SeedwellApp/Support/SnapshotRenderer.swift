@@ -431,8 +431,7 @@ import SwiftUI
         alert.window.orderFront(nil)
         defer { alert.window.close() }
         guard let frame = alert.window.contentView?.superview, let rep = await SnapshotWindow.settledImage(of: frame),
-              let png = rep.representation(using: .png, properties: [:]) else { return }
-        try? png.write(to: URL(fileURLWithPath: dir).appendingPathComponent("\(name).png"))
+              SnapshotWindow.save(rep, to: URL(fileURLWithPath: dir).appendingPathComponent("\(name).png")) == nil else { return }
         print("wrote \(name).png (\(rep.pixelsWide)x\(rep.pixelsHigh))")
     }
 
@@ -493,8 +492,7 @@ import SwiftUI
         w.makeFirstResponder(nil)
         defer { w.contentViewController = nil; w.close() }
         guard let frame = w.contentView?.superview, let rep = await Self.windowImage(frame),
-              let png = rep.representation(using: .png, properties: [:]) else { return }
-        try? png.write(to: URL(fileURLWithPath: dir).appendingPathComponent("\(name).png"))
+              SnapshotWindow.save(rep, to: URL(fileURLWithPath: dir).appendingPathComponent("\(name).png")) == nil else { return }
         print("wrote \(name).png (\(rep.pixelsWide)x\(rep.pixelsHigh))")
     }
 }
@@ -534,8 +532,9 @@ class SnapshotWindow: NSWindow {
     }
 
     /// What `draw` draws, drawn every 50 ms until two drawings in a row are the same, or for `limit` at most. Each
-    /// drawing is one of the renderer's captures (`RendererCaptures`): the hang watchdog does not count it as the app
-    /// stuttering; what the main thread does between two drawings it still counts.
+    /// drawing is one of the renderer's captures (`RendererCaptures`): the hang watchdog does not count it (up to
+    /// `capture_excused_ms` each) as the app stalling or stuttering; what the main thread does between two drawings it
+    /// still counts.
     static func settled(limit: Duration = .seconds(1.3), _ draw: () -> NSBitmapImageRep?) async -> NSBitmapImageRep? {
         let clock = ContinuousClock()
         let end = clock.now + limit
@@ -549,6 +548,18 @@ class SnapshotWindow: NSWindow {
             guard let (rep, data) = drawn else { return nil }
             if data == last || clock.now >= end { return rep }
             last = data
+        }
+    }
+
+    /// `rep` as a PNG file at `url`; nil when written, else why not. The encoding (a 2x window, up to a second under
+    /// load) and the write are the renderer's own work, not the app's: one of its captures (`captures`), which the hang
+    /// watchdog does not count against the app.
+    static func save(_ rep: NSBitmapImageRep, to url: URL, captures: RendererCaptures = .shared) -> String? {
+        captures.capture {
+            guard let png = rep.representation(using: .png, properties: [:]) else { return "no PNG" }
+            try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            do { try png.write(to: url) } catch { return error.localizedDescription }
+            return nil
         }
     }
 

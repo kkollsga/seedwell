@@ -38,6 +38,16 @@ fn pick(h: &SyncHandle, folder: &str) -> Result<FolderStatus, ApiError> {
     resolve_folder(&snap.folders, folder).cloned()
 }
 
+/// [`pick`] for the on-demand calls: a full folder is refused, as it always was here. (The core serves a full folder's
+/// items to the Mac's hub too, SPEC §7G.11; the agent's on-demand methods stay an on-demand folder's.)
+fn pick_on_demand(h: &SyncHandle, folder: &str) -> Result<FolderStatus, ApiError> {
+    let f = pick(h, folder)?;
+    if !f.on_demand {
+        return Err(s::err(seedwell_sync_net::SyncError::OnDemand(seedwell_sync_net::OnDemandError::NotOnDemand, "the folder is not on demand".into())));
+    }
+    Ok(f)
+}
+
 fn status_of(h: &SyncHandle, id: &str) -> Result<FolderStatus, ApiError> {
     h.snapshot().folders.into_iter().find(|f| f.id == id).ok_or_else(|| ApiError::not_found("the folder is no longer synced"))
 }
@@ -264,6 +274,23 @@ pub(super) async fn call<B: Backend>(ctx: &Arc<Ctx<B>>, conn: &Conn, req: Reques
             let f = pick(&h, &p.folder)?;
             h.rescan(&folder_id(&f)?).map_err(s::err)?;
             folder_reply(&h, &status_of(&h, &f.id)?, "rescan of")
+        }
+        Request::SyncConfirmDeletes(p) => {
+            let f = pick(&h, &p.folder)?;
+            let n = h.confirm_deletes(&folder_id(&f)?).await.map_err(s::err)?;
+            let mut r = folder_reply(&h, &status_of(&h, &f.id)?, "deleted everywhere in")?;
+            r.note = Some(format!("{} deleted everywhere in {}", crate::display::count(n, "file"), clip(&f.name, 80)));
+            Ok(r)
+        }
+        Request::SyncRestoreDeleted(p) => {
+            let f = pick(&h, &p.folder)?;
+            let n = h.restore_deleted(&folder_id(&f)?).await.map_err(s::err)?;
+            let text = crate::display::restored(n.fetching, n.only_here, seedwell_platform::computer!());
+            let mut d = folder_out(&h, &status_of(&h, &f.id)?);
+            d.restored = Some(crate::types::SyncRestoredDto { fetching: n.fetching, only_here: n.only_here, text: text.clone() });
+            let mut r = reply(&d)?;
+            r.note = Some(format!("{} ({})", text, clip(&f.name, 80)));
+            Ok(r)
         }
         Request::SyncSetLanOnly(p) => {
             let f = pick(&h, &p.folder)?;
@@ -679,7 +706,7 @@ fn item_at(h: &SyncHandle, folder: &seedwell_sync_proto::ids::FolderId, path: &s
 async fn on_demand_call(h: &SyncHandle, r: Request) -> Result<Reply, ApiError> {
     match r {
         Request::SyncItems(p) => {
-            let f = pick(h, &p.folder)?;
+            let f = pick_on_demand(h, &p.folder)?;
             let fid = folder_id(&f)?;
             let path = item_path(h, &fid, &p.item, &p.path)?;
             let item = item_at(h, &fid, &path)?;
@@ -695,7 +722,7 @@ async fn on_demand_call(h: &SyncHandle, r: Request) -> Result<Reply, ApiError> {
             reply(&SyncItemsDto { folder: f.id.clone(), item, items, next })
         }
         Request::SyncChanges(p) => {
-            let f = pick(h, &p.folder)?;
+            let f = pick_on_demand(h, &p.folder)?;
             let limit = p.limit.unwrap_or(500).clamp(1, 1000) as usize;
             let page = h.od_changes(&folder_id(&f)?, p.anchor.unwrap_or(0), limit).map_err(s::err)?;
             reply(&SyncChangesDto { items: page.items.iter().map(item_dto).collect(), deleted: page.deleted, anchor: page.anchor, more: page.more })
@@ -737,7 +764,7 @@ async fn on_demand_call(h: &SyncHandle, r: Request) -> Result<Reply, ApiError> {
             Ok(r)
         }
         Request::SyncHostWrite(p) => {
-            let f = pick(h, &p.folder)?;
+            let f = pick_on_demand(h, &p.folder)?;
             let fid = folder_id(&f)?;
             let from = std::path::PathBuf::from(&p.from);
             if !from.is_absolute() || !from.is_file() {
@@ -772,7 +799,7 @@ async fn on_demand_call(h: &SyncHandle, r: Request) -> Result<Reply, ApiError> {
             }
         }
         Request::SyncHostRename(p) => {
-            let f = pick(h, &p.folder)?;
+            let f = pick_on_demand(h, &p.folder)?;
             let fid = folder_id(&f)?;
             let (from, to) = (p.from.trim_matches('/').to_string(), p.to.trim_matches('/').to_string());
             let n = h.od_rename(&fid, &from, &to).await.map_err(s::err)?;
@@ -792,7 +819,7 @@ fn evict_dto(e: seedwell_sync::ondemand::Evicted) -> SyncEvictDto {
 
 /// The folder and the path of the item `p` names.
 fn target(h: &SyncHandle, p: &SyncItemParams) -> Result<(FolderStatus, seedwell_sync_proto::ids::FolderId, String), ApiError> {
-    let f = pick(h, &p.folder)?;
+    let f = pick_on_demand(h, &p.folder)?;
     let fid = folder_id(&f)?;
     let path = item_path(h, &fid, &p.item, &p.path)?;
     Ok((f, fid, path))

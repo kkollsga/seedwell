@@ -188,6 +188,7 @@ fn row_dto(r: &TorrentRow) -> TransferDto {
         category: r.category.map(|c| c.as_str().to_owned()),
         seed_goal: goal_dto(&r.seed_goal, r.private),
         seed_goal_user: r.seed_goal_user,
+        priority_user: r.priority_user,
         idle: r.idle_info(),
         idle_stopped: r.idle_reason(),
         seeded_secs: r.seeded_secs,
@@ -372,7 +373,7 @@ fn move_item_dto(i: &seedwell_engine::MoveItem) -> MoveItemDto {
 fn err(e: EngineError) -> ApiError {
     let msg = scrub_urls(&e.to_string());
     match e {
-        EngineError::Invalid(_) | EngineError::NoMetadata => ApiError::invalid(msg),
+        EngineError::Invalid(_) | EngineError::NoMetadata | EngineError::NoSpace(_) => ApiError::invalid(msg),
         EngineError::Duplicate(id) => ApiError::new(ErrorCode::Duplicate, msg).with_data(json!({ "id": id_hex(&id) })),
         EngineError::TrackersMerged { id, added, .. } => {
             ApiError::new(ErrorCode::Duplicate, msg).with_data(json!({ "id": id_hex(&id), "trackers_added": added }))
@@ -843,7 +844,21 @@ impl Backend for EngineBackend {
 
     async fn location_moves(&self) -> Result<MoveProposalDto, ApiError> {
         let p = self.engine.location_moves().await.map_err(err)?;
-        Ok(MoveProposalDto { items: p.items.iter().map(move_item_dto).collect(), total_bytes: p.total_bytes, cross_volume: p.cross_volume })
+        Ok(MoveProposalDto {
+            items: p.items.iter().map(move_item_dto).collect(),
+            total_bytes: p.total_bytes,
+            cross_volume: p.cross_volume,
+            skipped: p.skipped.iter().map(|(id, why)| crate::types::MoveRefused { id: id_hex(id), reason: why.clone() }).collect(),
+        })
+    }
+
+    async fn follow_rules(&self, ids: Vec<TransferId>, goal: bool, priority: bool) -> Result<(), ApiError> {
+        self.engine.follow_rules(&ids, goal, priority);
+        Ok(())
+    }
+
+    async fn apply_rules(&self, rules: seedwell_state::RuleSet, profiles: seedwell_state::TrackerProfiles, cfg: seedwell_state::Config) {
+        self.engine.apply_policy(seedwell_engine::PolicyData::new(rules, profiles, cfg.transfers.private_min_seed_secs).with_idle(&cfg.transfers));
     }
 
     async fn move_to(

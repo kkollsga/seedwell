@@ -740,3 +740,105 @@ fn pulling_in_never_applies_to_a_halt_or_a_failure_reason() {
         "the failure-reason schedule is role independent"
     );
 }
+
+/// Failure caught: the start jitter delaying a start the user asked for, or the "user start"
+/// mark (`TorrentEvent::Resume`) lingering in the set and exempting a later automatic start.
+/// Each torrent has its own host (no gate wait); the user starts go out in the same instant, the
+/// automatic ones are spread over the 0..5 s jitter.
+#[test]
+fn user_start_announces_at_once_automatic_start_is_jittered() {
+    const N: u32 = 24;
+    let host = |n: u32| format!("http://h{n}.test/announce?passkey=k");
+    // A fresh host's bucket starts empty in production (`initial_tokens: 0`: 1 s before its
+    // first request); the test fills it so only the start jitter is measured.
+    let tokens = || GateConfig { initial_tokens: 3, ..GateConfig::default() };
+    let first_start_delays = |ev: TorrentEvent| {
+        let mut lab = Lab::with_cfg(always(|| ok(1800, None)), tokens());
+        for n in 0..N {
+            lab.add(spec(n, &[&[host(n).as_str()]]));
+            lab.stats(n, 0, 0, 1000, 1000);
+            lab.ev(n, ev);
+        }
+        lab.run_for(d(20));
+        (0..N)
+            .map(|n| {
+                lab.sent_for(n).iter().find(|x| x.event() == Some(Event::Started)).map(|x| x.t.0).expect("started")
+            })
+            .collect::<Vec<u64>>()
+    };
+    let user = first_start_delays(TorrentEvent::Resume);
+    assert!(user.iter().all(|&t| t == 0), "a user start waits: {user:?}");
+    let auto = first_start_delays(TorrentEvent::Start);
+    assert!(auto.iter().all(|&t| t <= 5000), "jitter exceeds its window: {auto:?}");
+    assert!(auto.iter().filter(|&&t| t > 0).count() > 12, "automatic starts lost their jitter: {auto:?}");
+
+    // The mark does not linger: a user start, a stop, then an automatic start is jittered again.
+    let mut lab = Lab::with_cfg(always(|| ok(1800, None)), tokens());
+    for n in 0..N {
+        lab.add(spec(n, &[&[host(n).as_str()]]));
+        lab.stats(n, 0, 0, 1000, 1000);
+        lab.ev(n, TorrentEvent::Resume);
+    }
+    lab.run_for(d(10));
+    for n in 0..N {
+        lab.ev(n, TorrentEvent::Stop);
+    }
+    lab.run_for(d(3600));
+    let t1 = lab.now;
+    for n in 0..N {
+        lab.ev(n, TorrentEvent::Start);
+    }
+    lab.run_for(d(20));
+    let later: Vec<u64> = (0..N)
+        .map(|n| {
+            lab.sent_for(n).iter().filter(|x| x.event() == Some(Event::Started)).map(|x| x.t.0).next_back().unwrap() - t1.0
+        })
+        .collect();
+    assert!(later.iter().filter(|&&t| t > 0).count() > 12, "the user mark lingered: {later:?}");
+}
+
+/// Failure caught: a start the user asks for while the previous `stopped` is still out (a quick Pause then
+/// Resume, Start now right after a pause) losing its mark and waiting out the start jitter once the stop is answered.
+/// The `stopped` answer takes 2 s; the user resumes 0.5 s after the pause; `started` must go out in the instant the
+/// answer arrives. The same sequence with an automatic `Start` is jittered (control).
+#[test]
+fn a_user_start_made_while_stopped_is_out_announces_when_it_is_answered() {
+    const N: u32 = 24;
+    let host = |n: u32| format!("http://h{n}.test/announce?passkey=k");
+    let run = |ev: TorrentEvent| {
+        let slow_stop: Responder = Box::new(|s| {
+            let delay = if s.event() == Some(Event::Stopped) { d(2) } else { d(0) + Duration::from_millis(50) };
+            vec![(delay, ok(1800, None))]
+        });
+        let cfg = GateConfig { initial_tokens: 3, ..GateConfig::default() };
+        let mut lab = Lab::with_cfg(slow_stop, cfg);
+        for n in 0..N {
+            lab.add(spec(n, &[&[host(n).as_str()]]));
+            lab.stats(n, 0, 0, 1000, 1000);
+            lab.ev(n, TorrentEvent::Resume);
+        }
+        lab.run_for(d(10));
+        for n in 0..N {
+            lab.ev(n, TorrentEvent::Pause);
+        }
+        lab.pump();
+        lab.run_for(Duration::from_millis(500));
+        for n in 0..N {
+            lab.ev(n, ev);
+        }
+        lab.run_for(d(1));
+        lab.run_for(d(20));
+        (0..N)
+            .map(|n| {
+                let sent = lab.sent_for(n);
+                let stopped = sent.iter().find(|x| x.event() == Some(Event::Stopped)).expect("stopped").t.0;
+                let second = sent.iter().filter(|x| x.event() == Some(Event::Started)).nth(1).expect("second started").t.0;
+                second.saturating_sub(stopped + 2000)
+            })
+            .collect::<Vec<u64>>()
+    };
+    let user = run(TorrentEvent::Resume);
+    assert!(user.iter().all(|&t| t <= 200), "a user start waited after the stop was answered: {user:?}");
+    let auto = run(TorrentEvent::Start);
+    assert!(auto.iter().filter(|&&t| t > 200).count() > 8, "control: automatic restarts lost their jitter: {auto:?}");
+}

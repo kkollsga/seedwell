@@ -180,6 +180,12 @@ pub enum SettingKey {
     TrackerHidden,
     TrackerHideOnlySeeding,
     TrackerAddress { index: u32 },
+    // A content group of Folders by content (its name, conditions, seeding and Finished folder use the Rule keys).
+    /// The icon picked in the grid (`Choice` with its id).
+    ContentIcon,
+    /// A name term, by its place in the list.
+    ContentTerm { index: u32 },
+    ContentIncomplete,
 }
 
 /// A new value from a control.
@@ -424,6 +430,13 @@ pub enum SettingsControl {
     Link {
         title: String,
         url: String,
+    },
+    /// A grid of icons, the one in force `checked`; a click sends `Choice` with the icon's id. Each app maps the ids
+    /// to symbols of its own (`content_icons` lists them); `help` is every icon's tooltip, with `{}` for its title.
+    IconGrid {
+        key: SettingKey,
+        icons: Vec<SettingsCheck>,
+        help: String,
     },
     /// A line of text (a symbol before it, when it has one).
     Label {
@@ -1387,59 +1400,6 @@ pub(crate) fn action_id(a: TorrentFileAction) -> &'static str {
     }
 }
 
-fn type_rows(i: &SettingsViewInput) -> Vec<SettingsRow> {
-    let f = &i.state.settings.folders;
-    f.categories
-        .iter()
-        .map(|o| {
-            let c = o.category;
-            let warned = i.live.volume_warnings.iter().any(|w| w.category == Some(c));
-            let expanded = i.state.view.expanded_types.contains(&c);
-            let mut children = if expanded {
-                vec![
-                    row("incomplete", "Incomplete", Some(&format!("Default: {}", f.incomplete_dir)), vec![folder(
-                        SettingKey::TypeIncompleteDir { category: c },
-                        o.incomplete_dir.as_deref().unwrap_or(""),
-                        "Default",
-                        220,
-                        true,
-                    )]),
-                    row("finished", "Finished", Some(&format!("Default: {}", f.download_dir)), vec![folder(
-                        SettingKey::TypeFinishedDir { category: c },
-                        o.finished_dir.as_deref().unwrap_or(""),
-                        "Default",
-                        220,
-                        true,
-                    )]),
-                ]
-            } else {
-                Vec::new()
-            };
-            if expanded && warned {
-                children.push(warning_row("warning"));
-            }
-            let own = o.incomplete_dir.is_some() || o.finished_dir.is_some();
-            SettingsRow {
-                id: format!("type.{}", category_id(c)),
-                label: category_label(c),
-                hint: None,
-                style: SettingsRowStyle::Disclosure {
-                    icon: SettingsIcon::Content { category: c },
-                    expanded,
-                    toggle: apply(SettingsChange::ToggleType { category: c }),
-                    toggle_help: format!("Folders for {}", category_label(c)),
-                    status: if own { "custom folders" } else { "same as above" }.into(),
-                    status_accent: own,
-                    warning_help: warned.then(|| DIFFERENT_DISKS_SHORT.into()),
-                    children,
-                },
-                quiet: false,
-                controls: Vec::new(),
-            }
-        })
-        .collect()
-}
-
 fn folders(i: &SettingsViewInput) -> Vec<SettingsBlock> {
     let f = &i.state.settings.folders;
     let mut locations = vec![
@@ -1461,6 +1421,12 @@ fn folders(i: &SettingsViewInput) -> Vec<SettingsBlock> {
     if i.live.volume_warnings.iter().any(|w| w.category.is_none()) {
         locations.push(warning_row("locations.warning"));
     }
+    locations.push(styled(
+        "locations.by-content",
+        "Folders for one content type, or for your own groups such as “Reality”: Settings › Rules › Folders by content.",
+        SettingsRowStyle::Note,
+        Vec::new(),
+    ));
     let selected = i.state.view.selected_watch.filter(|s| (*s as usize) < f.watch.len());
     let watch = SettingsGroup {
         list_buttons: Some(SettingsListButtons {
@@ -1493,7 +1459,6 @@ fn folders(i: &SettingsViewInput) -> Vec<SettingsBlock> {
         wide("detection.unsure", "Ask when less than 80% confident", SettingKey::AskWhenUnsure, f.ask_when_unsure),
         lookup,
     ]);
-    let types = group("types", "Folders by content type (optional)", type_rows(i));
     let actions = [TorrentFileAction::Trash, TorrentFileAction::Archive, TorrentFileAction::Leave];
     let mut after = vec![row("after.torrent", "The .torrent file", None, vec![ChoiceSpec {
         help: Some(format!("What happens to the .torrent file once {APP_NAME} has added it")),
@@ -1511,7 +1476,6 @@ fn folders(i: &SettingsViewInput) -> Vec<SettingsBlock> {
         block(group("locations", "Locations", locations)),
         block(watch),
         SettingsBlock::Pair { left: organize, right: detection },
-        block(types),
         block(group("after", "After adding a .torrent", after)),
     ]
 }

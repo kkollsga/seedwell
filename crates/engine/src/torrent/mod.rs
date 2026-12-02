@@ -78,6 +78,9 @@ pub(crate) enum TorrentCmd {
     /// Stop everything and reply with what the session needs to persist.
     Shutdown(oneshot::Sender<ShutdownInfo>),
     SetFilePriorities(Vec<u8>),
+    /// Leave to download, or not (the space rule, `session/space.rs`). Every actor starts without it and asks for no
+    /// block until it comes; taken back, it keeps serving what it has and asks for nothing more.
+    Admit(bool),
     SetPriority(Priority),
     /// Per-torrent upload cap (rule `up_limit`), bytes/s.
     SetUpLimit(Option<u64>),
@@ -883,6 +886,7 @@ impl Torrent {
                 return true;
             }
             TorrentCmd::SetFilePriorities(p) => self.set_file_priorities(p),
+            TorrentCmd::Admit(on) => self.set_admitted(on),
             TorrentCmd::SetPriority(p) => {
                 self.priority = p;
                 self.publish_priority();
@@ -927,7 +931,6 @@ impl Torrent {
         use crate::peer::{FaultKind, fault_kind_of_text};
         let (kind, message) = match f {
             startup::Fail::Missing(m) => (FaultKind::Missing, m),
-            startup::Fail::Blocked(m) => (FaultKind::Blocked, m),
             startup::Fail::Error(m) => (fault_kind_of_text(&m), m),
         };
         self.report(TorrentReport::Fault { kind, message });

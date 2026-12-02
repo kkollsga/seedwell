@@ -39,6 +39,7 @@ mod seeding;
 mod settings;
 mod sharing;
 mod smart_add;
+mod space;
 mod state_store;
 mod status_folders;
 mod streaming;

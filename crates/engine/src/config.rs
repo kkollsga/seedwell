@@ -64,7 +64,8 @@ pub struct SmartAddConfig {
     /// A torrent larger than this many bytes is held ("Very large"); 0 = no size trigger. The
     /// free space at the destination is a trigger of its own and always applies.
     pub large_bytes: u64,
-    /// Test hook: pretend this many bytes are free at every destination.
+    /// Test hook: pretend this many bytes are free at every destination, all on one volume. Not a way around the
+    /// space rule: nothing but tests sets it.
     pub free_space_override: Option<u64>,
 }
 
@@ -382,6 +383,12 @@ pub struct EngineConfig {
     /// How long a download must stay below `stall_rate` (or above it again) before the queue
     /// changes its mind (60 s, hysteresis both ways).
     pub stall_after: Duration,
+    /// How often the session looks at the free space while downloads run or wait for room (SPEC §7.3, *Disk
+    /// space*): one `statvfs` per volume each time. 5 s; tests shorten it.
+    pub space_check: Duration,
+    /// The least time between two notices that downloads stopped for room on one volume (SPEC §7.3, *Disk space*):
+    /// 30 min; tests shorten it.
+    pub space_notice_every: Duration,
     /// Torrent traffic through a SOCKS5 proxy (SPEC §7H): set by the app from its key (never from `config.toml`, which
     /// only says whether it is on; on without a key is a proxy with no server, which holds every torrent).
     pub proxy: Option<crate::proxy::ProxyConfig>,
@@ -462,6 +469,8 @@ impl Default for EngineConfig {
             retry_minute: Duration::from_secs(60),
             stall_rate: 2048,
             stall_after: Duration::from_secs(60),
+            space_check: Duration::from_secs(5),
+            space_notice_every: Duration::from_secs(30 * 60),
             proxy: None,
         }
     }

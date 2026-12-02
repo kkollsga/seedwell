@@ -135,7 +135,11 @@ pub struct RateSlot {
 #[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Record)]
 pub struct RowPill {
     pub category: Category,
+    /// The content group's name when the torrent is in one, else the category's label.
     pub label: String,
+    /// The content group's icon id (`content_icons`), drawn instead of the category's symbol.
+    #[uniffi(default = None)]
+    pub icon: Option<String>,
     /// The list is filtered to this category.
     pub active: bool,
     pub help: String,
@@ -392,7 +396,13 @@ fn base_line(r: &TransferRow, style: RowStyle, show_tracker: bool, now_ms: u64) 
                 return format!("Moving… {p}%");
             }
             let lead = if r.kind == TransferKind::Direct { format!("{} — ", r.tracker_name) } else { String::new() };
-            format!("{lead}{} — {size}", if r.state == TransferState::Paused { "Paused" } else { "Waiting" })
+            // A download that waits for room says why ("Not enough space: …", the engine's words).
+            let waiting = match &r.waiting_note {
+                Some(n) if r.state == TransferState::Queued => n.as_str(),
+                _ if r.state == TransferState::Paused => "Paused",
+                _ => "Waiting",
+            };
+            format!("{lead}{waiting} — {size}")
         }
         RowStyle::Recent => {
             let when = r.finished_at.map(|at| d::ago(at, now_ms / 1000, false)).unwrap_or_default();
@@ -582,15 +592,23 @@ fn controls(r: &TransferRow, style: RowStyle) -> Vec<RowControl> {
     v
 }
 
-pub(crate) fn category_pill(category: Category, filter: Option<Category>) -> RowPill {
+/// The pill of a torrent: its content group (name and icon) when it is in one, else its category. A click still
+/// filters by the category (the group is one of its torrents' kinds, the list's filter is by category), which the
+/// help says.
+pub(crate) fn content_pill(category: Category, content: Option<&crate::content::ContentTag>, filter: Option<Category>) -> RowPill {
     let label = category_label(category);
     let active = filter == Some(category);
-    RowPill {
-        category,
-        help: if active { format!("Showing only {label}. Click to show all") } else { format!("Show only {label}") },
-        accessibility: format!("Category {label}"),
-        label,
-        active,
+    let filter_help = if active { format!("Showing only {label}. Click to show all") } else { format!("Show only {label}") };
+    match content {
+        None => RowPill { category, help: filter_help, accessibility: format!("Category {label}"), label, icon: None, active },
+        Some(g) => RowPill {
+            category,
+            help: format!("{} ({label}). {filter_help}", g.name),
+            accessibility: format!("Group {}, category {label}", g.name),
+            label: g.name.clone(),
+            icon: Some(g.icon.clone()),
+            active,
+        },
     }
 }
 
@@ -625,7 +643,7 @@ pub(crate) fn list_row(r: &TransferRow, style: RowStyle, ctx: &RowContext) -> Li
         linked: r.kind == TransferKind::Direct,
         dimmed: matches!(style, RowStyle::Queued | RowStyle::Dormant | RowStyle::Stopped),
         attention_dot: r.awaiting_choice,
-        pill: category_pill(r.category, ctx.filter),
+        pill: content_pill(r.category, r.content.as_ref(), ctx.filter),
         status: status_runs(r, style, ctx.show_tracker, ctx.now_ms),
         detail: style.shares().then(|| sharing_totals_line(r)),
         progress: (style == RowStyle::Download && !is_held(r)).then(|| fraction(r)),
@@ -1233,7 +1251,7 @@ pub(crate) mod tests {
         let row = list_row(&r, RowStyle::Active, &ctx());
         assert_eq!((row.title.as_str(), row.title_help.as_deref()), ("Sintel (2010)", Some("Sintel.2010.1080p")));
         assert_eq!(row.icon_ext, "mkv");
-        assert_eq!(row.pill, RowPill { category: Category::Movie, label: "Movie".into(), active: false, help: "Show only Movie".into(), accessibility: "Category Movie".into() });
+        assert_eq!(row.pill, RowPill { category: Category::Movie, label: "Movie".into(), icon: None, active: false, help: "Show only Movie".into(), accessibility: "Category Movie".into() });
         let filtered = list_row(&r, RowStyle::Active, &RowContext { filter: Some(Category::Movie), ..ctx() });
         assert!(filtered.pill.active);
         assert_eq!(filtered.pill.help, "Showing only Movie. Click to show all");

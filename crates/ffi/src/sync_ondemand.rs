@@ -407,7 +407,7 @@ fn not_running(error: CoreError) -> OdError {
     OdError { kind: OdKind::NotRunning, error }
 }
 
-pub(super) fn not_on_demand() -> OdError {
+pub(crate) fn not_on_demand() -> OdError {
     OdError { kind: OdKind::NotOnDemand, error: failed(NOT_ON_DEMAND) }
 }
 
@@ -588,6 +588,15 @@ impl RealSync {
             // Based on a version that moved on: the edit becomes a conflict copy (its item is returned).
             path = self.rt.block_on(h.od_write(&fid, &path, std::path::Path::new(from), base.as_deref())).map_err(od_err)?;
         }
+        self.item_now(&h, &fid, &path)
+    }
+
+    pub(super) fn od_create_link(&self, id: &str, parent: &str, name: &str, target: &str) -> Result<SyncItem, OdError> {
+        check_name(name)?;
+        let h = self.handle().map_err(not_running)?;
+        let fid = folder_id(id)?;
+        let path = join(&self.item_path(&h, &fid, parent)?, name);
+        self.rt.block_on(h.od_link(&fid, &path, target)).map_err(od_err)?;
         self.item_now(&h, &fid, &path)
     }
 
@@ -993,6 +1002,18 @@ impl Core {
     }
 }
 
+impl Core {
+    /// Refuses a folder that is not on demand (`SyncErrorKind::NotOnDemand`, as before the Mac's hub showed full folders
+    /// too): these calls are an on-demand folder's host's (Windows' Cloud Files), which must never take a full folder's
+    /// files for placeholders. The hub reaches full folders through its own server ([`crate::sync_host`]).
+    fn on_demand_only(&self, id: &str) -> Result<(), CoreError> {
+        if self.backend.sync().configured(id) == Some(Some(false)) {
+            return Err(not_on_demand().into());
+        }
+        Ok(())
+    }
+}
+
 #[uniffi::export]
 impl Core {
     /// The Add modal's note for a folder of this computer added with Files on demand: its files stay where they are
@@ -1004,16 +1025,19 @@ impl Core {
 
     /// One item, or `None` when the identifier names nothing (any more).
     pub fn sync_item(&self, id: String, item: String) -> Result<Option<SyncItem>, CoreError> {
+        self.on_demand_only(&id)?;
         self.backend.sync().od_item(&id, &item).map_err(CoreError::from)
     }
 
     /// A page of a folder item's children.
     pub fn sync_children(&self, id: String, item: String, cursor: Option<String>, limit: u32) -> Result<SyncItemPage, CoreError> {
+        self.on_demand_only(&id)?;
         self.backend.sync().od_children(&id, &item, cursor.as_deref(), limit).map_err(CoreError::from)
     }
 
     /// What changed since `anchor` (0: everything).
     pub fn sync_changes(&self, id: String, anchor: u64, limit: u32) -> Result<SyncChangePage, CoreError> {
+        self.on_demand_only(&id)?;
         self.backend.sync().od_changes(&id, anchor, limit).map_err(CoreError::from)
     }
 
@@ -1022,11 +1046,13 @@ impl Core {
     /// gives up itself, failing with `SyncErrorKind::NotHereYet` (and taking the request back), as soon as no
     /// connected device has the content and none is coming up, or none of it came for a while (SPEC §7G.11).
     pub fn sync_fetch(&self, id: String, item: String, wait_ms: u64) -> Result<SyncFetch, CoreError> {
+        self.on_demand_only(&id)?;
         self.backend.sync().od_fetch(&id, &item, wait_ms).map_err(CoreError::from)
     }
 
     /// Takes a fetch back (what is pinned stays wanted).
     pub fn sync_cancel_fetch(&self, id: String, item: String) -> Result<(), CoreError> {
+        self.on_demand_only(&id)?;
         self.backend.sync().od_cancel(&id, &item).map_err(CoreError::from)
     }
 
@@ -1055,6 +1081,7 @@ impl Core {
     /// While the host's file is busy (another program holds it, or it changed during every copy) it fails with
     /// `SyncErrorKind::Busy`, the one error the host tries again; any other fails for good.
     pub fn sync_create_item(&self, id: String, parent: String, name: String, is_dir: bool, contents: Option<String>) -> Result<SyncItem, CoreError> {
+        self.on_demand_only(&id)?;
         self.backend.sync().od_create(&id, &parent, &name, is_dir, contents.as_deref()).map_err(CoreError::from)
     }
 
@@ -1078,6 +1105,7 @@ impl Core {
         contents: Option<String>,
         base_version: Option<String>,
     ) -> Result<SyncItem, CoreError> {
+        self.on_demand_only(&id)?;
         self.backend.sync().od_modify(&id, &item, parent.as_deref(), name.as_deref(), contents.as_deref(), base_version.as_deref()).map_err(CoreError::from)
     }
 
@@ -1123,6 +1151,7 @@ impl Core {
     /// rules a full folder applies, SPEC §7G.2). For a host deciding about an ordinary file of its own, such as one left
     /// in a folder the feed deletes (`deletable`). Never waits for the folder's core.
     pub fn sync_ignored(&self, id: String, path: String, is_dir: bool) -> Result<Option<SyncIgnored>, CoreError> {
+        self.on_demand_only(&id)?;
         self.backend.sync().od_ignored(&id, &path, is_dir).map_err(CoreError::from)
     }
 
@@ -1172,6 +1201,46 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
         }
         c
+    }
+
+    /// Windows' Cloud Files host calls these directly for the folders it hosts: fails if any of them serves a full
+    /// folder (the core serves full folders to the Mac's hub through its own server only). A fetch would hand the host a
+    /// full folder's own file for a placeholder's content, and a create or modify would write in it as if it were one.
+    #[test]
+    fn the_hosts_calls_refuse_a_full_folder() {
+        let home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        // SAFETY: set before the core starts any thread; nothing else here reads the environment.
+        unsafe { std::env::set_var("HOME", home.path()) };
+        let c = core(false, &work.path().join("state"));
+        let docs = work.path().join("Docs");
+        std::fs::create_dir_all(&docs).unwrap();
+        std::fs::write(docs.join("a.txt"), b"hello").unwrap();
+        let f = c.sync_add_folder(docs.display().to_string()).unwrap();
+        assert!(!f.on_demand);
+        let t0 = Instant::now();
+        while c.sync_snapshot().folders.iter().find(|x| x.id == f.id).is_none_or(|x| x.files == 0) {
+            assert!(t0.elapsed().as_secs() < 20, "scanned");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let up = work.path().join("up");
+        std::fs::write(&up, b"x").unwrap();
+        let up = up.display().to_string();
+        let id = || f.id.clone();
+        let refused = |r: Result<(), CoreError>, what: &str| {
+            assert!(matches!(&r, Err(CoreError::OnDemand { kind: SyncErrorKind::NotOnDemand, .. })), "{what}: {r:?}");
+        };
+        refused(c.sync_item(id(), ROOT_ID.into()).map(|_| ()), "item");
+        refused(c.sync_children(id(), ROOT_ID.into(), None, 10).map(|_| ()), "children");
+        refused(c.sync_changes(id(), 0, 10).map(|_| ()), "changes");
+        refused(c.sync_fetch(id(), ROOT_ID.into(), 0).map(|_| ()), "fetch");
+        refused(c.sync_cancel_fetch(id(), ROOT_ID.into()), "cancel");
+        refused(c.sync_create_item(id(), ROOT_ID.into(), "new.txt".into(), false, Some(up.clone())).map(|_| ()), "create");
+        refused(c.sync_modify_item(id(), ROOT_ID.into(), None, Some("x".into()), None, None).map(|_| ()), "modify");
+        refused(c.sync_ignored(id(), "a.txt".into(), false).map(|_| ()), "ignored");
+        refused(c.sync_pin(id(), ROOT_ID.into(), true).map(|_| ()), "pin");
+        refused(c.sync_evict(id(), ROOT_ID.into()).map(|_| ()), "evict");
+        assert!(!docs.join("new.txt").exists(), "nothing written");
     }
 
     #[test]

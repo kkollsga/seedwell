@@ -1157,11 +1157,18 @@ async fn an_agent_sends_a_file_of_any_kind_by_its_path_and_follows_it() {
 /// `sync list` and `sync status` never wait for a read of a folder's index (nor does the snapshot the app reads on its
 /// UI thread, which they answer from). Such a read can wait for the disk: on Windows a read of a file waits for a flush
 /// of it in progress, and the index's commits flush it, so `sync list` took about 550 ms on the PC while a big folder
-/// was added or joined. Every read of an index waits 600 ms here; each call still answers within 300 ms.
+/// was added or joined. Every read of an index waits 600 ms here; each call still answers within 300 ms, plus how late
+/// this machine runs a thread now (a swapping Mac at utility priority ran a call that read nothing in 314 ms), never
+/// as late as a read.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sync_list_never_waits_for_a_read_of_a_folders_index() {
     use std::time::{Duration, Instant};
-    const BOUND: Duration = Duration::from_millis(300);
+    let late = {
+        let at = Instant::now();
+        std::thread::sleep(Duration::from_millis(40));
+        at.elapsed().saturating_sub(Duration::from_millis(40))
+    };
+    let bound = (Duration::from_millis(300) + late).min(Duration::from_millis(550));
     let s = SyncRig::new(Permission::Full).await;
     let mut c = s.rig.client("claude").await;
     let docs = s.folder("Docs");
@@ -1174,7 +1181,7 @@ async fn sync_list_never_waits_for_a_read_of_a_folders_index() {
             let at = Instant::now();
             call(&mut c, m, p).await.unwrap();
             let took = at.elapsed();
-            assert!(took < BOUND, "{m} (round {round}) took {took:?} while reads of the index wait 600 ms: it read the index itself");
+            assert!(took < bound, "{m} (round {round}) took {took:?} while reads of the index wait 600 ms: it read the index itself");
         }
         let h = s.h.clone();
         let took = tokio::task::spawn_blocking(move || {
@@ -1184,7 +1191,7 @@ async fn sync_list_never_waits_for_a_read_of_a_folders_index() {
         })
         .await
         .unwrap();
-        assert!(took < BOUND, "the snapshot (round {round}) took {took:?} while reads of the index wait 600 ms");
+        assert!(took < bound, "the snapshot (round {round}) took {took:?} while reads of the index wait 600 ms");
     }
     seedwell_sync::store_redb::test_slow_view_reads(Duration::ZERO);
     s.h.shutdown().await;

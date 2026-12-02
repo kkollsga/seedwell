@@ -385,6 +385,8 @@ pub fn describe(r: &Request) -> String {
         Request::SyncPause(p) => format!("pause folder {}", folder(&p.folder)),
         Request::SyncResume(p) => format!("resume folder {}", folder(&p.folder)),
         Request::SyncRescan(p) => format!("rescan folder {}", folder(&p.folder)),
+        Request::SyncConfirmDeletes(p) => format!("delete the held deletes of folder {} everywhere", folder(&p.folder)),
+        Request::SyncRestoreDeleted(p) => format!("restore the files deleted in folder {}", folder(&p.folder)),
         Request::SyncReadOnly(p) => format!("read whether folder {} is Read only", folder(&p.folder)),
         Request::SyncSetReadOnly(p) => format!("{} folder {}", if p.read_only { "make Read only:" } else { "turn Read only off for" }, folder(&p.folder)),
         Request::SyncSetLanOnly(p) => format!("{} for folder {}", if p.lan_only { "sync only on the local network" } else { "sync everywhere" }, folder(&p.folder)),

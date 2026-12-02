@@ -762,3 +762,139 @@ fn the_folder_reports_totals_conflicts_and_prunes_its_archive() {
     assert_eq!(b.core.prune_archive(Utc.now_ns() + 31 * 86_400 * S, r).unwrap(), 1);
     assert!(b.fs.read_dir(".seedwell/Archive").unwrap().entries.is_empty());
 }
+
+// ---------------------------------------------------------------------------------------------
+// The case-clash check's per-round listing cache
+
+/// The disk the core sees on a case-insensitive device: counts the reads of the folder's root and runs a hook right
+/// after one (a user creating a file just after the puller listed the folder).
+struct Listed {
+    inner: MemFs,
+    root_reads: AtomicU64,
+    after_read: Mutex<Option<AfterRead>>,
+}
+
+type AfterRead = Box<dyn FnOnce(&MemFs) + Send>;
+
+impl Fs for Listed {
+    fn lstat(&self, rel: &str) -> io::Result<Option<Meta>> {
+        self.inner.lstat(rel)
+    }
+    fn read_dir(&self, rel: &str) -> io::Result<Listing> {
+        let l = self.inner.read_dir(rel);
+        if rel.is_empty() {
+            self.root_reads.fetch_add(1, Ordering::SeqCst);
+            if let Some(hook) = self.after_read.lock().unwrap().take() {
+                hook(&self.inner);
+            }
+        }
+        l
+    }
+    fn open_read(&self, rel: &str) -> io::Result<Box<dyn FileHandle>> {
+        self.inner.open_read(rel)
+    }
+    fn open_rw(&self, rel: &str) -> io::Result<Box<dyn FileHandle>> {
+        self.inner.open_rw(rel)
+    }
+    fn create_dir(&self, rel: &str) -> io::Result<()> {
+        self.inner.create_dir(rel)
+    }
+    fn remove_dir(&self, rel: &str) -> io::Result<()> {
+        self.inner.remove_dir(rel)
+    }
+    fn remove_file(&self, rel: &str) -> io::Result<()> {
+        self.inner.remove_file(rel)
+    }
+    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        self.inner.rename(from, to)
+    }
+    fn hard_link(&self, from: &str, to: &str) -> io::Result<()> {
+        self.inner.hard_link(from, to)
+    }
+    fn copy(&self, from: &str, to: &str) -> io::Result<()> {
+        self.inner.copy(from, to)
+    }
+    fn set_mtime(&self, rel: &str, mtime_ns: i64) -> io::Result<()> {
+        self.inner.set_mtime(rel, mtime_ns)
+    }
+    fn set_exec(&self, rel: &str, exec: bool) -> io::Result<()> {
+        self.inner.set_exec(rel, exec)
+    }
+    fn symlink(&self, target: &str, rel: &str) -> io::Result<()> {
+        self.inner.symlink(target, rel)
+    }
+    fn read_link(&self, rel: &str) -> io::Result<String> {
+        self.inner.read_link(rel)
+    }
+    fn sync_dir(&self, rel: &str) -> io::Result<()> {
+        self.inner.sync_dir(rel)
+    }
+}
+
+/// A case-insensitive device B whose disk is seen through a [`Listed`].
+fn listed_dev(key: &Key) -> (Dev, Arc<Listed>) {
+    let disk = MemFs::with_options(MemFsOptions { case_insensitive: true, ..MemFsOptions::default() });
+    disk.create_dir(".seedwell").unwrap();
+    let view = Arc::new(Listed { inner: disk.clone(), root_reads: AtomicU64::new(0), after_read: Mutex::new(None) });
+    (dev_on("B", 2, key, disk, view.clone(), true, 2), view)
+}
+
+/// `case_clash` read the parent directory once per new file: a folder of n new files was read n times (O(n^2) names
+/// listed, which took most of a round at 20 000 files). The listing is kept for the round and each placed name is
+/// added to it.
+#[test]
+fn a_round_placing_many_new_files_lists_their_folder_a_constant_number_of_times() {
+    let key = rw();
+    let mut a = dev("A", 1, &key, false);
+    let (mut b, view) = listed_dev(&key);
+    for i in 0..500 {
+        write_all(&a.fs, &format!("f{i:03}.txt"), format!("content {i}").as_bytes()).unwrap();
+    }
+    a.core.scan("").unwrap();
+    send(&a, &mut b);
+    let p = pull(&mut b, &[&a]);
+    assert!(p.failed.is_empty(), "{p:?}");
+    assert_eq!(read_all(&b.fs, "f499.txt").unwrap(), b"content 499");
+    let reads = view.root_reads.load(Ordering::SeqCst);
+    assert!(reads <= 8, "the folder was listed {reads} times for 500 new files");
+}
+
+/// Two names that differ only in case, incoming in one round: the one placed first goes into the cached listing, so
+/// the second is refused (it would replace the first on this disk). Pairs in two folders, one whose lower-case name
+/// sorts first and one whose upper-case name does.
+#[test]
+fn two_names_differing_only_in_case_in_one_round_place_one_and_refuse_the_other() {
+    let key = rw();
+    let mut a = dev("A", 1, &key, false);
+    let (mut b, _view) = listed_dev(&key);
+    for (x, y) in [("A.txt", "a.txt"), ("Z.txt", "z.txt")] {
+        write_all(&a.fs, x, x.as_bytes()).unwrap();
+        write_all(&a.fs, y, y.as_bytes()).unwrap();
+    }
+    a.core.scan("").unwrap();
+    send(&a, &mut b);
+    let p = pull(&mut b, &[&a]);
+    // (Each round says it again.)
+    let refused: std::collections::BTreeSet<&String> = p.failed.iter().map(|f| &f.0).collect();
+    assert_eq!(refused.len(), 2, "{p:?}");
+    assert!(p.failed.iter().all(|f| format!("{f:?}").contains("differs only in case")), "{p:?}");
+    let names: Vec<String> = b.fs.read_dir("").unwrap().entries.into_iter().map(|e| e.name).filter(|n| n.ends_with(".txt")).collect();
+    assert_eq!(names.len(), 2, "one of each pair is placed: {names:?}");
+}
+
+/// The cached listing misses a file the user creates after it was read. The puller must not replace it: the
+/// disk's own answer (`lstat` of the incoming name) and the check right before the swap see it.
+#[test]
+fn a_file_created_after_the_listing_is_not_replaced() {
+    let key = rw();
+    let mut a = dev("A", 1, &key, false);
+    let (mut b, view) = listed_dev(&key);
+    write_all(&a.fs, "report.txt", b"from A").unwrap();
+    a.core.scan("").unwrap();
+    send(&a, &mut b);
+    *view.after_read.lock().unwrap() = Some(Box::new(|fs: &MemFs| write_all(fs, "REPORT.txt", b"the user's own").unwrap()));
+    pull(&mut b, &[&a]);
+    assert_eq!(read_all(&b.fs, "REPORT.txt").unwrap(), b"the user's own");
+    let names: Vec<String> = b.fs.read_dir("").unwrap().entries.into_iter().map(|e| e.name).filter(|n| n.to_lowercase() == "report.txt").collect();
+    assert_eq!(names, ["REPORT.txt"], "{names:?}");
+}

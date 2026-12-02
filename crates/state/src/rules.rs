@@ -13,6 +13,23 @@
 //!
 //! A rule only needs to state what it changes: every action it leaves out is taken from the
 //! Default rule, field by field. `ResolvedPolicy` is therefore always complete.
+//!
+//! # Content groups (`[[content]]`, "Folders by content")
+//!
+//! A content group is the user's own kind of content ("Reality"): a name, an icon, a list of name terms
+//! ([`crate::name_match`]), optionally the same tracker / private / category conditions, its own Incomplete and
+//! Finished folders and, optionally, seeding actions. The enabled groups are tried in file order and **the first
+//! whose terms and conditions match is the torrent's group** ([`RuleSet::content_for`]); a group without a term that
+//! has letters or digits matches nothing. Its fields are laid over the seeding resolution above, field by field:
+//!
+//! - folders: the group's own, before everything but a path chosen at add (SPEC §7A.4);
+//! - goal, priority, at-goal action, upload limit, inactive condition: the group's where it sets them, else the
+//!   Seeding rules' (the matched or linked rule, else the Default rule);
+//! - minimum seed time: the **longer** of the group's and the Seeding rules' (with the private floor). A group says
+//!   what the content is, not where it came from, so it can lengthen a tracker's hit-and-run protection but never
+//!   shorten it.
+//!
+//! A rule forced on a torrent by hand keeps its seeding: the group then gives only its folders.
 
 use serde::{Deserialize, Serialize};
 use seedwell_classify::Category;
@@ -30,7 +47,8 @@ pub const RULES_VERSION: u32 = 2;
 pub const PUBLIC_TRACKER: &str = "public";
 const MAX_RULES: usize = 1000;
 const HEADER: &str = "# Seeding rules. The first matching rule wins; [default] applies when none matches.\n\
-# A rule only needs the actions it changes; the rest come from [default].\n\n";
+# A rule only needs the actions it changes; the rest come from [default].\n\
+# [[content]] groups (Folders by content) match names; the first that matches gives its folders and seeding.\n\n";
 
 /// Default window of the "inactive" stop condition, hours of seeding.
 pub const DEFAULT_IDLE_HOURS: u32 = 150;
@@ -290,6 +308,8 @@ pub struct TorrentAttrs<'a> {
     pub private: bool,
     /// Detected or user-chosen category.
     pub category: Category,
+    /// The torrent's name (content groups match their terms against it; seeding rules do not look at it).
+    pub name: &'a str,
 }
 
 impl Match {
@@ -410,6 +430,233 @@ impl Default for DefaultRule {
     }
 }
 
+/// The icons a content group can have: `(id, label)`. The id is stored in `rules.toml`; each app draws it with a
+/// symbol of its own (SPEC §7.1). An id not in this list is warned about and drawn as [`DEFAULT_CONTENT_ICON`].
+pub const CONTENT_ICONS: &[(&str, &str)] = &[
+    ("tv", "TV"),
+    ("movie", "Movie"),
+    ("reality", "Reality"),
+    ("documentary", "Documentary"),
+    ("comedy", "Comedy"),
+    ("crime", "Crime"),
+    ("kids", "Kids"),
+    ("anime", "Anime"),
+    ("cooking", "Cooking"),
+    ("home", "Home & garden"),
+    ("sport", "Sport"),
+    ("fitness", "Fitness"),
+    ("cars", "Cars"),
+    ("nature", "Nature"),
+    ("animals", "Animals"),
+    ("travel", "Travel"),
+    ("news", "News"),
+    ("science", "Science"),
+    ("space", "Space"),
+    ("history", "History"),
+    ("education", "Education"),
+    ("music", "Music"),
+    ("concert", "Concert"),
+    ("podcast", "Podcast"),
+    ("audiobook", "Audiobook"),
+    ("book", "Book"),
+    ("comics", "Comics"),
+    ("art", "Art"),
+    ("photo", "Photos"),
+    ("home-video", "Home video"),
+    ("games", "Games"),
+    ("apps", "Apps"),
+    ("world", "World"),
+    ("star", "Favourite"),
+    ("heart", "Loved"),
+    ("tag", "Tag"),
+];
+
+/// The icon of a new group, and of one whose icon id is unknown.
+pub const DEFAULT_CONTENT_ICON: &str = "tag";
+
+/// The icon id to draw for `id`: itself when known, else [`DEFAULT_CONTENT_ICON`].
+pub fn content_icon(id: &str) -> &'static str {
+    CONTENT_ICONS.iter().find(|(i, _)| *i == id).map_or(DEFAULT_CONTENT_ICON, |(i, _)| i)
+}
+
+/// Most terms in one group, and the longest term.
+const MAX_TERMS: usize = 1000;
+const MAX_TERM_CHARS: usize = 200;
+
+/// A content group (`[[content]]`): the user's own kind of content, matched by name. See the module docs.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ContentRule {
+    /// Stable id (`a-z0-9-_`), unique among rules and groups.
+    pub id: String,
+    /// Display name ("Reality"); shown where the torrent's category shows.
+    pub name: String,
+    /// Disabled groups are skipped.
+    pub enabled: bool,
+    /// One of [`CONTENT_ICONS`].
+    pub icon: String,
+    /// Name terms; a torrent matches when any of them is in its name ([`crate::name_match`]).
+    #[serde(deserialize_with = "string_or_vec::deserialize", skip_serializing_if = "Vec::is_empty")]
+    pub terms: Vec<String>,
+    /// Further conditions, ANDed with the terms.
+    #[serde(rename = "match")]
+    pub when: Match,
+    /// This group's incomplete folder.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub incomplete_dir: Option<String>,
+    /// This group's finished folder.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finished_dir: Option<String>,
+    /// Seeding goal (unset: the Seeding rules').
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub goal: Option<SeedingGoal>,
+    /// A floor that can only lengthen the Seeding rules' (and the private floor).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_seed_time: Option<Secs>,
+    /// Inactive stop condition.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stop_when_idle: Option<IdleSetting>,
+    /// Priority.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub priority: Option<Priority>,
+    /// Action at goal.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub on_goal: Option<OnGoal>,
+    /// Per-torrent upload limit, bytes/s (0 = unlimited).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub up_limit: Option<u64>,
+}
+
+impl Default for ContentRule {
+    fn default() -> Self {
+        ContentRule {
+            id: String::new(),
+            name: String::new(),
+            enabled: true,
+            icon: DEFAULT_CONTENT_ICON.into(),
+            terms: Vec::new(),
+            when: Match::default(),
+            incomplete_dir: None,
+            finished_dir: None,
+            goal: None,
+            min_seed_time: None,
+            stop_when_idle: None,
+            priority: None,
+            on_goal: None,
+            up_limit: None,
+        }
+    }
+}
+
+impl ContentRule {
+    /// Does this group match a torrent whose name has the key `name_key`? (Its conditions and any of its terms.)
+    pub fn matches_key(&self, a: &TorrentAttrs<'_>, name_key: &str) -> bool {
+        self.enabled && self.when.matches(a) && crate::name_match::any_term_matches(name_key, self.terms.iter().map(String::as_str))
+    }
+
+    /// The group sets one of the seeding actions.
+    pub fn sets_seeding(&self) -> bool {
+        self.goal.is_some() || self.min_seed_time.is_some() || self.stop_when_idle.is_some() || self.priority.is_some() || self.on_goal.is_some() || self.up_limit.is_some()
+    }
+}
+
+/// How a content group's seeding fields are laid over the Seeding rules' ([`RuleSet::overlay_group`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GroupSeeding {
+    /// Not at all: a rule forced on the torrent by hand keeps its seeding (the group gives its folders).
+    Off,
+    /// Field by field, the group's where it sets them: a public torrent whose Seeding rule is not a tracker's.
+    Fields,
+    /// Only adding obligations ([`RuleSet::protects`]): the goal must also be met, the rule's action at goal stays,
+    /// the inactive stop never comes sooner, the upload limit and the priority never go lower, the minimum seed time
+    /// never shorter.
+    OnlyMore,
+}
+
+/// A goal reached only when both `a` and `b` are. Where the two cannot be written as one goal, the larger ratio and the
+/// longer time together: never reached before both are (it may ask a little more, never less).
+pub fn goal_both(a: SeedingGoal, b: SeedingGoal) -> SeedingGoal {
+    use SeedingGoal as G;
+    if a == b {
+        return a;
+    }
+    let parts = |g: SeedingGoal| -> (Option<f64>, Option<Secs>, bool) {
+        match g {
+            G::StopWhenFinished => (None, None, false),
+            G::Ratio { ratio } => (Some(ratio), None, false),
+            G::Time { time } => (None, Some(time), false),
+            G::RatioOrTime { ratio, time } => (Some(ratio), Some(time), true),
+            G::RatioAndTime { ratio, time } => (Some(ratio), Some(time), false),
+            G::Forever => (None, None, false),
+        }
+    };
+    match (a, b) {
+        (G::Forever, _) | (_, G::Forever) => G::Forever,
+        (G::StopWhenFinished, g) | (g, G::StopWhenFinished) => g,
+        // "ratio r or time t" and "ratio x" with x >= r: x alone already reaches the first.
+        (G::RatioOrTime { ratio: r, .. }, G::Ratio { ratio: x }) | (G::Ratio { ratio: x }, G::RatioOrTime { ratio: r, .. }) if x >= r => G::Ratio { ratio: x },
+        (G::RatioOrTime { time: t, .. }, G::Time { time: x }) | (G::Time { time: x }, G::RatioOrTime { time: t, .. }) if x >= t => G::Time { time: x },
+        (G::RatioOrTime { ratio: r1, time: t1 }, G::RatioOrTime { ratio: r2, time: t2 }) if (r1 >= r2 && t1 >= t2) || (r2 >= r1 && t2 >= t1) => {
+            G::RatioOrTime { ratio: r1.max(r2), time: t1.max(t2) }
+        }
+        _ => {
+            let ((ra, ta, _), (rb, tb, _)) = (parts(a), parts(b));
+            let ratio = match (ra, rb) {
+                (Some(x), Some(y)) => Some(x.max(y)),
+                (x, y) => x.or(y),
+            };
+            let time = match (ta, tb) {
+                (Some(x), Some(y)) => Some(x.max(y)),
+                (x, y) => x.or(y),
+            };
+            match (ratio, time) {
+                (Some(ratio), Some(time)) => G::RatioAndTime { ratio, time },
+                (Some(ratio), None) => G::Ratio { ratio },
+                (None, Some(time)) => G::Time { time },
+                (None, None) => G::StopWhenFinished,
+            }
+        }
+    }
+}
+
+/// The content groups of a rule set with their terms keyed once ([`RuleSet::content_index`]): the group of many
+/// torrents is asked here, each name keyed once and each term never again.
+#[derive(Clone, Debug)]
+pub struct ContentIndex<'a> {
+    rules: &'a RuleSet,
+    /// Per group, its terms' keys.
+    keys: Vec<Vec<String>>,
+}
+
+impl<'a> ContentIndex<'a> {
+    /// The content group of `a`: the first enabled group whose terms and conditions match.
+    pub fn group_for(&self, a: &TorrentAttrs<'_>) -> Option<&'a ContentRule> {
+        if self.rules.content.is_empty() {
+            return None;
+        }
+        let key = crate::name_match::name_key(a.name);
+        self.rules
+            .content
+            .iter()
+            .zip(&self.keys)
+            .find(|(c, keys)| c.enabled && c.when.matches(a) && crate::name_match::any_key_matches(&key, keys))
+            .map(|(c, _)| c)
+    }
+}
+
+/// An entry of Settings › Rules that applies to torrents ([`RuleSet::target`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RuleTarget {
+    /// A seeding rule.
+    Rule(String),
+    /// The Default rule.
+    Default,
+    /// A content group.
+    Content(String),
+    /// A built-in content type's folders.
+    Category(Category),
+}
+
 /// Where a policy came from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PolicySource {
@@ -440,6 +687,12 @@ pub struct ResolvedPolicy {
     pub up_limit: Option<u64>,
     /// Inactive stop condition (SPEC §7.5), `None` = off.
     pub idle: Option<IdleStop>,
+    /// The content group the torrent belongs to (`[[content]]` id), if any.
+    pub content: Option<String>,
+    /// That group's own folders: stronger than every other folder but a path chosen at add (SPEC §7A.4).
+    pub content_incomplete_dir: Option<String>,
+    /// That group's own Finished folder.
+    pub content_finished_dir: Option<String>,
 }
 
 impl ResolvedPolicy {
@@ -478,6 +731,9 @@ pub struct RuleSet {
     /// Ordered rules.
     #[serde(rename = "rule", skip_serializing_if = "Vec::is_empty")]
     pub rules: Vec<Rule>,
+    /// Ordered content groups ("Folders by content"); the first that matches is the torrent's.
+    #[serde(rename = "content", skip_serializing_if = "Vec::is_empty")]
+    pub content: Vec<ContentRule>,
     /// Keys this build does not know, preserved when saving.
     #[serde(skip)]
     pub unknown: toml::Table,
@@ -485,7 +741,7 @@ pub struct RuleSet {
 
 impl Default for RuleSet {
     fn default() -> Self {
-        RuleSet { version: RULES_VERSION, default: DefaultRule::default(), rules: Vec::new(), unknown: toml::Table::new() }
+        RuleSet { version: RULES_VERSION, default: DefaultRule::default(), rules: Vec::new(), content: Vec::new(), unknown: toml::Table::new() }
     }
 }
 
@@ -515,6 +771,42 @@ fn validate_rule(r: &Rule, path: &str, e: &mut Vec<FieldError>) {
     }
     validate_idle(r.stop_when_idle, path, e);
     validate_common(r.min_seed_time, r.finished_dir.as_deref(), path, e);
+}
+
+fn validate_content(r: &ContentRule, path: &str, e: &mut Vec<FieldError>) {
+    if let Some(u) = r.up_limit {
+        crate::config::check_range(e, &format!("{path}.up_limit"), u, 0, crate::config::MAX_RATE);
+    }
+    if !valid_id(&r.id) {
+        e.push(FieldError::new(format!("{path}.id"), "must be 1-64 characters of a-z, 0-9, `-`, `_`"));
+    } else if r.id == "default" {
+        e.push(FieldError::new(format!("{path}.id"), "`default` is reserved for the Default rule"));
+    }
+    let n = r.name.chars().count();
+    if n == 0 || n > 64 || r.name.chars().any(char::is_control) || r.name.trim().is_empty() {
+        e.push(FieldError::new(format!("{path}.name"), "must be 1-64 printable characters"));
+    }
+    if r.terms.len() > MAX_TERMS {
+        e.push(FieldError::new(format!("{path}.terms"), format!("more than {MAX_TERMS} names")));
+    }
+    for (i, t) in r.terms.iter().enumerate() {
+        if t.chars().count() > MAX_TERM_CHARS || t.chars().any(char::is_control) {
+            e.push(FieldError::new(format!("{path}.terms[{i}]"), format!("must be at most {MAX_TERM_CHARS} printable characters")));
+        }
+    }
+    for (i, t) in r.when.tracker.iter().enumerate() {
+        if !valid_id(t) {
+            e.push(FieldError::new(format!("{path}.match.tracker[{i}]"), "not a valid tracker profile id"));
+        }
+    }
+    if let Some(g) = &r.goal {
+        g.validate(&format!("{path}.goal"), e);
+    }
+    validate_idle(r.stop_when_idle, path, e);
+    validate_common(r.min_seed_time, r.finished_dir.as_deref(), path, e);
+    if let Some(d) = &r.incomplete_dir {
+        check_path(e, &format!("{path}.incomplete_dir"), d);
+    }
 }
 
 fn validate_common(min: Option<Secs>, finished_dir: Option<&str>, path: &str, e: &mut Vec<FieldError>) {
@@ -549,7 +841,33 @@ impl RuleSet {
                 e.push(FieldError::new(format!("rule[{i}].id"), format!("duplicate id `{}`", r.id)));
             }
         }
+        if self.content.len() > MAX_RULES {
+            e.push(FieldError::new("content", format!("more than {MAX_RULES} content groups")));
+        }
+        for (i, c) in self.content.iter().enumerate() {
+            validate_content(c, &format!("content[{i}]"), &mut e);
+            if self.content[..i].iter().any(|o| o.id == c.id) || self.rules.iter().any(|o| o.id == c.id) {
+                e.push(FieldError::new(format!("content[{i}].id"), format!("duplicate id `{}`", c.id)));
+            }
+        }
         e
+    }
+
+    /// What a hand-edited content group has that the app cannot use, said without refusing the file: an icon it does
+    /// not know (drawn as the default) and a term with no letter or digit (it matches nothing).
+    fn content_warnings(&self) -> Vec<Warning> {
+        let mut w = Vec::new();
+        for (i, c) in self.content.iter().enumerate() {
+            if !CONTENT_ICONS.iter().any(|(id, _)| *id == c.icon) {
+                w.push(Warning { path: format!("content[{i}].icon"), message: format!("unknown icon `{}`, shown as `{DEFAULT_CONTENT_ICON}`", c.icon) });
+            }
+            for (j, t) in c.terms.iter().enumerate() {
+                if crate::name_match::name_key(t).is_empty() {
+                    w.push(Warning { path: format!("content[{i}].terms[{j}]"), message: format!("`{t}` has no letter or digit, so it matches nothing") });
+                }
+            }
+        }
+        w
     }
 
     /// Rules that can never match because an earlier enabled rule already covers them.
@@ -569,6 +887,97 @@ impl RuleSet {
     /// Rule by id.
     pub fn get(&self, id: &str) -> Option<&Rule> {
         self.rules.iter().find(|r| r.id == id)
+    }
+
+    /// Content group by id.
+    pub fn content_group(&self, id: &str) -> Option<&ContentRule> {
+        self.content.iter().find(|r| r.id == id)
+    }
+
+    /// The content group of `a`: the first enabled group whose terms and conditions match. For many torrents, make a
+    /// [`ContentIndex`] once and ask it.
+    pub fn content_for(&self, a: &TorrentAttrs<'_>) -> Option<&ContentRule> {
+        if self.content.is_empty() {
+            return None;
+        }
+        let key = crate::name_match::name_key(a.name);
+        self.content.iter().find(|c| c.matches_key(a, &key))
+    }
+
+    /// The groups' terms keyed once, for asking the group of many torrents ([`ContentIndex::group_for`]).
+    pub fn content_index(&self) -> ContentIndex<'_> {
+        ContentIndex {
+            rules: self,
+            keys: self.content.iter().map(|c| c.terms.iter().map(|t| crate::name_match::name_key(t)).collect()).collect(),
+        }
+    }
+
+    /// Lays the content group of `a` over a policy resolved by the Seeding rules (see the module docs); with
+    /// `seeding` false (a rule forced by hand) only the group and its folders.
+    pub fn overlay_content(&self, p: &mut ResolvedPolicy, a: &TorrentAttrs<'_>, seeding: bool) {
+        let how = if !seeding { GroupSeeding::Off } else if self.protects(a) { GroupSeeding::OnlyMore } else { GroupSeeding::Fields };
+        self.overlay_group(p, self.content_for(a), how);
+    }
+
+    /// Is `a`'s seeding a tracker's business: a private torrent, or one whose Seeding rule was chosen by its tracker
+    /// (matched by tracker, or linked from the tracker's profile)? A content group can then only add obligations
+    /// ([`GroupSeeding::OnlyMore`]).
+    pub fn protects(&self, a: &TorrentAttrs<'_>) -> bool {
+        a.private || self.find(a).is_some_and(|(r, linked)| linked || !r.when.tracker.is_empty())
+    }
+
+    /// [`overlay_content`](Self::overlay_content) with the group already known.
+    pub fn overlay_group(&self, p: &mut ResolvedPolicy, group: Option<&ContentRule>, how: GroupSeeding) {
+        let Some(c) = group else { return };
+        p.content = Some(c.id.clone());
+        p.content_incomplete_dir = c.incomplete_dir.clone();
+        p.content_finished_dir = c.finished_dir.clone();
+        if let Some(m) = c.min_seed_time.filter(|_| how != GroupSeeding::Off) {
+            p.min_seed_time = Some(p.min_seed_time.map_or(m, |x| x.max(m)));
+        }
+        match how {
+            GroupSeeding::Off => {}
+            GroupSeeding::Fields => {
+                if let Some(g) = c.goal {
+                    p.goal = g;
+                }
+                if let Some(i) = c.stop_when_idle {
+                    p.idle = i.stop();
+                }
+                if let Some(x) = c.priority {
+                    p.priority = x;
+                }
+                if let Some(x) = c.on_goal {
+                    p.on_goal = x;
+                }
+                if let Some(u) = c.up_limit {
+                    p.up_limit = (u != 0).then_some(u);
+                }
+            }
+            GroupSeeding::OnlyMore => {
+                // The goal: until both are reached. The action at goal: the Seeding rule's (a group cannot make a
+                // tracker's torrent be removed or deleted). The inactive stop: never sooner than the rule's. The
+                // upload limit and the priority: never lower than the rule's.
+                if let Some(g) = c.goal {
+                    p.goal = goal_both(p.goal, g);
+                }
+                if let Some(i) = c.stop_when_idle {
+                    p.idle = match (p.idle, i.stop()) {
+                        (Some(r), Some(g)) => Some(IdleStop { below: r.below.min(g.below), hours: r.hours.max(g.hours) }),
+                        _ => None,
+                    };
+                }
+                if let Some(x) = c.priority {
+                    p.priority = p.priority.max(x);
+                }
+                if let Some(u) = c.up_limit {
+                    p.up_limit = match (p.up_limit, (u != 0).then_some(u)) {
+                        (Some(r), Some(g)) => Some(r.max(g)),
+                        _ => None,
+                    };
+                }
+            }
+        }
     }
 
     /// The rule that applies to `a`, or `None` for the Default rule. See the module docs.
@@ -594,9 +1003,22 @@ impl RuleSet {
         self.resolve_full(a, private_floor, None)
     }
 
+    /// [`resolve_full`](Self::resolve_full) with the group of `a` already known (from a [`ContentIndex`]).
+    pub fn resolve_full_in(&self, a: &TorrentAttrs<'_>, private_floor: Option<Secs>, idle_global: Option<IdleStop>, group: Option<&ContentRule>) -> ResolvedPolicy {
+        let mut p = self.resolve_seeding(a, private_floor, idle_global);
+        let how = if group.is_some() && self.protects(a) { GroupSeeding::OnlyMore } else { GroupSeeding::Fields };
+        self.overlay_group(&mut p, group, how);
+        p
+    }
+
     /// [`resolve_with_floor`](Self::resolve_with_floor) plus the global inactive condition
     /// (`transfers.idle_*`), which a rule's `stop_when_idle` overrides or switches off.
     pub fn resolve_full(&self, a: &TorrentAttrs<'_>, private_floor: Option<Secs>, idle_global: Option<IdleStop>) -> ResolvedPolicy {
+        self.resolve_full_in(a, private_floor, idle_global, self.content_for(a))
+    }
+
+    /// The Seeding rules' policy alone, before a content group is laid over it.
+    fn resolve_seeding(&self, a: &TorrentAttrs<'_>, private_floor: Option<Secs>, idle_global: Option<IdleStop>) -> ResolvedPolicy {
         let d = &self.default;
         let (rule, linked) = match self.find(a) {
             Some((r, l)) => (Some(r), l),
@@ -619,6 +1041,44 @@ impl RuleSet {
                 Some(i) => i.stop(),
                 None => idle_global,
             },
+            content: None,
+            content_incomplete_dir: None,
+            content_finished_dir: None,
+        }
+    }
+
+    /// The entry of Settings › Rules an id names: a rule or a content group by its id, `*` for the Default rule,
+    /// `type.<category>` (`type.tv`) for a built-in content type of Folders by content. `None`: nothing by that id.
+    pub fn target(&self, id: &str) -> Option<RuleTarget> {
+        if id == "*" {
+            return Some(RuleTarget::Default);
+        }
+        if let Some(c) = id.strip_prefix("type.") {
+            return Category::ALL.iter().copied().find(|x| x.as_str() == c).map(RuleTarget::Category);
+        }
+        if self.get(id).is_some() {
+            return Some(RuleTarget::Rule(id.to_owned()));
+        }
+        self.content_group(id).map(|_| RuleTarget::Content(id.to_owned()))
+    }
+
+    /// Does the entry `t` govern `a`? A seeding rule: it is the rule that matched (or was linked). The Default rule:
+    /// no rule matched. A content group: it is the torrent's group. A content type: the torrent is of it and in no
+    /// group (a group's folders come first).
+    pub fn governs(&self, t: &RuleTarget, a: &TorrentAttrs<'_>) -> bool {
+        match t {
+            RuleTarget::Rule(_) | RuleTarget::Default => self.governs_in(t, a, None),
+            RuleTarget::Content(_) | RuleTarget::Category(_) => self.governs_in(t, a, self.content_for(a)),
+        }
+    }
+
+    /// [`governs`](Self::governs) with the group of `a` already known (from a [`ContentIndex`]).
+    pub fn governs_in(&self, t: &RuleTarget, a: &TorrentAttrs<'_>, group: Option<&ContentRule>) -> bool {
+        match t {
+            RuleTarget::Rule(id) => self.find(a).is_some_and(|(r, _)| &r.id == id),
+            RuleTarget::Default => self.find(a).is_none(),
+            RuleTarget::Content(id) => group.is_some_and(|c| &c.id == id),
+            RuleTarget::Category(c) => a.category == *c && group.is_none(),
         }
     }
 
@@ -628,15 +1088,20 @@ impl RuleSet {
     }
 
     fn checked(&mut self, f: impl FnOnce(&mut Self)) -> Result<(), Vec<FieldError>> {
-        let backup = (self.rules.clone(), self.default.clone());
+        let backup = (self.rules.clone(), self.default.clone(), self.content.clone());
         f(self);
         let errs = self.validate();
         if errs.is_empty() {
             Ok(())
         } else {
-            (self.rules, self.default) = backup;
+            (self.rules, self.default, self.content) = backup;
             Err(errs)
         }
+    }
+
+    /// Append a content group (validated; nothing changes when it is refused).
+    pub fn add_content(&mut self, group: ContentRule) -> Result<(), Vec<FieldError>> {
+        self.checked(|s| s.content.push(group))
     }
 
     /// Insert a rule at `index` (clamped; `None` = end of the list, still before Default).
@@ -751,6 +1216,7 @@ impl Document for RuleSet {
             return Err(DocError::Invalid { file: Self::FILE, errors });
         }
         warnings.extend(v.shadow_warnings());
+        warnings.extend(v.content_warnings());
         Ok(Parsed { value: v, warnings })
     }
 
@@ -826,7 +1292,7 @@ finished_dir = "~/Software"
 "##;
 
     fn attrs<'a>(tracker: Option<&'a str>, private: bool, category: Category) -> TorrentAttrs<'a> {
-        TorrentAttrs { tracker, linked_rule: None, private, category }
+        TorrentAttrs { tracker, linked_rule: None, private, category, name: "" }
     }
 
     fn example() -> RuleSet {
@@ -929,7 +1395,7 @@ finished_dir = "~/Software"
             for linked in [None, Some("ra"), Some("b-tv"), Some("off"), Some("missing")] {
                 for private in [false, true] {
                     for category in Category::ALL {
-                        let a = TorrentAttrs { tracker, linked_rule: linked, private, category };
+                        let a = TorrentAttrs { tracker, linked_rule: linked, private, category, name: "" };
                         let got = rs.resolve(&a);
                         let want = reference(&rs, &a);
                         let src = match &got.source {
@@ -949,13 +1415,13 @@ finished_dir = "~/Software"
     fn linked_rule_waives_the_tracker_condition_only() {
         let rs = grid_ruleset();
         // "b-tv" needs private + tv. Linked from profile "zzz" it applies to a private TV torrent...
-        let a = TorrentAttrs { tracker: Some("zzz"), linked_rule: Some("b-tv"), private: true, category: Category::Tv };
+        let a = TorrentAttrs { tracker: Some("zzz"), linked_rule: Some("b-tv"), private: true, category: Category::Tv, name: "" };
         assert_eq!(rs.resolve(&a).source, PolicySource::LinkedRule("b-tv".into()));
         // ...but not to a movie: the link does not override the rule's own conditions.
         let a = TorrentAttrs { category: Category::Movie, ..a };
         assert_ne!(rs.resolve(&a).source, PolicySource::LinkedRule("b-tv".into()));
         // A disabled linked rule is ignored.
-        let a = TorrentAttrs { tracker: Some("b"), linked_rule: Some("off"), private: false, category: Category::Movie };
+        let a = TorrentAttrs { tracker: Some("b"), linked_rule: Some("off"), private: false, category: Category::Movie, name: "" };
         assert_eq!(rs.resolve(&a).source, PolicySource::Rule("b-any".into()));
     }
 
@@ -1165,7 +1631,7 @@ stop_when_idle = { below = 2000000000 }
 "##;
 
     fn attrs(t: &str) -> TorrentAttrs<'_> {
-        TorrentAttrs { tracker: Some(t), linked_rule: None, private: false, category: Category::Other }
+        TorrentAttrs { tracker: Some(t), linked_rule: None, private: false, category: Category::Other, name: "" }
     }
 
     #[test]
@@ -1229,5 +1695,291 @@ stop_when_idle = { below = 2000000000 }
         // Written by this version: the same goal is a choice now, and stays.
         let v2 = old.replace("version = 1", "version = 2");
         assert_eq!(RuleSet::parse_str(&v2).unwrap().value.default.goal, SeedingGoal::RatioOrTime { ratio: 1.0, time: Secs::days(7) });
+    }
+}
+
+#[cfg(test)]
+mod content_tests {
+    use super::*;
+
+    fn abs(p: &str) -> String {
+        if cfg!(windows) { format!("C:{p}") } else { p.to_string() }
+    }
+
+    fn at<'a>(name: &'a str, tracker: Option<&'a str>, private: bool, category: Category) -> TorrentAttrs<'a> {
+        TorrentAttrs { tracker, linked_rule: None, private, category, name }
+    }
+
+    fn reality() -> ContentRule {
+        ContentRule {
+            id: "reality".into(),
+            name: "Reality".into(),
+            icon: "reality".into(),
+            terms: vec!["below deck".into(), "the traitors".into()],
+            finished_dir: Some(abs("/media/Reality")),
+            incomplete_dir: Some(abs("/media/.inc")),
+            ..ContentRule::default()
+        }
+    }
+
+    /// The rules of a private tracker with its own 72 h floor, and a Default rule that seeds to ratio 1.
+    fn with_tracker_rule() -> RuleSet {
+        let mut rs = RuleSet::default();
+        rs.set_default(DefaultRule { goal: SeedingGoal::Ratio { ratio: 1.0 }, ..DefaultRule::default() }).unwrap();
+        rs.add_rule(
+            Rule {
+                id: "tl".into(),
+                name: "TL".into(),
+                when: Match { tracker: vec!["tl".into()], ..Match::default() },
+                min_seed_time: Some(Secs::hours(72)),
+                priority: Some(Priority::High),
+                ..Rule::default()
+            },
+            None,
+        )
+        .unwrap();
+        rs
+    }
+
+    /// Failure: a torrent of the group did not get its folders, or one outside it did.
+    #[test]
+    fn a_matching_group_gives_its_folders_and_others_get_none() {
+        let mut rs = with_tracker_rule();
+        rs.add_content(reality()).unwrap();
+        let p = rs.resolve(&at("Below.Deck.S11E02.1080p", None, false, Category::Tv));
+        assert_eq!(p.content.as_deref(), Some("reality"));
+        assert_eq!(p.content_finished_dir, Some(abs("/media/Reality")));
+        assert_eq!(p.content_incomplete_dir, Some(abs("/media/.inc")));
+        let other = rs.resolve(&at("Some.Other.Show.S01E01", None, false, Category::Tv));
+        assert_eq!((other.content, other.content_finished_dir), (None, None));
+    }
+
+    /// Failure: per field, the wrong layer won on a public torrent whose rule is not a tracker's: a group's unset
+    /// field hid the Seeding rule's, or the Seeding rule's beat the group's own.
+    #[test]
+    fn on_a_public_torrent_each_field_comes_from_the_group_when_it_sets_it() {
+        let mut rs = with_tracker_rule();
+        rs.set_default(DefaultRule { goal: SeedingGoal::Ratio { ratio: 1.0 }, priority: Priority::High, up_limit: Some(9_000_000), ..DefaultRule::default() }).unwrap();
+        rs.add_content(ContentRule { goal: Some(SeedingGoal::StopWhenFinished), up_limit: Some(500_000), on_goal: Some(OnGoal::RemoveKeepFiles), ..reality() }).unwrap();
+        let p = rs.resolve(&at("below_deck_s01", None, false, Category::Tv));
+        assert_eq!(p.source, PolicySource::Default);
+        assert_eq!((p.goal, p.up_limit, p.on_goal), (SeedingGoal::StopWhenFinished, Some(500_000), OnGoal::RemoveKeepFiles), "the group's own");
+        assert_eq!(p.priority, Priority::High, "unset in the group: the Default rule's");
+        let q = rs.resolve(&at("Unrelated", None, false, Category::Tv));
+        assert_eq!((q.goal, q.up_limit), (SeedingGoal::Ratio { ratio: 1.0 }, Some(9_000_000)), "no group: the Seeding rules alone");
+    }
+
+    /// Failure: a group made a tracker's torrent stop, be deleted or starve before its rule allowed. The tracker rule
+    /// seeds to ratio 2 and 72 h; the group says "stop when finished, then remove and delete the files" with a 1 KB/s
+    /// upload limit and low priority. On the tracker's private torrent the goal must be both, the rule's action at
+    /// goal stays, and the limit and the priority never go lower than the rule's.
+    #[test]
+    fn on_a_trackers_torrent_a_group_can_only_add_obligations() {
+        let mut rs = RuleSet::default();
+        rs.add_rule(
+            Rule {
+                id: "tl".into(),
+                name: "TL".into(),
+                when: Match { tracker: vec!["tl".into()], ..Match::default() },
+                goal: Some(SeedingGoal::RatioAndTime { ratio: 2.0, time: Secs::hours(72) }),
+                on_goal: Some(OnGoal::StopKeep),
+                up_limit: Some(2_000_000),
+                priority: Some(Priority::Normal),
+                stop_when_idle: Some(IdleSetting::On(IdleStop { below: 1_000_000_000, hours: 150 })),
+                ..Rule::default()
+            },
+            None,
+        )
+        .unwrap();
+        rs.add_content(ContentRule {
+            goal: Some(SeedingGoal::StopWhenFinished),
+            on_goal: Some(OnGoal::RemoveDeleteFiles),
+            up_limit: Some(1_000),
+            priority: Some(Priority::Low),
+            stop_when_idle: Some(IdleSetting::On(IdleStop { below: 5_000_000_000, hours: 24 })),
+            ..reality()
+        })
+        .unwrap();
+        for private in [true, false] {
+            let p = rs.resolve(&at("Below.Deck.S01", Some("tl"), private, Category::Tv));
+            assert_eq!(p.goal, SeedingGoal::RatioAndTime { ratio: 2.0, time: Secs::hours(72) }, "private {private}: the rule's goal must also be met");
+            assert!(!p.goal_reached(0.05, Secs::hours(1)), "never stopped at ratio 0.05");
+            assert_eq!(p.on_goal, OnGoal::StopKeep, "the rule's action at goal: the files are never deleted by the group");
+            assert_eq!(p.up_limit, Some(2_000_000), "never starved below the rule's limit");
+            assert_eq!(p.priority, Priority::Normal, "never a lower priority");
+            assert_eq!(p.idle, Some(IdleStop { below: 1_000_000_000, hours: 150 }), "the inactive stop never sooner");
+        }
+        // A group's goal stricter than the rule's does apply, and so does seeding forever or no upload limit.
+        rs.content[0].goal = Some(SeedingGoal::Ratio { ratio: 5.0 });
+        rs.content[0].up_limit = Some(0);
+        rs.content[0].stop_when_idle = Some(IdleSetting::Off);
+        let p = rs.resolve(&at("Below.Deck.S01", Some("tl"), true, Category::Tv));
+        assert_eq!((p.goal, p.up_limit, p.idle), (SeedingGoal::RatioAndTime { ratio: 5.0, time: Secs::hours(72) }, None, None));
+        // A private torrent of no tracker rule is protected too.
+        let p = rs.resolve(&at("Below.Deck.S01", None, true, Category::Tv));
+        assert_eq!(p.on_goal, OnGoal::StopKeep);
+    }
+
+    /// The goal "both": never reached before each of the two is.
+    #[test]
+    fn both_goals_are_reached_only_when_each_is() {
+        use SeedingGoal as G;
+        let h = Secs::hours;
+        let goals = [
+            G::StopWhenFinished,
+            G::Forever,
+            G::Ratio { ratio: 1.0 },
+            G::Ratio { ratio: 3.0 },
+            G::Time { time: h(24) },
+            G::Time { time: h(96) },
+            G::RatioOrTime { ratio: 1.0, time: h(168) },
+            G::RatioOrTime { ratio: 2.0, time: h(24) },
+            G::RatioAndTime { ratio: 2.0, time: h(72) },
+        ];
+        for a in goals {
+            for b in goals {
+                let both = goal_both(a, b);
+                for r in [0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 9.0] {
+                    for t in [0, 1, 24, 48, 72, 96, 168, 500] {
+                        if both.reached(r, h(t)) {
+                            assert!(a.reached(r, h(t)) && b.reached(r, h(t)), "{a:?} & {b:?} = {both:?} reached at {r}, {t} h");
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(goal_both(G::Ratio { ratio: 1.0 }, G::Ratio { ratio: 3.0 }), G::Ratio { ratio: 3.0 }, "exact where it can be");
+    }
+
+    /// Failure: a content group shortened hit-and-run protection. Its own minimum seed time is shorter than the
+    /// tracker rule's and than the global private floor, and its goal stops at once; the torrent must still seed for
+    /// the longer floor. A longer floor of the group does apply.
+    #[test]
+    fn a_group_never_weakens_the_private_floor_or_a_tracker_rules_minimum() {
+        let ten_days = Some(Secs::days(10));
+        let mut rs = with_tracker_rule();
+        rs.add_content(ContentRule { goal: Some(SeedingGoal::StopWhenFinished), min_seed_time: Some(Secs::hours(1)), ..reality() }).unwrap();
+        // The tracker rule's own 72 h.
+        let p = rs.resolve_with_floor(&at("Below.Deck.S01E01", Some("tl"), true, Category::Tv), ten_days);
+        assert_eq!(p.min_seed_time, Some(Secs::hours(72)));
+        assert!(!p.goal_reached(10.0, Secs::hours(71)), "stopping at once must wait for the floor");
+        assert!(!p.goal_reached(0.5, Secs::hours(72)), "nor stop before the rule's own goal (ratio 1.0 from Default)");
+        assert!(p.goal_reached(1.0, Secs::hours(72)));
+        // No tracker rule: the 10-day private floor.
+        let p = rs.resolve_with_floor(&at("Below.Deck.S01E01", Some("other"), true, Category::Tv), ten_days);
+        assert_eq!(p.min_seed_time, ten_days);
+        assert!(!p.goal_reached(10.0, Secs::days(9)));
+        // Public: nothing to protect, the group's own hour.
+        let p = rs.resolve_with_floor(&at("Below.Deck.S01E01", None, false, Category::Tv), ten_days);
+        assert_eq!(p.min_seed_time, Some(Secs::hours(1)));
+        // A longer floor in the group lengthens the tracker's.
+        rs.content[0].min_seed_time = Some(Secs::days(20));
+        let p = rs.resolve_with_floor(&at("Below.Deck.S01E01", Some("tl"), true, Category::Tv), ten_days);
+        assert_eq!(p.min_seed_time, Some(Secs::days(20)));
+    }
+
+    /// Failure: a lower group won over a higher one that also matched, or a disabled group or one whose
+    /// conditions fail still claimed the torrent.
+    #[test]
+    fn the_first_matching_enabled_group_wins_and_conditions_are_anded() {
+        let mut rs = RuleSet::default();
+        rs.add_content(ContentRule { id: "off".into(), name: "Off".into(), enabled: false, terms: vec!["deck".into()], ..ContentRule::default() }).unwrap();
+        rs.add_content(ContentRule { when: Match { private: Some(true), ..Match::default() }, ..reality() }).unwrap();
+        rs.add_content(ContentRule { id: "boats".into(), name: "Boats".into(), terms: vec!["deck".into()], ..ContentRule::default() }).unwrap();
+        assert_eq!(rs.content_for(&at("Below.Deck", None, true, Category::Tv)).map(|c| c.id.as_str()), Some("reality"));
+        assert_eq!(rs.content_for(&at("Below.Deck", None, false, Category::Tv)).map(|c| c.id.as_str()), Some("boats"), "private only: the next group");
+        // A group with no usable term matches nothing, whatever its conditions.
+        let mut empty = RuleSet::default();
+        empty.add_content(ContentRule { id: "e".into(), name: "E".into(), terms: vec!["...".into()], ..ContentRule::default() }).unwrap();
+        assert!(empty.content_for(&at("Anything", None, false, Category::Tv)).is_none());
+    }
+
+    /// Failure: content groups were lost or changed by a save, or a file written before groups existed loaded
+    /// differently.
+    #[test]
+    fn groups_round_trip_and_old_files_load_unchanged() {
+        let mut rs = with_tracker_rule();
+        rs.add_content(ContentRule { goal: Some(SeedingGoal::Ratio { ratio: 2.0 }), stop_when_idle: Some(IdleSetting::Off), ..reality() }).unwrap();
+        let text = rs.render().unwrap();
+        assert!(text.contains("[[content]]") && text.contains("below deck") && text.contains("icon = \"reality\""), "{text}");
+        let back = RuleSet::parse_str(&text).unwrap();
+        assert!(back.warnings.is_empty(), "{:?}", back.warnings);
+        assert_eq!(back.value, rs);
+        // An older file: no [[content]], nothing written for it, the same rules.
+        let old = "version = 2\n[[rule]]\nid = \"a\"\nname = \"A\"\nmatch = { tracker = \"t\" }\n";
+        let v = RuleSet::parse_str(old).unwrap();
+        assert!(v.warnings.is_empty() && v.value.content.is_empty());
+        assert!(!v.value.render().unwrap().lines().any(|l| l.starts_with("[[content]]")));
+        assert!(!RuleSet::file_is_outdated(old));
+        // A single term may be written as a string.
+        let one = RuleSet::parse_str("[[content]]\nid = \"r\"\nname = \"R\"\nterms = \"below deck\"\n").unwrap().value;
+        assert_eq!(one.content[0].terms, vec!["below deck".to_string()]);
+        assert_eq!(one.content[0].icon, DEFAULT_CONTENT_ICON, "no icon: the default");
+    }
+
+    /// Failure: a hand-edited bad icon or term crashed the load or refused the whole file. They are warnings; the
+    /// group still loads and is drawn with the default icon. A real error (a duplicate id) is still refused.
+    #[test]
+    fn a_bad_icon_or_term_is_reported_not_refused() {
+        let text = "[[content]]\nid = \"r\"\nname = \"R\"\nicon = \"spaceship\"\nterms = [\"below deck\", \"--\"]\n";
+        let p = RuleSet::parse_str(text).unwrap();
+        let msgs: Vec<String> = p.warnings.iter().map(|w| w.to_string()).collect();
+        assert!(msgs.iter().any(|m| m.contains("content[0].icon") && m.contains("spaceship")), "{msgs:?}");
+        assert!(msgs.iter().any(|m| m.contains("content[0].terms[1]")), "{msgs:?}");
+        assert_eq!(content_icon(&p.value.content[0].icon), DEFAULT_CONTENT_ICON);
+        assert!(p.value.content_for(&at("Below Deck", None, false, Category::Tv)).is_some(), "the good term still works");
+        let dup = "[[rule]]\nid = \"r\"\nname = \"R\"\n[[content]]\nid = \"r\"\nname = \"R\"\n";
+        assert!(RuleSet::parse_str(dup).is_err(), "ids are one space across rules and groups");
+        let long = format!("[[content]]\nid = \"r\"\nname = \"R\"\nterms = [\"{}\"]\n", "x".repeat(201));
+        assert!(RuleSet::parse_str(&long).is_err());
+    }
+
+    /// Failure: an entry of the Rules tab counted torrents another entry governs (a content type counted a torrent its
+    /// group took, a rule counted one an earlier rule matched).
+    #[test]
+    fn each_entry_governs_its_own_torrents() {
+        let mut rs = with_tracker_rule();
+        rs.add_content(reality()).unwrap();
+        let deck = at("Below.Deck.S01", Some("tl"), true, Category::Tv);
+        let plain_tv = at("Other.Show.S01", None, false, Category::Tv);
+        let t = |id: &str| rs.target(id).unwrap_or_else(|| panic!("{id}"));
+        assert!(rs.governs(&t("reality"), &deck) && !rs.governs(&t("reality"), &plain_tv));
+        assert!(!rs.governs(&t("type.tv"), &deck), "the group takes it from TV");
+        assert!(rs.governs(&t("type.tv"), &plain_tv));
+        assert!(rs.governs(&t("tl"), &deck), "seeding and folders are separate questions");
+        assert!(rs.governs(&t("*"), &plain_tv) && !rs.governs(&t("*"), &deck));
+        assert_eq!(rs.target("nope"), None);
+        assert_eq!(rs.target("type.nope"), None);
+    }
+
+    /// Failure: asking the group of many torrents re-keyed every group's terms for each torrent (the Rules tab counts
+    /// and previews on the UI thread). The index keys each term once and each name once, and agrees with
+    /// `content_for`.
+    #[test]
+    fn the_index_keys_terms_once_and_agrees_with_content_for() {
+        let mut rs = RuleSet::default();
+        for g in 0..10 {
+            let terms = (0..30).map(|t| format!("show {g} {t}")).collect();
+            rs.add_content(ContentRule { id: format!("g{g}"), name: format!("G{g}"), terms, ..ContentRule::default() }).unwrap();
+        }
+        let names: Vec<String> = (0..500).map(|n| if n % 5 == 0 { format!("Unrelated.{n}") } else { format!("Show.{}.{}.S01E01", n % 12, n % 31) }).collect();
+        let before = crate::name_match::keyed_count();
+        let idx = rs.content_index();
+        let groups: Vec<Option<&str>> = names.iter().map(|n| idx.group_for(&at(n, None, false, Category::Tv)).map(|c| c.id.as_str())).collect();
+        let keyed = crate::name_match::keyed_count() - before;
+        assert!(keyed <= 300 + 500, "{keyed} strings keyed for 300 terms and 500 names");
+        for (n, g) in names.iter().zip(&groups) {
+            assert_eq!(*g, rs.content_for(&at(n, None, false, Category::Tv)).map(|c| c.id.as_str()), "{n}");
+        }
+        assert!(groups.iter().any(Option::is_some) && groups.iter().any(Option::is_none));
+    }
+
+    /// Failure: two icons share an id, or the default icon is not in the list (a group could not be drawn).
+    #[test]
+    fn the_icon_list_has_unique_ids_and_the_default() {
+        let ids: std::collections::HashSet<&str> = CONTENT_ICONS.iter().map(|(i, _)| *i).collect();
+        assert_eq!(ids.len(), CONTENT_ICONS.len());
+        assert!(ids.contains(DEFAULT_CONTENT_ICON));
+        assert!((24..=40).contains(&CONTENT_ICONS.len()));
     }
 }

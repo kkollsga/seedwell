@@ -86,6 +86,9 @@ pub struct AddOpts {
     pub hold: bool,
     /// `--choose`: leave a multi-item torrent in the chooser.
     pub choose: bool,
+    /// `--app-folder`: download into the app's own folders (no folder chosen at add), so its settings and rules place
+    /// it and may move it later; without it the sim's data folder is chosen, which pins the torrent there.
+    pub app_folder: bool,
 }
 
 const USAGE: &str = "usage: seedwell sim add <kind> [options] | list | stop [<sim>] | resume [<sim>] | speed <sim> R | tracker <sim> MODE | clear | scenario <name>";
@@ -121,6 +124,7 @@ pub fn parse(args: Vec<String>) -> Result<Cmd, Usage> {
             let files = o.number::<u32>(&["--files"])?.unwrap_or(2000);
             let hold = o.flag(&["--hold"]);
             let choose = o.flag(&["--choose"]);
+            let app_folder = o.flag(&["--app-folder"]);
             let mut pos = o.finish()?;
             if pos.len() != 1 {
                 return Err(Usage(format!("usage: seedwell sim add <kind> [options]   kinds: {}", Kind::ALL)));
@@ -132,10 +136,10 @@ pub fn parse(args: Vec<String>) -> Result<Cmd, Usage> {
             if peers == 0 || peers > 400 {
                 return Err(Usage("--peers is 1 to 400".into()));
             }
-            if !(1..=20).contains(&seasons) || !(1..=200).contains(&episodes) || !(2..=100_000).contains(&files) {
-                return Err(Usage("--seasons is 1-20, --episodes 1-200, --files 2-100000".into()));
+            if !(1..=20).contains(&seasons) || !(1..=200).contains(&episodes) || !(2..=250_000).contains(&files) {
+                return Err(Usage("--seasons is 1-20, --episodes 1-200, --files 2-250000".into()));
             }
-            Cmd::Add(AddOpts { kind, size, speed, peers, private, tracker, stall_after_pct, corrupt, extras, name, seasons, episodes, files, hold, choose })
+            Cmd::Add(AddOpts { kind, size, speed, peers, private, tracker, stall_after_pct, corrupt, extras, name, seasons, episodes, files, hold, choose, app_folder })
         }
         "list" | "ls" => {
             no_more(o)?;
@@ -422,7 +426,7 @@ pub async fn add_sim(g: &Global, c: &mut Client, dir: &Path, o: &AddOpts, finish
     }
     let req = Request::Add(AddParams {
         source: Some(source),
-        save_path: Some(save.to_string_lossy().into_owned()),
+        save_path: (!o.app_folder).then(|| save.to_string_lossy().into_owned()),
         now: !o.hold,
         peers: peers.iter().take(10).cloned().collect(),
         ..Default::default()
@@ -560,6 +564,7 @@ fn base(kind: &str) -> AddOpts {
         files: 2000,
         hold: false,
         choose: false,
+        app_folder: false,
     }
 }
 

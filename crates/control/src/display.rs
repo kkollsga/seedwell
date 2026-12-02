@@ -116,6 +116,32 @@ pub fn peers(connected: u32, known: u32) -> String {
 /// Where the known peers come from (the hover text of the peers figure).
 pub const PEERS_HELP: &str = "Connected peers / peer addresses known. Known peers come from the tracker and incoming connections (private torrents; plus PEX when the tracker allows it); plus DHT and PEX for public ones.";
 
+/// A folder's line while deletes are held for its user (SPEC §7G.2, *Mass deletes*): "Waiting for you: 1234 of 1800
+/// files deleted here". The menu's and the window's grey line, the CLI's status.
+pub fn deletes_held(files: u64, of: u64) -> String {
+    format!("Waiting for you: {files} of {} deleted here", count(of, "file"))
+}
+
+/// What holding them means and what the user may choose, in one paragraph (the window, the notification, the CLI).
+/// `computer`: what this computer is called ("Mac", "PC").
+pub fn deletes_held_why(files: u64, of: u64, computer: &str) -> String {
+    format!(
+        "{files} of this folder’s {of} files were deleted on this {computer}. So that a mistake does not reach your other devices, Seedwell holds those deletes: nothing is deleted anywhere else until you choose Delete Everywhere, Restore Files or Stop Syncing."
+    )
+}
+
+/// What *Restore Files* did, in a sentence or two: the files coming back, and those only this computer had, which no
+/// other device can give back (they were recorded deleted; a deleted file may still be in the Trash).
+pub fn restored(fetching: u64, only_here: u64, computer: &str) -> String {
+    let mut out = if fetching == 0 { "Nothing to download again.".to_string() } else { format!("Downloading {} again from your other devices.", count(fetching, "file")) };
+    match only_here {
+        0 => {}
+        1 => out.push_str(&format!(" 1 file only this {computer} had can't come back from other devices; it may be in the Trash.")),
+        n => out.push_str(&format!(" {n} files only this {computer} had can't come back from other devices; they may be in the Trash.")),
+    }
+    out
+}
+
 /// "1 torrent", "3 torrents".
 pub fn count(n: u64, noun: &str) -> String {
     format!("{n} {noun}{}", if n == 1 { "" } else { "s" })

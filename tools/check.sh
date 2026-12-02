@@ -173,6 +173,13 @@ if [ "$CHECK_APP" = 1 ]; then
     echo "check: the suites above have no .timeLimit(.minutes(1))" >&2
     exit 1
   fi
+  # A test's blocking work runs on a thread of its own (offPool), never in a detached task: that runs on the one pool
+  # thread below and stalls every other test meanwhile (the chat tests' sample pictures held it 5 s, and a File
+  # Provider test's wait ran out).
+  if grep -rn 'Task\.detached' app/Tests --include='*.swift' | grep -v '^[^:]*:[0-9]*: *///'; then
+    echo "check: the tests above use Task.detached; run blocking work with offPool (FileProviderTests.swift)" >&2
+    exit 1
+  fi
   # One thread in Swift's cooperative pool (CI's Mac has three, shared by the tests running at once): a test that
   # blocks a pool thread while it waits for an actor hangs here, not only on CI (the 0.1.18 run that hung for 60 min).
   LIBDISPATCH_COOPERATIVE_POOL_STRICT=1 SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk swift test --package-path app -q \

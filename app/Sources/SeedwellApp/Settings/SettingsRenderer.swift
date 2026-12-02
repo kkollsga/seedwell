@@ -363,6 +363,90 @@ struct WrappingLine: Layout {
     }
 }
 
+/// A content group's icons as a grid (Settings › Rules › Folders by content): the one in force drawn selected; a click
+/// picks another. The ids are the core's; `ContentIcon.symbol` draws them.
+struct IconGrid: View {
+    let icons: [SettingsCheck]
+    let help: String
+    let pick: (String) -> Void
+
+    var body: some View {
+        LazyVGrid(columns: Array(repeating: GridItem(.fixed(30), spacing: 4), count: 9), alignment: .leading, spacing: 4) {
+            ForEach(icons, id: \.id) { i in
+                Button { pick(i.id) } label: {
+                    Image(systemName: ContentIcon.symbol(i.id))
+                        .font(.system(size: 14))
+                        .frame(width: 30, height: 26)
+                        .foregroundStyle(i.checked ? Color.white : .primary)
+                        .background(RoundedRectangle(cornerRadius: 6).fill(i.checked ? Color.accentColor : Color.primary.opacity(0.06)))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(help.replacingOccurrences(of: "{}", with: i.title))
+                .accessibilityLabel(i.title)
+                .accessibilityAddTraits(i.checked ? .isSelected : [])
+            }
+        }
+        .frame(width: 9 * 30 + 8 * 4, alignment: .leading)
+    }
+}
+
+/// Items left to right, each at its own size, starting a new line when the next one does not fit: a row of chips that
+/// wraps by whole chips instead of squeezing their labels. A layout, so each item is measured once.
+struct ChipFlow: Layout {
+    var spacing: CGFloat = 2
+    var lineSpacing: CGFloat = 2
+
+    /// The lines of items of these widths in `width` (`nil`: one line). An item wider than `width` has a line of its
+    /// own, at its own width.
+    static func lines(widths: [CGFloat], spacing: CGFloat, width: CGFloat?) -> [Range<Int>] {
+        guard !widths.isEmpty else { return [] }
+        guard let width else { return [0..<widths.count] }
+        var out: [Range<Int>] = []
+        var start = 0
+        var used: CGFloat = 0
+        for (i, w) in widths.enumerated() {
+            if i > start, used + spacing + w > width {
+                out.append(start..<i)
+                start = i
+                used = w
+            } else {
+                used += (i > start ? spacing : 0) + w
+            }
+        }
+        out.append(start..<widths.count)
+        return out
+    }
+
+    func makeCache(subviews: Subviews) -> [CGSize] { subviews.map { $0.sizeThatFits(.unspecified) } }
+
+    func updateCache(_ cache: inout [CGSize], subviews: Subviews) { cache = makeCache(subviews: subviews) }
+
+    private func lineSize(_ line: Range<Int>, _ sizes: [CGSize]) -> CGSize {
+        CGSize(width: line.map { sizes[$0].width }.reduce(0, +) + spacing * CGFloat(max(line.count - 1, 0)),
+               height: line.map { sizes[$0].height }.max() ?? 0)
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout [CGSize]) -> CGSize {
+        let all = Self.lines(widths: cache.map(\.width), spacing: spacing, width: proposal.width).map { lineSize($0, cache) }
+        return CGSize(width: all.map(\.width).max() ?? 0,
+                      height: all.map(\.height).reduce(0, +) + lineSpacing * CGFloat(max(all.count - 1, 0)))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout [CGSize]) {
+        var y = bounds.minY
+        for line in Self.lines(widths: cache.map(\.width), spacing: spacing, width: bounds.width) {
+            let h = lineSize(line, cache).height
+            var x = bounds.minX
+            for i in line {
+                subviews[i].place(at: CGPoint(x: x, y: y + (h - cache[i].height) / 2), proposal: ProposedViewSize(cache[i]))
+                x += cache[i].width + spacing
+            }
+            y += h + lineSpacing
+        }
+    }
+}
+
 /// One control.
 struct ModelControlView: View {
     let control: SettingsControl
@@ -416,10 +500,12 @@ struct ModelControlView: View {
             }
             .menuStyle(.button).fixedSize()
         case let .chips(key, checks, helpOn, helpOff):
-            HStack(spacing: 2) {
+            // Each chip at its own width; whole chips go to the next line when the row is narrower (an HStack squeezed
+            // their labels until they broke inside a word: "Movi e").
+            ChipFlow(spacing: 2) {
                 ForEach(checks, id: \.id) { c in
                     Button { act(.set(key, .choice(id: c.id))) } label: {
-                        Text(c.title).font(Theme.secondary)
+                        Text(c.title).font(Theme.secondary).lineLimit(1).fixedSize()
                             .padding(.horizontal, 9).padding(.vertical, 4)
                             .background(RoundedRectangle(cornerRadius: 6).fill(c.checked ? Color.primary.opacity(0.16) : .clear))
                     }
@@ -428,6 +514,8 @@ struct ModelControlView: View {
                 }
             }
             .padding(2).background(RoundedRectangle(cornerRadius: 8).fill(.primary.opacity(0.06)))
+        case let .iconGrid(key, icons, help):
+            IconGrid(icons: icons, help: help) { act(.set(key, .choice(id: $0))) }
         case let .link(title, url):
             if let u = URL(string: url) { Link(title, destination: u) }
         case let .label(text, tone, symbol, small, monospacedDigits, identifier):
@@ -442,7 +530,7 @@ extension SettingsControl {
     var key: SettingKey? {
         switch self {
         case let .toggle(key, _, _, _, _), let .choice(key, _, _, _, _, _), let .folder(key, _, _, _, _, _, _), let .checklist(key, _, _),
-             let .chips(key, _, _, _):
+             let .chips(key, _, _, _), let .iconGrid(key, _, _):
             key
         case let .field(key, _, _, _, _, _, _, _, _, _, _, _):
             key

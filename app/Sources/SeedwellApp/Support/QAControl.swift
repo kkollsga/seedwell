@@ -42,13 +42,16 @@ import UserNotifications
 ///                                     footer, titles, the rows' subtitles, file lists
 ///     contextmenu <name> [menubar] [playwith] | contextmenu close   a row's context menu, "open" for `shot … menu`
 ///     starting show | close | state | pause|resume|now|choose|ok|cancel|all|none|toggle|open|fold [name]   the "Starting in …" notifier popover
+///     starting later [name]           a block's Pause (the torrent stays held, a countdown stops, the block is put away);
+///                                     starting dismiss   the popover put away (its ×, a click elsewhere): Pause for every block
 ///     starting cancel [name] keep     ⇧-Cancel (keeps the .torrent file);  starting shift on|off   force the Shift state of the Cancel buttons
 ///     starting title [name]           a click on the title (opens the torrent in the main window); starting choose = the chevron
 ///     starting category <label>       the pill's menu: change the first held torrent's category (Movie, TV, Music, Audiobook, Book, App, Game, Other)
 ///     starting pill [name] | starting pill close   the pill's menu as a native menu (shown only; `starting category` picks)
-///     choice tick <title> | fold <title> | all | pick <All|Latest season|What I don't have> | state
+///     choice tick <title> | fold <title> | all | pick <All|Latest season|What I don't have> | filter [text] | escape | open | state
 ///                                     a checklist click on the shared chooser model (chooser window, popover, main window): a box
-///                                     or a row's title, a group's chevron, the "Select all / none" box, a quick pick
+///                                     or a row's title, a folder's chevron, the "Select all / none" box, a quick pick, the text
+///                                     typed in the filter field, Escape in it, every folder open
 ///     open-file <path>                a .torrent opened as from Finder (QA roots only)
 ///     open-url <url>                  a link opened as from another app (`seedwell://…`, magnet:): the core's route
 ///     devlog open | close | filter <text> | errors on|off | event <name> | expand all|none|first|last | state
@@ -228,9 +231,7 @@ import UserNotifications
         let what = words.count > 1 ? words[1] : "main"
         switch await QAShots.image(what, in: scene) {
         case let .success(rep):
-            guard let png = rep.representation(using: .png, properties: [:]) else { return report("shot: \(name) FAILED: no PNG") }
-            try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            do { try png.write(to: url) } catch { return report("shot: \(name) FAILED: \(error.localizedDescription)") }
+            if let why = SnapshotWindow.save(rep, to: url) { return report("shot: \(name) FAILED: \(why)") }
             report("shot: \(url.path) \(rep.pixelsWide)x\(rep.pixelsHigh) \(what)")
         case let .failure(why):
             report("shot: \(name) FAILED: \(why)")
@@ -421,6 +422,8 @@ import UserNotifications
         case "rules-section":
             // The segmented control at the top of Settings › Rules: Rules or Trackers.
             app.settings.rules(.section(section: arg == "trackers" ? .trackers : .rules))
+        case "rules":
+            rulesCommand(arg)
         case "settings-tab":
             // A click on Settings' tab bar (Settings open): only the tab changes, nothing is read again.
             guard let tab = SettingsTab(rawValue: arg), let c = app.mainWindowController, c.libraryModel?.section == .settings else {
@@ -760,6 +763,48 @@ import UserNotifications
     }
 
     /// The pop-up of Settings ▸ General ▸ Play videos with, as a menu over the Settings window.
+    /// `rules select <id|*|type.tv>`, `rules add-content`, `rules name <text>`, `rules icon <id>`, `rules add-term`,
+    /// `rules term <n> <text>`, `rules finished <folder>`, `rules incomplete <folder>`, `rules save`, `rules run`,
+    /// `rules state`: Settings › Rules through the same changes its controls send (no click is posted). `rules run` asks
+    /// its question as a modal alert: answer with `alert 1` (Run) or `alert 2` (Cancel).
+    private func rulesCommand(_ arg: String) {
+        let words = arg.split(separator: " ", maxSplits: 1).map(String.init)
+        let verb = words.first ?? ""
+        let rest = words.count > 1 ? words[1] : ""
+        guard let s = app.settings else { return report("rules: Settings is not ready") }
+        switch verb {
+        case "select":
+            // A group or a rule by its id or its name.
+            let group = s.rulesDoc.content.first { $0.rule.id == rest || $0.rule.name.caseInsensitiveCompare(rest) == .orderedSame }
+            let rule = s.rulesDoc.rules.first { $0.id == rest || $0.name.caseInsensitiveCompare(rest) == .orderedSame }
+            if rest == "*" { s.rules(.selectRule(id: nil)) }
+            else if rest.hasPrefix("type.") { s.rules(.selectFolder(id: rest)) }
+            else if let group { s.rules(.selectFolder(id: group.rule.id)) }
+            else if let rule { s.rules(.selectRule(id: rule.id)) }
+            else { report("rules select: no rule or group \(rest)") }
+        case "add-content": s.rules(.addContent)
+        case "add-term": s.rules(.addTerm)
+        case "name": s.rules(.set(key: .ruleName, value: .typed(text: rest)))
+        case "icon": s.rules(.set(key: .contentIcon, value: .choice(id: rest)))
+        case "finished": s.rules(.set(key: .ruleLocation, value: .typed(text: rest)))
+        case "incomplete": s.rules(.set(key: .contentIncomplete, value: .typed(text: rest)))
+        case "term":
+            let p = rest.split(separator: " ", maxSplits: 1).map(String.init)
+            guard let n = p.first.flatMap(UInt32.init) else { return report("rules term: <n> <text>") }
+            s.rules(.set(key: .contentTerm(index: n), value: .typed(text: p.count > 1 ? p[1] : "")))
+        case "save": s.rules(.save)
+        case "run": s.rules(.runOnExisting)
+        case "state":
+            let m = s.rulesPage()
+            let entry = { (r: RulesListRow) -> String in "\(r.selected ? "*" : "")\(r.title)(\(r.count.map { String($0) } ?? "-"))" }
+            let lists = m.lists.map { (l: RulesList) -> String in "\(l.title): " + (l.rows + l.fixed).map(entry).joined(separator: ", ") }
+            let footer = m.footer.map { (f: RulesFooter) -> String in f.runs.map { $0.text }.joined() } ?? ""
+            report("rules: \(lists.joined(separator: " | ")) | groups \(m.groups.map(\.title).joined(separator: ", ")) | footer \(footer)")
+        default:
+            report("rules: \(arg)?")
+        }
+    }
+
     private func settingsPopup() {
         guard let win = app.mainWindowController?.nsWindow, let content = win.contentView else { return }
         let pref = app.commands.core.settingsLoad().general.playWith
@@ -885,8 +930,10 @@ import UserNotifications
             report("starting: pill menu \(menu.items.map { ($0.state == .on ? "*" : "") + $0.title }) at \(Int(at.minX)),\(Int(at.minY))")
             pop(menu) { menu.popUp(positioning: nil, at: p, in: content) }
             return
-        case "ok", "cancel", "all", "none", "toggle", "open", "fold", "title", "category":
-            // `ok|cancel|all|none|open|fold [name]` (fold opens or closes the block), `toggle <title of a file row>` (first held torrent)
+        case "dismiss": notifier.qaDismiss()
+        case "ok", "cancel", "all", "none", "toggle", "open", "fold", "title", "category", "later":
+            // `ok|cancel|all|none|open|fold|later [name]` (fold opens or closes the block, later is its Pause),
+            // `toggle <title of a file row>` (first held torrent)
             let named = name.isEmpty ? nil : rows.first { $0.displayName.localizedCaseInsensitiveContains(name) }
             let held = named ?? rows.first { $0.awaitingChoice } ?? row
             held.map { notifier.qaChoice(verb, id: $0.id, arg: keep ? "keep" : name) }
@@ -913,16 +960,19 @@ import UserNotifications
             guard !rest.isEmpty, let row = m.findRow(text: rest) else { return report("choice: no row \(rest)") }
             store.edit { if verb == "tick" { m.toggle(id: row) } else { m.toggleFolded(id: row) } }
         case "all": store.edit { m.toggleAll() }
+        case "filter": store.edit { m.setFilter(text: rest) }
+        case "escape": if m.filterEscape() { store.changed() }
+        case "open": store.edit { m.openAll() }
         case "pick":
-            guard let p = m.view(hasSourceFile: false).picks.first(where: { $0.title.localizedCaseInsensitiveCompare(rest) == .orderedSame })
+            guard let p = m.page(hasSourceFile: false, offset: 0, limit: 0).picks.first(where: { $0.title.localizedCaseInsensitiveCompare(rest) == .orderedSame })
             else { return report("choice: no quick pick \(rest)") }
             store.edit { m.applyPick(pick: p.pick) }
         case "state": break
         default: return report("choice: \(arg)?")
         }
-        let page = m.view(hasSourceFile: false)
-        let open = page.rows.filter { $0.level == 0 && $0.open }.map(\.title)
-        report("choice: \(arg) -> checked \(page.checkedCount) all \(page.all.check) expanded \(open) rows \(page.rows.map(\.title))")
+        let page = m.page(hasSourceFile: false, offset: 0, limit: 12)
+        let open = page.rows.filter { $0.foldable && $0.open }.map(\.title)
+        report("choice: \(arg) -> checked \(page.checkedCount) all \(page.all.check) expanded \(open) count \(page.rowCount) rows \(page.rows.map(\.title))\(page.empty.map { " empty \"\($0)\"" } ?? "")")
     }
 
     /// `devlog open|close|filter|errors|event|expand|state`: drives the tracker log viewer.
@@ -985,8 +1035,8 @@ import UserNotifications
         let store = ChoiceStore.shared
         return (store.choices?.ids() ?? []).compactMap { id in
             store.loaded(id).map { m in
-                let p = m.view(hasSourceFile: false)
-                return "choice \(id.prefix(8)) checked \(p.checkedCount) bytes \(m.selectedBytes()) confirm \(p.canConfirm) primary \"\(p.buttons.start?.title ?? "")\" all \(p.all.check) rows \(p.rows.count) expanded [\(p.openGroups.sorted().joined(separator: ","))]"
+                let p = m.page(hasSourceFile: false, offset: 0, limit: 0)
+                return "choice \(id.prefix(8)) checked \(p.checkedCount) bytes \(m.selectedBytes()) confirm \(p.canConfirm) primary \"\(p.buttons.start?.title ?? "")\" all \(p.all.check) rows \(p.rowCount) expanded [\(p.openGroups.sorted().joined(separator: ","))]"
             }
         }.joined(separator: " ")
     }

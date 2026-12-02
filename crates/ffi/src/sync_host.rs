@@ -18,7 +18,7 @@
 //! | `fetch` | `item` | progress lines, then `{"item","path"}`: `path` is a copy in the container's `t/`, the caller's to move |
 //! | `cancel` | `item` | `{}` |
 //! | `create` | `parent`, `name`, `kind`, `contents`, `may_exist` | `{"item"}` |
-//! | `modify` | `item`, `parent`, `name`, `contents`, `base` | `{"item","fetch_content","conflict_copy"}` |
+//! | `modify` | `item`, `parent` (`trash`: the Finder's Trash), `name`, `contents`, `base` | `{"item","fetch_content","conflict_copy"}`; `item` null: it left the domain (the system deletes its copy) |
 //! | `delete` | `item`, `base`, `recursive` | `{"deleted"}`, or the error `deletion_rejected` (the item comes back) |
 //! | `pin` | `item`, `on` | `{"item"}` |
 //! | `materialized` | `ids`: every item the system has on disk now | `{"released"}`: files it let go of since the last report |
@@ -58,6 +58,11 @@ pub const LEFTOVER_AGE: Duration = Duration::from_secs(600);
 const PROGRESS_EVERY: Duration = Duration::from_millis(250);
 /// How often the watcher looks at the folders and their change feeds.
 const WATCH_EVERY: Duration = Duration::from_secs(1);
+/// The first wait before the hub is signalled again when the system has not read its changes since a signal: the
+/// signal is lost when fileproviderd starts again (as it does when the app is updated) or has not loaded the domain yet.
+const RESIGNAL_FIRST: Duration = Duration::from_secs(10);
+/// The longest wait between those signals (the domain switched off in System Settings is never read).
+const RESIGNAL_MAX: Duration = Duration::from_secs(300);
 /// Pages of children and changes, at most.
 const PAGE_MAX: u32 = 1000;
 /// The longest request line; only a part of a report of the system's set of items on disk may be longer (the
@@ -506,6 +511,10 @@ pub(crate) trait HostCore: Send + Sync {
     fn evict(&self, f: &str, id: &str) -> Result<SyncEvicted, OdError>;
     fn create(&self, f: &str, parent: &str, name: &str, dir: bool, contents: Option<&str>) -> Result<SyncItem, OdError>;
     fn modify(&self, f: &str, id: &str, parent: Option<&str>, name: Option<&str>, contents: Option<&str>, base: Option<&str>) -> Result<SyncItem, OdError>;
+    /// A new link `name` in `parent` pointing at `target`: a full folder's only (the hub), made at its place.
+    fn create_link(&self, _f: &str, _parent: &str, _name: &str, _target: &str) -> Result<SyncItem, OdError> {
+        Err(crate::sync::ondemand::not_on_demand())
+    }
     /// `seen`: the folder's version the host saw (a folder's delete is refused when something below is newer).
     fn delete(&self, f: &str, id: &str, seen: Option<seedwell_sync_net::DeleteSeen>) -> Result<SyncDeleted, OdError>;
     /// Why `path` is a name the folder does not sync, if it is.
@@ -669,6 +678,9 @@ impl HostCore for BackendCore {
     fn modify(&self, f: &str, id: &str, parent: Option<&str>, name: Option<&str>, contents: Option<&str>, base: Option<&str>) -> Result<SyncItem, OdError> {
         self.0.od_modify(f, id, parent, name, contents, base)
     }
+    fn create_link(&self, f: &str, parent: &str, name: &str, target: &str) -> Result<SyncItem, OdError> {
+        self.0.od_create_link(f, parent, name, target)
+    }
     fn ignored(&self, f: &str, path: &str, dir: bool) -> Result<Option<crate::sync::ondemand::SyncIgnored>, OdError> {
         self.0.od_ignored(f, path, dir)
     }
@@ -697,6 +709,8 @@ pub(crate) struct Request {
     pub name: Option<String>,
     /// `file`, `dir` or `symlink` (create).
     pub kind: Option<String>,
+    /// A new link's target (create, `kind` `symlink`).
+    pub symlink_target: Option<String>,
     pub contents: Option<String>,
     pub base: Option<String>,
     pub on: Option<bool>,
@@ -789,8 +803,11 @@ pub(crate) struct WireItem {
     pub exec: bool,
     pub symlink_target: Option<String>,
     /// What the user may do with it: `read`, `write` (a file's content; a folder's new items), `rename`, `reparent`,
-    /// `delete`.
+    /// `delete`, `trash` (the Finder may move it to the Trash: a full folder's item in the hub).
     pub caps: Vec<&'static str>,
+    /// An item of a full folder in the Mac's hub: its content is a copy of the file at the folder's place, so the
+    /// system lets go of its copy when that file changes, and keeps none on this Mac on request ([`hub`]).
+    pub full: bool,
 }
 
 fn kind_name(k: SyncItemKind) -> &'static str {
@@ -845,6 +862,7 @@ pub(crate) fn wire_item(i: &SyncItem, writable: bool, pinned_above: bool) -> Wir
         exec: i.exec,
         symlink_target: i.symlink_target.clone(),
         caps: caps_of(i, writable),
+        full: false,
     }
 }
 
@@ -898,6 +916,13 @@ pub(crate) struct Host {
     pub(crate) hub_state: Option<PathBuf>,
     /// The hub's anchors, opened at first use.
     pub(crate) hub_anchors: Mutex<Option<hub::AnchorStore>>,
+    /// The hub's full folders, as its top level last said ([`Self::hub_tops`]).
+    pub(crate) full: Mutex<HashMap<String, hub::FullFolder>>,
+    /// How many top items of full folders were deleted from the Finder, from a number new each run: each is a new top
+    /// level ([`Self::hub_hash`]).
+    pub(crate) top_gen: AtomicU64,
+    /// Where a full folder's items deleted from the Finder go: a Trash folder (tests, QA), else (`None`) the system's.
+    pub(crate) trash_dir: Option<PathBuf>,
     /// Folders whose feed a save by replace held past its window, and when the hold let through ends: the hub reads
     /// them once anyway (then they are held again while a hold lasts), never for a hold that started since.
     pub(crate) pass_hold: Mutex<HashMap<String, Instant>>,
@@ -920,10 +945,29 @@ pub(crate) struct Host {
     pub(crate) write_cap: Duration,
     /// Since when each folder's feed signal has waited for a save by replace.
     held_since: Mutex<HashMap<String, Instant>>,
+    /// The hub's signals: how many moves were signalled, the last of them the system read the hub's changes to the end
+    /// after, and when the next signal is due while the system has not ([`Self::watch_once`]).
+    pub(crate) hub_signal: Mutex<HubSignal>,
+    /// The hub is signalled again this long after a signal the system did not answer, twice as long each time after
+    /// that, up to [`Self::resignal_max`] ([`RESIGNAL_FIRST`], [`RESIGNAL_MAX`]; shorter in tests).
+    pub(crate) resignal_first: Duration,
+    pub(crate) resignal_max: Duration,
     /// [`REQUEST_WAIT`], [`SEND_WAIT`], [`MAX_CONNECTIONS`] (shorter in tests).
     pub(crate) request_wait: Duration,
     pub(crate) send_wait: Duration,
     pub(crate) max_connections: usize,
+}
+
+/// The hub's signals to the system ([`Host::watch_once`], [`Host::hub_changes`]).
+#[derive(Debug, Default)]
+pub(crate) struct HubSignal {
+    /// Moves signalled so far.
+    pub moves: u64,
+    /// The moves the system has seen all of: it read the hub's changes to the end after the last of them was signalled.
+    pub caught: u64,
+    /// When the system is signalled again if it has not by then, and the wait after that one.
+    pub due: Option<Instant>,
+    pub wait: Duration,
 }
 
 /// A report of the system's set of items on disk, coming in parts.
@@ -990,6 +1034,14 @@ impl Host {
             hub: false,
             hub_state: None,
             hub_anchors: Mutex::new(None),
+            full: Mutex::new(HashMap::new()),
+            // Seeded anew each run: a token handed out before a restart never reads as this run's top level, so a top
+            // item deleted then (its folder still to come back) is listed again.
+            top_gen: AtomicU64::new({
+                let t = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
+                t ^ (u64::from(std::process::id()) << 32)
+            }),
+            trash_dir: None,
             pass_hold: Mutex::new(HashMap::new()),
             letting_go: Mutex::new(HashMap::new()),
             #[cfg(test)]
@@ -1001,6 +1053,9 @@ impl Host {
             keepalive: KEEPALIVE,
             replace_cap: seedwell_sync::ondemand::REPLACE_WINDOW,
             write_cap: seedwell_sync::ondemand::WRITE_HOLD_MAX,
+            hub_signal: Mutex::new(HubSignal::default()),
+            resignal_first: RESIGNAL_FIRST,
+            resignal_max: RESIGNAL_MAX,
             request_wait: REQUEST_WAIT,
             send_wait: SEND_WAIT,
             max_connections: MAX_CONNECTIONS,
@@ -1055,9 +1110,15 @@ impl Host {
         lock(&self.materializing).remove(&(f.to_string(), id.to_string())).is_some_and(|t| t.elapsed() < MATERIALIZE_TTL)
     }
 
-    /// The folder's role (looked up again when it is not known yet: a folder made on demand a moment ago).
+    /// The folder's role (looked up again when it is not known yet: a folder made on demand a moment ago). The hub's
+    /// full folders count too (as its top level last said); any other folder is none this server serves.
     fn writable(&self, f: &str) -> Result<bool, HostError> {
         if let Some(w) = lock(&self.folders).iter().find(|x| x.id == f).map(|x| x.writable) {
+            return Ok(w);
+        }
+        if self.hub
+            && let Some(w) = lock(&self.full).get(f).map(|x| x.writable)
+        {
             return Ok(w);
         }
         let now = self.core.folders().unwrap_or_default();
@@ -1273,6 +1334,13 @@ impl Host {
         }
         let f = r.folder.as_str();
         let item = || r.item.as_deref().ok_or_else(|| HostError::new(ErrKind::BadRequest, "The request names no item."));
+        // Only a folder this server serves (an on-demand folder; in the hub, a full one too): nothing is read or
+        // changed in any other (a full folder a host still asks of after a switch is not its to change). An op this
+        // server does not know is a bad request whatever the folder.
+        const OF_A_FOLDER: [&str; 11] = ["item", "children", "changes", "anchor", "fetch", "cancel", "create", "modify", "delete", "pin", "materialized"];
+        if OF_A_FOLDER.contains(&r.op.as_str()) {
+            self.writable(f)?;
+        }
         match r.op.as_str() {
             "hello" => Ok(json!({ "app": format!("Seedwell {}", env!("CARGO_PKG_VERSION")) })),
             "item" => {
@@ -1375,6 +1443,11 @@ impl Host {
         let dir = match r.kind.as_deref() {
             Some("dir") => true,
             Some("file") | None => false,
+            // A full folder syncs links: made at its place (the hub; the system says where it points).
+            Some("symlink") if self.hub && self.is_full(f) && r.symlink_target.as_deref().is_some_and(|t| !t.is_empty()) => {
+                let i = self.core.create_link(f, parent, name, r.symlink_target.as_deref().unwrap_or_default())?;
+                return Ok(json!({ "item": self.wire(f, &i)? }));
+            }
             Some(_) => return Err(HostError::new(ErrKind::Excluded, "Links are not synced in an on-demand folder; it stays on this Mac only.")),
         };
         let upload = if dir {
@@ -1410,6 +1483,38 @@ impl Host {
             let i = self.item_or_gone(f, id)?;
             return Ok(json!({ "item": self.wire(f, &i)?, "fetch_content": false, "conflict_copy": Value::Null }));
         }
+        // A full folder: the rename first, then the content. A rename onto a name it does not sync is made at its place
+        // all the same, and content that came with it is written there too (nothing the system sent is lost); only then
+        // does the system let go of its copy (the item left the hub's view, the file stays at the place). Content alone
+        // that the folder refuses (a name it no longer syncs) is excluded: the system keeps its copy.
+        if self.hub && self.is_full(f) {
+            let mut upload = r.contents.as_deref().map(|c| self.upload(c)).transpose()?;
+            if r.parent.is_some() || r.name.is_some() {
+                let before = self.item_or_gone(f, id)?;
+                match self.core.modify(f, id, r.parent.as_deref(), r.name.as_deref(), None, None) {
+                    Ok(_) => {}
+                    Err(e) if e.kind == OdKind::Ignored => {
+                        if let Some(u) = upload.as_mut() {
+                            let dir = match r.parent.as_deref() {
+                                Some(p) if p != seedwell_sync::ondemand::ROOT_ID => self.item_or_gone(f, p)?.path,
+                                Some(_) => String::new(),
+                                None => before.path.rsplit_once('/').map_or(String::new(), |(d, _)| d.to_string()),
+                            };
+                            let name = r.name.clone().unwrap_or(before.name);
+                            self.full_write(f, &if dir.is_empty() { name } else { format!("{dir}/{name}") }, u)?;
+                        }
+                        eprintln!("seedwell: file provider: {e}");
+                        return Ok(json!({ "item": Value::Null, "fetch_content": false, "conflict_copy": Value::Null }));
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            let got = match &upload {
+                Some(u) => self.core.modify(f, id, None, None, Some(&Self::via(u)), r.base.as_deref())?,
+                None => self.item_or_gone(f, id)?,
+            };
+            return self.modified(f, id, got);
+        }
         if r.parent.is_some() || r.name.is_some() {
             match self.rename_aside(f, id, r)? {
                 Aside::Synced | Aside::OnDisk => {}
@@ -1428,6 +1533,12 @@ impl Host {
         }
         let upload = r.contents.as_deref().map(|c| self.upload(c)).transpose()?;
         let got = self.core.modify(f, id, r.parent.as_deref(), r.name.as_deref(), upload.as_ref().map(Self::via).as_deref(), r.base.as_deref())?;
+        self.modified(f, id, got)
+    }
+
+    /// The answer to a modify of `id` that left `got`: the item, or (another item: the content had moved on) a
+    /// conflict copy.
+    fn modified(&self, f: &str, id: &str, got: SyncItem) -> Result<Value, HostError> {
         if got.id == id {
             return Ok(json!({ "item": self.wire(f, &got)?, "fetch_content": false, "conflict_copy": Value::Null }));
         }
@@ -1614,7 +1725,8 @@ impl Host {
     }
 
     /// One look at the folders: the domains when the set or a name changed, a signal for each folder whose change
-    /// feed moved (every folder on the first look, so the system catches up after a start). Nothing while folder
+    /// feed moved (every folder on the first look, so the system catches up after a start; the hub's again while the
+    /// system has not read its changes since, [`Self::signal_hub`]). Nothing while folder
     /// sync is not running (a start, a port change: its list is not the folders' then), and a folder being let go of
     /// is left out until that is over. (The host only adds and renames from this list; a domain goes only when the
     /// core lets go of its folder.)
@@ -1659,8 +1771,10 @@ impl Host {
                 *told = Some(entry);
             }
         }
-        // (The hub's own entries are kept: its report in parts, the top level's state.)
-        let keep = |id: &String| folders.iter().any(|f| &f.id == id) || (self.hub && id == hub::HUB_ID);
+        // (The hub's own entries are kept: its report in parts, the top level's state, its full folders' anchors and
+        // folder versions.)
+        let in_hub = |id: &String| tops.as_ref().is_some_and(|t| t.iter().any(|t| &t.folder == id));
+        let keep = |id: &String| folders.iter().any(|f| &f.id == id) || (self.hub && (id == hub::HUB_ID || in_hub(id)));
         anchors.retain(|id, _| keep(id));
         lock(&self.materialized).retain(|id, _| keep(id));
         lock(&self.reports).retain(|id, _| keep(id));
@@ -1671,8 +1785,14 @@ impl Host {
         // switched or let go of), as one signal.
         let mut hub_moved = false;
         if let Some(t) = &tops {
-            let h = hub::tops_hash(t);
+            let h = self.hub_hash(t);
             hub_moved = anchors.insert(hub::HUB_ID.to_string(), h) != Some(h);
+            // A full folder's feed moved (a change at its place, recorded by its scan, or one made through the hub): the
+            // hub's one signal, as for an on-demand folder's.
+            for t in t.iter().filter(|t| !t.on_demand) {
+                let Ok(a) = self.core.anchor(&t.folder) else { continue };
+                hub_moved |= anchors.insert(t.folder.clone(), a) != Some(a);
+            }
         }
         for f in &folders {
             // A delete a moment ago may turn out to be a save by replace: the system hears of it once that is settled
@@ -1702,9 +1822,31 @@ impl Host {
                 }
             }
         }
-        if hub_moved {
-            listener.feed_moved(hub::HUB_ID.to_string());
+        if tops.is_some() {
+            self.signal_hub(listener, hub_moved);
         }
+    }
+
+    /// The hub's signal: once for a move (`moved`), and again while the system has not read the changes to the end
+    /// since the last one ([`Self::hub_changes`]): a signal is lost when fileproviderd starts again (as it does when
+    /// the app is updated) or has not loaded the domain yet, and nothing would ask again until the next move. Sent
+    /// again after [`Self::resignal_first`], each wait twice the last, up to [`Self::resignal_max`]: a domain the
+    /// system never reads (switched off in System Settings) costs a signal every few minutes, never one every look.
+    fn signal_hub(&self, listener: &dyn SyncHostListener, moved: bool) {
+        let now = Instant::now();
+        {
+            let mut s = lock(&self.hub_signal);
+            if moved {
+                s.moves += 1;
+                s.wait = self.resignal_first;
+            } else if s.caught < s.moves && s.due.is_some_and(|d| now >= d) {
+                s.wait = (s.wait * 2).min(self.resignal_max);
+            } else {
+                return;
+            }
+            s.due = Some(now + s.wait);
+        }
+        listener.feed_moved(hub::HUB_ID.to_string());
     }
 }
 
@@ -2155,7 +2297,7 @@ impl Core {
     /// Serves the File Provider extension of on-demand folders (SPEC §7G.11) at `<dir>/fp`, `dir` being the app group's
     /// container, and tells `listener` which domains there should be and when a domain's change feed moved. `mode`:
     /// the host says how it shows the folders. `Hub` (the Mac): one domain, `sync_host_hub_domain`, listing every
-    /// synced folder (on-demand ones as folders, full ones as links to their place), its feed one signal; `Folders`:
+    /// synced folder as a folder (a full one's content at its place), its feed one signal; `Folders`:
     /// a domain per on-demand folder. Requests for a folder's own domain (one left from before the hub, until the host's
     /// migration removes it) are served in either mode. Only the user's own app runs it: an isolated run (tests, QA)
     /// is refused, so it never registers a domain nor takes the socket. Starting again replaces the server. Returns
@@ -2172,6 +2314,7 @@ impl Core {
             let mut host = Host::new(core, Path::new(&dir));
             host.hub = mode == hub::SyncHostMode::Hub;
             host.hub_state = Some(self.dir.clone());
+            host.trash_dir = crate::held::trash_dir_of(&*self.backend);
             let s = Server::start_host(host, Path::new(&dir), listener)
                 .map_err(|e| CoreError::Failed { message: format!("The Finder's on-demand folders could not start: {e}.") })?;
             let path = s.socket().display().to_string();
@@ -2228,11 +2371,10 @@ impl Core {
         hub::DOMAIN_FALLBACK_NAME.into()
     }
 
-    /// The hub's item for folder `id`: the folder an on-demand folder is, or the link a full folder is (the folder's
-    /// configuration says which). For the host's calls on it (`waitForChanges(below:)`, its place in the Finder). Cheap:
-    /// it reads the configuration in memory.
+    /// The hub's item for folder `id`, on demand or full: its top folder. For the host's calls on it
+    /// (`waitForChanges(below:)`, its place in the Finder). Cheap: nothing is read.
     pub fn sync_host_hub_item(&self, id: String) -> String {
-        hub::top_id(&id, self.backend.sync().configured(&id).flatten().unwrap_or(false))
+        hub::top_id(&id)
     }
 
     /// The hub lets go of on-demand folder `id` (the host asked by `remove_domain`, after the system handed over its
