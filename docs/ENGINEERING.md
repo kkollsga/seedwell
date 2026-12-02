@@ -88,6 +88,8 @@ imitates them, so a test fails here first:
     is not unique.
   The second pass takes seconds; keep it so (list the tight bounds, not every test that measures time). Run it alone:
   `taskpolicy -c utility cargo nextest run -p <crate> -E "<the line>"`.
+  The Swift suites with such bounds get the same second pass: their names are in `swift_timing` in `tools/check.sh`
+  (a `swift test --filter` pattern); a new one joins there.
 - **No test assumes the Mac.** `tools/test-portability.py` reads the tests of the affected crates for what failed on
   Windows CI before: a `~/…` path the core made (Windows writes it in full), "This Mac", "Finder" or "Trash" in an
   expected text (`computer!()`, `file_manager!()`, `trash!()`), a path joined with `/` and compared as text

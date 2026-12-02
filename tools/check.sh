@@ -184,6 +184,14 @@ if [ "$CHECK_APP" = 1 ]; then
   # blocks a pool thread while it waits for an actor hangs here, not only on CI (the 0.1.18 run that hung for 60 min).
   LIBDISPATCH_COOPERATIVE_POOL_STRICT=1 SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk swift test --package-path app -q \
     -Xswiftc -plugin-path -Xswiftc /Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/testing
+  # The Swift suites with wall-clock bounds again at utility priority, as the Rust timing tests below: a bound that
+  # holds only on a quiet Mac fails here, not on CI (the latency probe's test failed CI's 0.1.24 run that way).
+  swift_timing='LatencyProbeTests|HangWatchdogTests'
+  t0=$(date +%s)
+  taskpolicy -c utility env LIBDISPATCH_COOPERATIVE_POOL_STRICT=1 SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk \
+    swift test --package-path app -q --filter "$swift_timing" \
+    -Xswiftc -plugin-path -Xswiftc /Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/testing
+  echo "check: the Swift timing suites pass at utility priority, as on CI's Mac ($(( $(date +%s) - t0 )) s)"
 fi
 # CI builds the app with Xcode's Swift, which is stricter than the Command Line Tools' in places (it refused a
 # closure that used a name declared after it). Compile the app with it too when Xcode is installed and its licence

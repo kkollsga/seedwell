@@ -20,11 +20,15 @@ struct LatencyProbeTests {
         try await Task.sleep(for: .milliseconds(800))
         probe.stop()
         let r = probe.report()
-        let raw = r.beats.map(\.ms).max() ?? 0
+        // The beat that waited longest was posted before the capture began, so it waited through all of it. Its own
+        // time and the worst own time are compared within one beat each: across beats, a late machine delays each by
+        // a different amount (CI's runner: the longest beat 529 ms, the worst own 283 ms, both right).
+        let longest = try #require(r.beats.max { $0.ms < $1.ms })
+        let raw = longest.ms
         let own = r.worst?.ownMs ?? 0
         #expect(raw >= 400, "a beat waited through both: \(raw) ms")
         #expect(own >= 140, "the app's own 150 ms counts: \(own) ms")
-        #expect(own <= raw - 250, "the capture's 300 ms is excused: own \(own) of \(raw) ms")
+        #expect(longest.ms - longest.ownMs >= 250, "the capture's 300 ms is excused: own \(longest.ownMs) of \(raw) ms")
         #expect(r.over(100) > 0 && r.excusedBeats > 0)
         #expect((r.calls["slow"]?.max() ?? 0) >= 30, "a slow core read shows: \(r.calls)")
         #expect(r.lines.contains { $0.hasPrefix("latency-json: {") })
