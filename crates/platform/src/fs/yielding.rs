@@ -125,6 +125,32 @@ fn note_unlocked() {
     UNLOCKED.with(|n| n.set(n.get() + 1));
 }
 
+/// Giving-way reads open now and opened so far, in this process (Windows), for a test to tell whether a
+/// refusal another open met may have been one of them.
+#[cfg(windows)]
+static HANDLES: (std::sync::atomic::AtomicUsize, std::sync::atomic::AtomicU64) =
+    (std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicU64::new(0));
+
+/// A giving-way read opened the file (counted a moment after the system opened it: a test looks again a moment after a
+/// refusal).
+#[cfg(windows)]
+fn handle_opened() {
+    HANDLES.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    HANDLES.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// That read.s handle is closed (counted after the system closed it).
+#[cfg(windows)]
+fn handle_closed() {
+    HANDLES.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// **Tests:** giving-way reads open now and opened so far, in this process (Windows).
+#[cfg(all(test, windows))]
+pub(super) fn test_handles() -> (usize, u64) {
+    (HANDLES.0.load(std::sync::atomic::Ordering::SeqCst), HANDLES.1.load(std::sync::atomic::Ordering::SeqCst))
+}
+
 /// **Tests:** how many [`open_yielding`] opens made on this thread held the file without an oplock for a while (Windows;
 /// nothing locks a file elsewhere). On NTFS none should, unless another handle writes the file meanwhile.
 #[cfg(all(test, windows))]
@@ -233,6 +259,7 @@ mod win {
         let broken = unsafe { GetOverlappedResult(f.as_raw_handle(), shared.request.get(), &mut n, 0) } != 0;
         if broken {
             drop(file.take());
+            super::handle_closed();
         }
     }
 
@@ -260,33 +287,37 @@ mod win {
             };
             let opts = |flags: u32| std::fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_OVERLAPPED | flags).open(path);
             let cannot_break = |e: &io::Error| e.raw_os_error() == Some(ERROR_CANNOT_BREAK_OPLOCK as i32);
-            let file = match opts(OPEN_REQUIRING_OPLOCK) {
-                Ok(f) => f,
-                // Another program holds an oplock that this open would break (one that caches writes or handles). It
-                // is broken by an open that reads no data, so it stands in no one's way (sharing counts only data and
-                // delete access); that open waits until the program let the oplock go. Then the open is made again.
-                Err(e) if cannot_break(&e) => {
-                    drop(std::fs::OpenOptions::new().access_mode(READ_CONTROL).open(path)?);
-                    match opts(OPEN_REQUIRING_OPLOCK) {
-                        Ok(f) => f,
-                        Err(e) if cannot_break(&e) => {
-                            return Err(io::Error::new(io::ErrorKind::ResourceBusy, format!("{}: {e}", path.display())));
+            let open = || -> io::Result<File> {
+                Ok(match opts(OPEN_REQUIRING_OPLOCK) {
+                    Ok(f) => f,
+                    // Another program holds an oplock that this open would break (one that caches writes or handles). It
+                    // is broken by an open that reads no data, so it stands in no one's way (sharing counts only data and
+                    // delete access); that open waits until the program let the oplock go. Then the open is made again.
+                    Err(e) if cannot_break(&e) => {
+                        drop(std::fs::OpenOptions::new().access_mode(READ_CONTROL).open(path)?);
+                        match opts(OPEN_REQUIRING_OPLOCK) {
+                            Ok(f) => f,
+                            Err(e) if cannot_break(&e) => {
+                                return Err(io::Error::new(io::ErrorKind::ResourceBusy, format!("{}: {e}", path.display())));
+                            }
+                            Err(e) => return Err(e),
                         }
-                        Err(e) => return Err(e),
                     }
-                }
-                // Held now by a program that shares less than this read needs: busy, read it later. Never opened again
-                // without the flag (as before, Windows CI's `a_writer_is_never_refused_while_copying`): that open
-                // succeeds the moment the program closes, and the program's next open, landing before the oplock below
-                // was granted, met a plain read handle and was refused.
-                Err(e) if super::super::is_not_found(&e) || super::super::is_in_use(&e) => return Err(e),
-                // A file system that knows no such flag: opened as anyone opens it, its oplock asked for after.
-                Err(_) => {
-                    let f = opts(0)?;
-                    super::note_unlocked();
-                    f
-                }
+                    // Held now by a program that shares less than this read needs: busy, read it later. Never opened again
+                    // without the flag (as before, Windows CI's `a_writer_is_never_refused_while_copying`): that open
+                    // succeeds the moment the program closes, and the program's next open, landing before the oplock below
+                    // was granted, met a plain read handle and was refused.
+                    Err(e) if super::super::is_not_found(&e) || super::super::is_in_use(&e) => return Err(e),
+                    // A file system that knows no such flag: opened as anyone opens it, its oplock asked for after.
+                    Err(_) => {
+                        let f = opts(0)?;
+                        super::note_unlocked();
+                        f
+                    }
+                })
             };
+            let file = open()?;
+            super::handle_opened();
             let h = file.as_raw_handle();
             // SAFETY: `h` is open; `ask` is copied at the call (a buffered FSCTL); `reply` and `request` live in the box
             // until the request completes (the callback, or `drop`'s close and wait).
@@ -397,6 +428,7 @@ mod win {
             let mut free = true;
             if let Some(f) = file {
                 drop(f);
+                super::handle_closed();
                 // An oplock still held: closed with it, never cancelled first (an open landing between the cancel and
                 // the close met a plain read handle and was refused). The close breaks it to none and completes the
                 // request (IRP_MJ_CLEANUP), which sets `broken`; the box may go only once the system wrote to it.

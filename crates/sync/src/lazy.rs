@@ -218,6 +218,11 @@ pub struct Streams {
     /// Taken by the pull round running now to place ([`Self::prepared`], a build with no chunk left), until that round
     /// has committed (or failed): its bytes are all here, its record says so only from that commit.
     pub(crate) placing: std::collections::HashSet<String>,
+    /// What that round took out to place them and has not placed yet, by path, its temp file's stamp as the round left
+    /// it: put back by [`Self::placed`] for each it did not place after all (a rename refused, as Windows refuses one while another
+    /// program has the file open; a record not committed), so the file stays finished and the next round places it
+    /// without fetching it again.
+    pub(crate) taken: HashMap<String, Taken>,
     /// **Tests:** the round that takes a finished download to place pauses this long first, the core held (a slow disk
     /// under load: the bytes are here, and the round has yet to rename and commit them).
     pub test_place_pause: std::time::Duration,
@@ -246,6 +251,44 @@ pub struct Streams {
     /// Builds whose local part is done so far ([`Report::prepared`]): a batch getting through its files' local parts
     /// (a virus scanner reading each, seconds for hundreds) gets further before it asks any device.
     pub(crate) local_steps: u64,
+}
+
+/// A finished download a round took out of the jobs' state to place ([`Streams::taken`]).
+pub(crate) enum Taken {
+    /// A build with no chunk left ([`Streams::chunks`]).
+    Chunks(Chunks),
+    /// A stream that ended whole ([`Streams::prepared`]).
+    Stream(Prepared),
+}
+
+impl Streams {
+    /// A round took the finished download of `path` out to place it ([`Self::placing`]): put back as it is if the round
+    /// does not place it ([`Self::placed`]).
+    pub(crate) fn take_to_place(&mut self, path: &str, taken: Taken) {
+        self.placing.insert(path.to_string());
+        self.taken.insert(path.to_string(), taken);
+    }
+
+    /// The round that took `path` to place changed its temp file (its length, its time) and left it as `m` says: the
+    /// download put back if the placing fails is that file.
+    pub(crate) fn retake(&mut self, path: &str, m: &Meta) {
+        match self.taken.get_mut(path) {
+            Some(Taken::Chunks(c)) => c.tmp = stamp_meta(m),
+            Some(Taken::Stream(p)) => p.tmp = (m.inode, m.mtime_ns),
+            None => {}
+        }
+    }
+
+    /// The round that took `path` to place renamed and recorded it: nothing of it is put back.
+    pub(crate) fn placed_one(&mut self, path: &str) {
+        self.taken.remove(path);
+    }
+
+    /// The round that took `path` to place found its temp file not as the download left it (changed or gone): nothing of
+    /// it is put back.
+    pub(crate) fn not_taken(&mut self, path: &str) {
+        self.taken.remove(path);
+    }
 }
 
 /// What a running job says as it goes ([`run_jobs`]); the app's lanes hand it to the folder's jobs' state
@@ -937,8 +980,20 @@ impl Streams {
     /// The round that took [`Self::placing`] to place is over: those it placed (their version not wanted any more, as
     /// `wanted` says now) no longer count as here ([`Self::here_total`]), in time with the bytes needed, which they left
     /// too. Costs what the round placed, not every download here ([`Self::keep_here`] still runs when a pull settles).
+    /// A download it took and did not place ([`Self::taken`], never [`Self::placed_one`]) is put back as the round left
+    /// it: finished, for the next round to place.
     pub(crate) fn placed(&mut self, wanted: impl Fn(&str, &Version) -> bool) {
         for p in std::mem::take(&mut self.placing) {
+            // Not placed after all (a step that failed leaves the need as it was: the core is held for the round).
+            match self.taken.remove(&p) {
+                Some(Taken::Chunks(c)) => {
+                    self.chunks.entry(p.clone()).or_insert(c);
+                }
+                Some(Taken::Stream(pr)) => {
+                    self.prepared.entry(p.clone()).or_insert(pr);
+                }
+                None => {}
+            }
             if self.here.get(&p).is_some_and(|(v, _)| !wanted(&p, v)) {
                 self.forget_here(&p);
             }

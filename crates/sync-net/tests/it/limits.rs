@@ -253,3 +253,64 @@ async fn a_stream_that_starts_again_counts_none_of_what_it_threw_away() {
     }
     shut(a, b).await;
 }
+
+/// The failure: the receiver's own writes reach its folder's watcher (a download's temp file grows by each piece;
+/// Windows' watcher reports every write) and each starts a scan, so the folder says Scanning for a moment, again and
+/// again, while nothing here changed. Every status that sees it starts the time left over (none for the next five
+/// seconds of arrivals), so over a slow link no time left was shown at all (Windows CI: none in 49 s of a 64 MiB
+/// stream). Each scan step is made slow here (as on a loaded runner, where a status sees the scan) and the folder's
+/// state is looked at every few milliseconds while the file comes, until it is placed (the scan its placing starts is
+/// a real one): it never says Scanning.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_downloads_own_writes_start_no_scan() {
+    // Four pieces of 8 MiB over 4 MiB/s: three written after the first, two seconds apart.
+    const LEN: usize = 32 << 20;
+    let temp = tempfile::tempdir().unwrap();
+    let a = crate::chat::start_at(&temp.path().join("a"), "Alpha", |_| {}).await;
+    let b = crate::chat::start_at(&temp.path().join("b"), "Beta", |_| {}).await;
+    b.test_limit_lan(true);
+    b.set_settings(seedwell_sync_net::config::Settings { down_kib: 4096, ..b.settings() }).unwrap();
+    let (fa, fb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    std::fs::write(fa.path().join("film.bin"), noise(LEN, 5)).unwrap();
+    // Listed first: streamed to B piece by piece, each written to its temp file in the folder as it comes.
+    let st = a.add_folder_with(fa.path().to_path_buf(), true).await.unwrap();
+    let id: FolderId = st.id.parse().unwrap();
+    let link = a.create_invite(&id, Role::ReadWrite, 1, 1).unwrap().link;
+    let to = fb.path().join("Shared");
+    b.join_folder(&link, to.clone()).await.unwrap();
+    b.add_address(&id, SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), a.port())).unwrap();
+    b.test_scan_hold(Duration::from_millis(300));
+
+    let state = || b.snapshot().folders.into_iter().find(|f| f.id == st.id).map(|f| f.state);
+    let streamed = to.join(seedwell_sync::pull::stream_temp_path("film.bin"));
+    let placed = to.join("film.bin");
+    let end = Instant::now() + Duration::from_secs(120);
+    // From its first piece written here, once the folder's watcher runs (its start's own scan, which catches up with
+    // what changed before it watched, is over).
+    while !(std::fs::metadata(&streamed).is_ok_and(|m| m.len() > 0) && b.test_watching(&id) && state() != Some(FolderState::Scanning)) {
+        assert!(Instant::now() < end, "no piece came, or the watcher did not start, in 120 s");
+        assert!(!placed.exists(), "placed before its first piece was seen");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let start = Instant::now();
+    // When each scan was first seen (seconds after the first piece).
+    let mut scans: Vec<f64> = Vec::new();
+    let mut was = false;
+    loop {
+        assert!(Instant::now() < end, "not placed in 120 s");
+        let scanning = state() == Some(FolderState::Scanning);
+        // (Looked at after the state: a scan seen while the file is not placed yet was not its placing's.)
+        if placed.exists() {
+            break;
+        }
+        if scanning && !was {
+            scans.push(start.elapsed().as_secs_f64());
+        }
+        was = scanning;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let came = start.elapsed().as_secs_f64();
+    assert!(came >= 2.0, "the rest came in {came:.1} s, too soon for the pieces after the first to be looked at");
+    assert!(scans.is_empty(), "the folder said Scanning while only its download wrote (at these seconds after its first piece, {came:.1} s in all): {scans:?}");
+    shut(a, b).await;
+}

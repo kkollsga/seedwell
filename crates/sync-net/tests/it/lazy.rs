@@ -249,11 +249,13 @@ async fn a_download_waiting_for_its_record_is_coming_until_it_is_recorded() {
     let film = noise(3_000_000, 8);
     for maker_leaves in [false, true] {
         let (a, b, _fa, _fb, id) = owner_and_member(&[("Film.mkv", film.clone())], false).await;
-        // The sessions are up, and a second with no byte further is a stall.
-        b.h.test_fetch_times(Duration::ZERO, Duration::from_secs(1));
-        // The round that places it comes 3 s after the download's end, and takes 3 s more before it renames and commits.
-        b.h.test_place_wait(Duration::from_secs(3));
-        let end = Instant::now() + Duration::from_secs(60);
+        // The sessions are up, and 4 s with no byte further is a stall (above a busy runner's pauses in serving, which a
+        // stall of a second met on Windows CI).
+        b.h.test_fetch_times(Duration::ZERO, Duration::from_secs(4));
+        // The round that places it comes 5 s after the download's end, and takes 5 s more before it renames and commits:
+        // longer than a stall each.
+        b.h.test_place_wait(Duration::from_secs(5));
+        let end = Instant::now() + Duration::from_secs(90);
         let (mut whole, mut left) = (0, false);
         loop {
             assert!(Instant::now() < end, "never here (the maker left: {maker_leaves})");
@@ -293,11 +295,12 @@ async fn a_download_whose_job_has_not_ended_yet_is_coming() {
     let film = noise(3_000_000, 9);
     for maker_leaves in [false, true] {
         let (a, b, _fa, _fb, id) = owner_and_member(&[("Film.mkv", film.clone())], false).await;
-        // The sessions are up, and a second with no byte further is a stall.
-        b.h.test_fetch_times(Duration::ZERO, Duration::from_secs(1));
-        // The job's end comes 3 s after its last byte.
-        b.h.test_job_hold(Duration::from_secs(3));
-        let end = Instant::now() + Duration::from_secs(60);
+        // The sessions are up, and 4 s with no byte further is a stall (above a busy runner's pauses in serving, which a
+        // stall of a second met on Windows CI).
+        b.h.test_fetch_times(Duration::ZERO, Duration::from_secs(4));
+        // The job's end comes 8 s after its last byte: twice a stall.
+        b.h.test_job_hold(Duration::from_secs(8));
+        let end = Instant::now() + Duration::from_secs(90);
         let (mut whole, mut left) = (0, false);
         loop {
             assert!(Instant::now() < end, "never here (the maker left: {maker_leaves})");

@@ -3959,6 +3959,25 @@ $checks.ondemandfirst = {
     if (-not $slowest.ContainsKey($what) -or $slowest[$what] -lt $ms) { $slowest[$what] = $ms }
     $out
   }
+  # A QA command, timed as the app answered it: from its activation reaching the app ("second launch: qa", which
+  # hands the command to the UI thread) to the command's own line, both stamped by the app. The second launch's own
+  # start (a new process, its runtime, the hand-over) is not the app waiting: on a runner busy with a debug core
+  # hashing 1 GB it took seconds (CI, 2026-12-03: 7 s, while the app's watchdog saw no stall of 2 s). It is said with
+  # a call that was late. (The UI thread held up by a scan still shows: the command waits in its queue.)
+  $launched = @{}
+  function AppTimed([string]$what, [string]$dir, [string[]]$words) {
+    $from = (Log $dir).Count
+    $t = [Diagnostics.Stopwatch]::StartNew()
+    $out = Qa $dir $words
+    $whole = $t.ElapsedMilliseconds
+    $new = @(Log $dir | Select-Object -Skip $from)
+    $stamp = { param($line) [DateTime]::ParseExact($line.Substring(0, 23), 'yyyy-MM-dd HH:mm:ss.fff', [Globalization.CultureInfo]::InvariantCulture) }
+    $came = $new | Where-Object { $_ -like '*second launch: qa*' } | Select-Object -First 1
+    $said = $new | Where-Object { $_ -like "*qa $($words -join ' '):*" } | Select-Object -Last 1
+    $ms = if ($came -and $said) { [long]((& $stamp $said) - (& $stamp $came)).TotalMilliseconds } else { $whole }
+    if (-not $slowest.ContainsKey($what) -or $slowest[$what] -lt $ms) { $slowest[$what] = $ms; $launched[$what] = $whole }
+    $out
+  }
   function Status([string]$sock) { (& $Cli --socket $sock sync status Docs --json 2>&1) -join '' | ConvertFrom-Json }
   function OnDisk([string]$path) { @([IO.Directory]::GetFileSystemEntries($path) | ForEach-Object { [IO.Path]::GetFileName($_) } | Sort-Object) -join ',' }
   # A session with no shell has no namespace to ask.
@@ -3973,9 +3992,10 @@ $checks.ondemandfirst = {
     @($folder.Items() | ForEach-Object { [IO.Path]::GetFileName($_.Path) } | Sort-Object) -join ','
   }
   function NoStall([string]$during, [int]$limit) {
-    $late = @($slowest.GetEnumerator() | Where-Object { $_.Value -gt $limit } | ForEach-Object { "$($_.Key) $($_.Value) ms" })
+    $late = @($slowest.GetEnumerator() | Where-Object { $_.Value -gt $limit } | ForEach-Object { "$($_.Key) $($_.Value) ms$(if ($launched.ContainsKey($_.Key)) { " ($($launched[$_.Key]) ms with the second launch's start)" })" })
     if ($late.Count -gt 0) { Fail "a call waited during $during (limit $limit ms): $($late -join ', ')" }
     $slowest.Clear()
+    $launched.Clear()
   }
   try {
     WaitForSync $a
@@ -4027,7 +4047,7 @@ $checks.ondemandfirst = {
       $bulk = @($folders.folders | Where-Object { $_.name -eq 'bulk' })
       $busy = $bulk.Count -gt 0 -and $bulk[0].state -eq 'scanning'
       if ($busy) { $scanning++ }
-      Timed 'the app on A' { Qa $a @('ondemand') } | Out-Null
+      AppTimed 'the app on A' $a @('ondemand') | Out-Null
       Timed 'the shell listing the folder on A' { Shown $docs } | Out-Null
     } while (($busy -or $scanning -eq 0) -and [DateTime]::Now -lt $until)
     if ($scanning -eq 0) { Fail 'no scan was seen on A, so nothing was tested during one' }
@@ -4045,7 +4065,7 @@ $checks.ondemandfirst = {
       $reading++
       Timed 'sync status on B' { Status $sb } | Out-Null
       Timed 'sync status on A' { Status $sa } | Out-Null
-      Timed 'the app on B' { Qa $b @('ondemand') } | Out-Null
+      AppTimed 'the app on B' $b @('ondemand') | Out-Null
       Timed 'the shell listing the folder on B' { Shown $bd } | Out-Null
     } while ([DateTime]::Now -lt $until)
     if ($done.Count -eq 0) { Fail 'the first download did not end within 90 s' }

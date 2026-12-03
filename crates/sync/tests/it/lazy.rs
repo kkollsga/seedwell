@@ -42,6 +42,8 @@ struct Counted {
     looks: Arc<AtomicU64>,
     /// A crash (the disk back to what is durable) instead of the full flush this many from now (`0`: none), which fails.
     crash_at_flush: Arc<AtomicU64>,
+    /// The next rename onto each of these paths is refused, once (Windows: another program has the file open).
+    refuse_rename_to: Arc<Mutex<std::collections::HashSet<String>>>,
 }
 
 /// What a save during a copy does to its source and the copy ([`Counted::on_copy`]).
@@ -109,6 +111,9 @@ impl Fs for Counted {
         self.fs.remove_file(rel)
     }
     fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        if self.refuse_rename_to.lock().unwrap().remove(to) {
+            return Err(io::Error::new(io::ErrorKind::ResourceBusy, format!("{to}: being used by another process")));
+        }
         self.fs.rename(from, to)
     }
     fn hard_link(&self, from: &str, to: &str) -> io::Result<()> {
@@ -295,6 +300,7 @@ fn dev_in(seed: u8, key: &Key, on_demand: bool) -> Dev {
         looks: Arc::new(AtomicU64::new(0)),
         crash_at_flush: Arc::new(AtomicU64::new(0)),
         fail_writes: Arc::default(),
+        refuse_rename_to: Arc::default(),
     };
     let dk = Arc::new(DeviceKey::from_seed(&[seed; 32]));
     let cfg = FolderConfig {
@@ -1467,6 +1473,52 @@ fn a_placing_round_does_not_place_a_download_whose_need_changed() {
     assert_eq!(read_all(&b.disk.fs, "d/edited").unwrap(), newer);
     assert!(b.disk.fs.lstat("d/gone").unwrap().is_none());
     assert_eq!(b.core.need_totals().unwrap().0, 0);
+}
+
+/// The failure: a placing round takes a finished download (a build with every chunk, a stream that ended whole) out of
+/// the jobs' state to place it, and its rename is refused (Windows: another program has the file open), or its record
+/// is not committed: the download is lost to the jobs' state, the file no longer counts as finished (a fetch waiting
+/// on it sees it in no lane, waiting on the devices, and gives up), and it is fetched again on the pull's retry. It
+/// stays finished, as the round left it, and the next placing round places it without a job or a byte from the maker.
+#[test]
+fn a_finished_download_whose_rename_is_refused_stays_finished_and_is_placed_next_round() {
+    let key = Key::rw([9; 32]);
+    let name = |_: ShortId| "device".to_string();
+    for stream in [false, true] {
+        let (a, mut b, jobs) = if stream {
+            let (mut a, mut b) = (dev_in(1, &key, false), dev(2, &key));
+            a.core.set_list_first(true);
+            a.disk.fs.create_dir("d").unwrap();
+            write_all(&a.disk.fs, "d/f", &noise(300_000, 5)).unwrap();
+            a.core.scan("").unwrap();
+            assert!(a.core.store().local("d/f").unwrap().unwrap().file.info.is_unhashed());
+            send(&a, &mut b);
+            pull(&mut b, &Maker::of(&a, None));
+            b.core.request("d/f").unwrap();
+            b.core.pull(&Maker::of(&a, None), &name, 64 << 20).unwrap();
+            let jobs = b.core.take_jobs();
+            (a, b, jobs)
+        } else {
+            noted(&key, &[("d/f".to_string(), noise(300_000, 5))])
+        };
+        assert_eq!(jobs.len(), 1, "stream: {stream}");
+        let body = read_all(&a.disk.fs, "d/f").unwrap();
+        let maker = Maker::of(&a, None);
+        for job in jobs {
+            run(&mut b, &maker, job);
+        }
+        let asked = (a.disk.read.load(Ordering::SeqCst), maker.asked.lock().unwrap().len());
+        b.disk.refuse_rename_to.lock().unwrap().insert("d/f".to_string());
+        let r = b.core.place(&maker, &name, 64 << 20).unwrap();
+        assert!(r.done == 0 && r.failed.iter().any(|(p, _)| p == "d/f"), "stream: {stream}: the rename refused: {r:?}");
+        assert!(b.core.streams().lock().unwrap().finished("d/f"), "stream: {stream}: still finished after the refused rename");
+        let r = b.core.place(&maker, &name, 64 << 20).unwrap();
+        assert_eq!(r.done, 1, "stream: {stream}: placed by the next round: {r:?}");
+        assert!(b.core.take_jobs().is_empty(), "stream: {stream}: no job to fetch it again");
+        assert_eq!((a.disk.read.load(Ordering::SeqCst), maker.asked.lock().unwrap().len()), asked, "stream: {stream}: nothing read from the maker again");
+        assert_eq!(read_all(&b.disk.fs, "d/f").unwrap(), body, "stream: {stream}");
+        assert_eq!(b.core.need_totals().unwrap().0, 0, "stream: {stream}");
+    }
 }
 
 /// The failure: a job ends with its temp file gone (nothing of it to place: the next round notes it again), and the

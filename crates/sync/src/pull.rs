@@ -1447,6 +1447,11 @@ impl Puller<'_> {
             }
         }
         let placed = self.fs.lstat(&tmp)?;
+        // The temp file as this round leaves it (its time set): what is put back as finished, should the rename or the
+        // record fail (`Streams::placed`), is that file.
+        if let (Some(streams), Some(m)) = (self.streams, &placed) {
+            crate::lazy::lock(streams).retake(p, m);
+        }
         if let Some(h) = &hashed {
             // What is placed, noted first: a stop between the rename and the commit is then recognised by its bytes.
             crate::lazy::note_hashed(self.fs, h)?;
@@ -1459,6 +1464,9 @@ impl Puller<'_> {
             // Its record at once, not with the round's batch.
             self.commit(store)?;
             crate::lazy::forget_noted(self.fs, p);
+        }
+        if let Some(streams) = self.streams {
+            crate::lazy::lock(streams).placed_one(p);
         }
         Ok(())
     }
@@ -1482,17 +1490,22 @@ impl Puller<'_> {
             s.jobs.insert(p.to_string(), crate::lazy::Wanted::Stream(n.file.clone()));
             return Err(Skip::Waiting);
         };
-        s.placing.insert(p.to_string());
+        // Whole all the same if anything below fails (a look at the disk, the rename, the record): put back when the
+        // round is over, for the next round to place without streaming it again.
+        s.take_to_place(p, crate::lazy::Taken::Stream(pr.clone()));
         let pause = s.test_place_pause;
         drop(s);
         std::thread::sleep(pause);
         let left = self.fs.lstat(tmp)?;
         if !left.is_some_and(|m| m.kind == FileKind::File && m.size == want.size && (m.inode, m.mtime_ns) == pr.tmp) {
             // Not the file the stream left (changed or gone since): streamed again.
-            crate::lazy::lock(streams).jobs.insert(p.to_string(), crate::lazy::Wanted::Stream(n.file.clone()));
+            let mut s = crate::lazy::lock(streams);
+            s.not_taken(p);
+            s.jobs.insert(p.to_string(), crate::lazy::Wanted::Stream(n.file.clone()));
             return Err(Skip::Waiting);
         }
         if pr.file.info.is_unhashed() || !(self.verify)(&pr.file) {
+            crate::lazy::lock(streams).not_taken(p);
             let _ = self.fs.remove_file(tmp);
             return Err(Skip::Failed("the device that has it signed something other than what it sent".into()));
         }
@@ -1576,6 +1589,10 @@ impl Puller<'_> {
                 let stamp = meta.as_ref().filter(|m| !moved(m)).map(stamp_of);
                 self.queue(store, LocalRecord { file, sequence: 0, invalid: false, stamp, tier: Some(tier), dataless: false, want: false }, true)?;
                 report.conflicts.push(copy);
+                // (Placed as the copy: nothing of the download is put back.)
+                if let Some(streams) = self.streams {
+                    crate::lazy::lock(streams).placed_one(p);
+                }
             }
         } else {
             // A symlink: nothing to fetch; the scanner would make it anew anyway. It is kept as a
@@ -1669,31 +1686,36 @@ impl Puller<'_> {
             let ours = local.map(|l| (l.file.info.version.clone(), l.stamp));
             let mut known = None;
             if let Some(st) = s.chunks.remove(p) {
-                let now = self.fs.lstat(tmp)?;
+                let now = match self.fs.lstat(tmp) {
+                    Ok(now) => now,
+                    Err(e) => {
+                        s.chunks.insert(p.to_string(), st);
+                        return Err(e.into());
+                    }
+                };
                 // Built for this version from our record as it still is, the temp file as the job left it.
                 let as_left = st.version == want.version && st.local == ours && now.is_some_and(|m| m.kind == FileKind::File && (m.inode, m.size, m.mtime_ns) == st.tmp);
                 if as_left && st.remaining.is_empty() {
-                    s.placing.insert(p.to_string());
-                    let pause = s.test_place_pause;
                     // Handed to the drive without order by its job: durable before its rename once a full flush made
                     // since covers it. One flush covers every file finished before it, so a round of many placements
                     // makes one, not one each (a full flush or a barrier is 15 ms on a USB SSD).
-                    let flush = (st.synced > s.flushed.get(&st.volume).copied().unwrap_or(0)).then_some(s.synced);
+                    let (synced, volume) = (st.synced, st.volume);
+                    let flush = (synced > s.flushed.get(&volume).copied().unwrap_or(0)).then_some(s.synced);
+                    // Whole all the same if anything below fails (the flush, the rename, the record): put back when
+                    // the round is over, for the next round to place without a job.
+                    s.take_to_place(p, crate::lazy::Taken::Chunks(st));
+                    let pause = s.test_place_pause;
                     drop(s);
                     std::thread::sleep(pause);
                     if let Some(upto) = flush {
                         // (On its own drive: a folder can hold another disk mounted below it.)
-                        if let Err(e) = self.fs.full_flush(tmp) {
-                            // Whole all the same: the next round tries again, without a job.
-                            crate::lazy::lock(streams).chunks.insert(p.to_string(), st);
-                            return Err(e.into());
-                        }
+                        self.fs.full_flush(tmp)?;
                         let mut s = crate::lazy::lock(streams);
-                        let done = s.flushed.entry(st.volume).or_default();
+                        let done = s.flushed.entry(volume).or_default();
                         *done = (*done).max(upto);
                     }
                     let fh = self.fs.open_rw(tmp)?;
-                    return self.finish_build(fh, tmp, local, want, st.synced > 0);
+                    return self.finish_build(fh, tmp, local, want, synced > 0);
                 }
                 if as_left {
                     known = Some((st.tmp, st.remaining));

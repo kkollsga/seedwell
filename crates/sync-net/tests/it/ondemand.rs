@@ -3147,13 +3147,23 @@ async fn a_program_saving_a_file_is_never_refused_while_the_core_copies_it() {
     d.h.shutdown().await;
 }
 
+/// The stall of the tests whose fetches wait on batches that come or end here: above the pauses a busy runner makes in
+/// serving a batch (a second was met on Windows CI while a batch's last files still came), so only a fetch that gives up
+/// while it should not fails them.
+const FETCH_STALL_HERE: Duration = Duration::from_secs(4);
+/// How long those tests hold each batch at its end: twice the stall, so a fetch that counts the hold as a stall gives
+/// up during it.
+const BATCH_END_HELD: Duration = Duration::from_secs(8);
+
 /// The failures of fetching many small files in batches (the hashed files' lane runs up to
 /// `seedwell_sync::lazy::BATCH_FILES` builds together, one stream of requests for all of them): a fetch of a file whose
 /// bytes are all here, in a batch that has not ended yet (its other files still coming, its last flushes slow under
 /// load), gives up with "not here yet" (its device sends nothing more of it, or went away), or the files come one
 /// job, one round trip, one end at a time. Asked as Finder asks (a short wait, again and again) for a folder of 100
-/// small files and for one file in it, with every batch's end held 3 s and a second without a byte a stall: both answer
-/// coming until they are here, and all of them come in a few batches (one job each would take 100 holds, 300 s).
+/// small files and for one file in it, with every batch's end held 8 s and 4 s without a byte a stall: both answer
+/// coming until they are here, and all of them come in a few batches (one job each would take 100 holds, 800 s).
+/// (The stall is above a busy runner's pauses in serving, which a stall of a second met on Windows CI while a batch's
+/// last files still came, and below the hold, so a give-up while a batch is ending is still caught.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_folder_of_small_files_comes_in_batches_and_each_file_of_a_batch_is_coming_until_it_is_here() {
     use seedwell_sync_net::service::FetchWait;
@@ -3172,9 +3182,9 @@ async fn a_folder_of_small_files_comes_in_batches_and_each_file_of_a_batch_is_co
         b.h.add_address(&id, addr(&a)).unwrap();
         let last = format!("docs/n{:03}.txt", n - 1);
         until(30, "B lists A's files", || b.h.od_item_at(&id, &last).ok().flatten().is_some()).await;
-        b.h.test_fetch_times(Duration::ZERO, Duration::from_secs(1));
-        b.h.test_job_hold(Duration::from_secs(3));
-        let end = Instant::now() + Duration::from_secs(60);
+        b.h.test_fetch_times(Duration::ZERO, FETCH_STALL_HERE);
+        b.h.test_job_hold(BATCH_END_HELD);
+        let end = Instant::now() + Duration::from_secs(90);
         let (mut held, mut left) = (0, false);
         let (mut folder_here, mut file_here) = (false, false);
         while !(folder_here && file_here) {
@@ -3204,7 +3214,7 @@ async fn a_folder_of_small_files_comes_in_batches_and_each_file_of_a_batch_is_co
             let at = b.h.od_cache_path(&id, &format!("docs/n{i:03}.txt")).unwrap();
             assert_eq!(read(&at), Some(body(i)), "docs/n{i:03}.txt");
         }
-        assert!(held >= 2, "asked only {held} times while a batch was ending");
+        assert!(held >= 4, "asked only {held} times while a batch was ending");
         if !left {
             a.h.shutdown().await;
         }
@@ -3216,8 +3226,9 @@ async fn a_folder_of_small_files_comes_in_batches_and_each_file_of_a_batch_is_co
 /// a batch that has every byte and is ending (its flushes slow, a virus scanner reading the new files) gets no byte for
 /// longer than the stall and gives up with "the devices that have it sent none of it", though the wait is this
 /// device's own; Explorer shows the give-up as an error. As the hosts ask (a short wait, again and again): one file's
-/// batch is held at its end 3 s, a second without a byte a stall, and a folder and a file in it asked for meanwhile,
-/// queued behind it, answer coming until they are here, never an error.
+/// batch is held at its end 8 s, 4 s without a byte a stall (above a busy runner's pauses in serving, below the hold),
+/// and a folder and a file in it asked for meanwhile, queued behind it, answer coming until they are here, never an
+/// error.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_fetch_queued_behind_a_batch_that_is_ending_is_coming_until_it_is_here() {
     use seedwell_sync_net::service::FetchWait;
@@ -3237,9 +3248,9 @@ async fn a_fetch_queued_behind_a_batch_that_is_ending_is_coming_until_it_is_here
         b.h.od_item_at(&id, "docs/n19.txt").ok().flatten().is_some() && b.h.od_item_at(&id, "first.txt").ok().flatten().is_some()
     })
     .await;
-    b.h.test_fetch_times(Duration::ZERO, Duration::from_secs(1));
-    b.h.test_job_hold(Duration::from_secs(3));
-    let end = Instant::now() + Duration::from_secs(60);
+    b.h.test_fetch_times(Duration::ZERO, FETCH_STALL_HERE);
+    b.h.test_job_hold(BATCH_END_HELD);
+    let end = Instant::now() + Duration::from_secs(120);
     // The first file's batch, alone, comes to its end and is held there.
     while b.h.test_jobs_held() == 0 {
         assert!(Instant::now() < end, "first.txt's batch never ended");
@@ -3276,8 +3287,9 @@ async fn a_fetch_queued_behind_a_batch_that_is_ending_is_coming_until_it_is_here
 /// device is judged stalled, as its own device sends nothing of it while it waits (nothing of it is asked yet), and
 /// gives up with "the devices that have it sent none of it"; Explorer shows an error for a file that was next in line.
 /// Alpha alone holds a folder of 300 small files (B's download limited: some 9 s for them), Gamma alone `q.txt` (the
-/// two cannot reach each other); a stall is a second. As the hosts ask (a short wait, again and again), `q.txt` asked
-/// for once the batch is under way answers coming until it is here, never an error.
+/// two cannot reach each other); a stall is 4 s (above a busy runner's pauses in serving). As the hosts ask (a short
+/// wait, again and again), `q.txt` asked for once the batch is under way answers coming until it is here, never an
+/// error, having waited behind the batch longer than a stall.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_file_queued_behind_a_batch_from_another_device_is_coming_until_it_is_here() {
     use seedwell_sync_net::service::FetchWait;
@@ -3311,7 +3323,7 @@ async fn a_file_queued_behind_a_batch_from_another_device_is_coming_until_it_is_
     until(60, "B lists both", || b.h.od_item_at(&id, &last).ok().flatten().is_some() && b.h.od_item_at(&id, "q.txt").ok().flatten().is_some()).await;
     b.h.test_limit_lan(true);
     b.h.set_settings(seedwell_sync_net::config::Settings { down_kib: 256, ..b.h.settings() }).unwrap();
-    b.h.test_fetch_times(Duration::ZERO, Duration::from_secs(1));
+    b.h.test_fetch_times(Duration::ZERO, FETCH_STALL_HERE);
     let end = Instant::now() + Duration::from_secs(90);
     let whole = |i: usize| b.h.od_progress(&id, &format!("batch/f{i:03}.bin")).is_ok_and(|p| p.done == p.total);
     // The batch from Alpha is under way.
@@ -3321,10 +3333,11 @@ async fn a_file_queued_behind_a_batch_from_another_device_is_coming_until_it_is_
             panic!("batch: {e}");
         }
     }
-    let (mut here, mut behind) = ([false; 2], 0);
+    let (mut here, mut behind) = ([false; 2], None::<(Instant, Instant)>);
     while here.iter().any(|h| !h) {
         assert!(Instant::now() < end, "not here in time");
         let batch_left = !(0..n).all(whole);
+        let asked_at = Instant::now();
         for (path, here) in ["q.txt", "batch"].into_iter().zip(here.iter_mut()) {
             if *here {
                 continue;
@@ -3335,11 +3348,14 @@ async fn a_file_queued_behind_a_batch_from_another_device_is_coming_until_it_is_
                 Err(e) => panic!("{path}: gave up while it waited its turn behind a batch that comes: {e}"),
             }
         }
-        behind += usize::from(batch_left && !here[0]);
+        if batch_left && !here[0] {
+            behind = Some((behind.map_or(asked_at, |(first, _)| first), Instant::now()));
+        }
     }
     assert_eq!(read(&b.h.od_cache_path(&id, "q.txt").unwrap()).as_deref(), Some(&b"held by Gamma alone"[..]));
     // (q.txt waited behind the batch for longer than a stall: the case to test.)
-    assert!(behind >= 4, "q.txt waited behind the batch only {behind} times");
+    let behind = behind.map_or(Duration::ZERO, |(first, last)| last - first);
+    assert!(behind > FETCH_STALL_HERE, "q.txt waited behind the batch only {behind:?}");
     for d in [a, b, c] {
         d.h.shutdown().await;
     }

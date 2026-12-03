@@ -68,6 +68,20 @@ fn wire(rel: &Path) -> Option<String> {
     Some(parts.join("/"))
 }
 
+/// The watcher saw the folder's own work: a path in or below its state directory or a download's temp file
+/// (`.seedwell.<name>.tmp`, a stream's too), which no scan looks at. Such an event starts no scan: each write of a
+/// download's next piece would otherwise make the folder say Scanning for a moment, and every time it says something
+/// else than Syncing its time left starts over ([`crate::eta::Eta`]: none for the next five seconds of arrivals), so
+/// over a slow link no time left was shown at all (Windows CI, where the watcher reports each write and the scan is
+/// slow enough for a status to see it).
+fn own_event(ev: &RawEvent) -> bool {
+    let rel = match ev {
+        RawEvent::Path { rel, .. } | RawEvent::Rescan { rel: Some(rel), .. } => rel,
+        _ => return false,
+    };
+    rel.components().any(|c| matches!(c, std::path::Component::Normal(n) if n.to_str().is_some_and(seedwell_sync::scan::is_ours)))
+}
+
 /// Runs until `stop` turns true.
 pub async fn run(ctx: Arc<Ctx>, f: Arc<FolderShared>, mut stop: watch::Receiver<bool>) {
     let (tx, rx) = mpsc::channel::<RawEvent>(1024);
@@ -131,6 +145,8 @@ pub async fn run(ctx: Arc<Ctx>, f: Arc<FolderShared>, mut stop: watch::Receiver<
                 }
             }
             ev = next_event(&mut events), if events.is_some() => match ev {
+                // (The folder's own writes, a download's temp file growing, start no scan: see `own_event`.)
+                Some(ev) if own_event(&ev) => {}
                 Some(ev) => agg.push(ev, ms(Instant::now())),
                 // The watcher thread ended (an error): the hourly scan still keeps the folder right.
                 None => events = None,

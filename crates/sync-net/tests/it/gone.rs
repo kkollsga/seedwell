@@ -54,7 +54,13 @@ async fn a_folder_and_a_channel_whose_other_member_stopped_say_whom_they_wait_fo
     let b = device("Bo").await;
     b.h.join_folder(&a.h.create_invite(&id, Role::ReadWrite, 1, 7).unwrap().link, dir.path().join("B")).await.unwrap();
     b.h.chat_join(&a.h.create_invite(&ch, Role::ReadWrite, 1, 7).unwrap().link).await.unwrap();
-    until(30, "Bo is in both", || folder(&a, &id).is_some_and(|f| f.connected == 1) && a.h.channel_status(&ch).is_some_and(|c| c.online == 2)).await;
+    // Connected comes before Bo's first list of Docs is in Anna's index (and her status reads that apart, showing the
+    // last read while a new one takes longer than a moment: Windows CI, "Waiting for Bo to list Docs" a moment after
+    // the connection): until it is, Anna, with no files of her own in it, rightly waits for Bo's list. It goes.
+    until(30, "Bo is in both, and Anna has Bo's list of Docs", || {
+        folder(&a, &id).is_some_and(|f| f.connected == 1 && f.waiting.is_none()) && a.h.channel_status(&ch).is_some_and(|c| c.online == 2)
+    })
+    .await;
     let f = folder(&a, &id).unwrap();
     assert_eq!((f.waiting, f.gone, f.reshare), (None, vec![], false), "connected: nothing to say");
     let at = addr(&b);

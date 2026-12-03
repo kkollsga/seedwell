@@ -202,8 +202,9 @@ impl Scanner<'_> {
     }
 }
 
-/// Temp files of the puller (`.seedwell.<name>.tmp`) and the state directory are never scanned.
-fn is_ours(name: &str) -> bool {
+/// Temp files of the puller (`.seedwell.<name>.tmp`) and the state directory are never scanned (nor anything below
+/// such a name): a change there is the folder's own work, never one to scan for.
+pub fn is_ours(name: &str) -> bool {
     name == STATE_DIR || (name.starts_with(".seedwell.") && name.ends_with(".tmp"))
 }
 

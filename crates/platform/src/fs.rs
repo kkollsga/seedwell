@@ -1168,11 +1168,18 @@ mod tests {
     /// The failure (Windows): the copy opens its source without `FILE_SHARE_WRITE`, as `CopyFileExW` does, and another
     /// program's save meanwhile fails with "being used by another process"; or the copy shares everything, and a
     /// program that saves sharing only writing (PowerShell's `Set-Content`) is refused all the same, because the copy
-    /// reads; or (Windows CI, 2026-12-03) the copy's read met the writer's open, opened again without the atomic oplock
-    /// flag the moment the writer closed, and the writer's next open, landing before the oplock was granted, met a plain
-    /// read handle. While the writer shares only writing, no read may hold the file without its oplock even for a
-    /// moment (the writer's own open is the only other handle, and it cannot be open beside ours): that is counted, so
-    /// the gap fails the test even when the writer missed it. Unix has no such locks. NTFS (the temp folder).
+    /// reads; or the copy's read opened again without the atomic oplock flag the moment the writer closed, and the
+    /// writer's next open, landing before the oplock was granted, met a plain read handle. While the writer shares only
+    /// writing, no read may hold the file without its oplock even for a moment (the writer's own open is the only other
+    /// handle, and it cannot be open beside ours): that is counted, so the gap fails the test even when the writer missed
+    /// it. Unix has no such locks. NTFS (the temp folder).
+    ///
+    /// A refusal counts only while one of this process's giving-way reads may have been open (one open when the writer
+    /// tried or a moment after its refusal, or one opened meanwhile): another program can hold the file a moment after
+    /// each save (Windows CI refused the writer 4 to 7 times in some 70 opens while not one copy had opened the file:
+    /// every one of its 20 opens met a sharing violation; most likely the virus scanner reading each save), and those are
+    /// not the copy's. The writer pauses a moment between saves, as a program does, so the copies open the file between
+    /// them; the test fails if they never do (nothing would be tested).
     #[cfg(windows)]
     #[test]
     fn a_writer_is_never_refused_while_copying() {
@@ -1187,22 +1194,32 @@ mod tests {
             let stop = std::sync::Arc::new(AtomicBool::new(false));
             let (st, f) = (stop.clone(), from.clone());
             let writer = std::thread::spawn(move || {
-                let (mut opened, mut refused) = (0, Vec::new());
+                let (mut opened, mut ours, mut others) = (0, Vec::new(), Vec::new());
                 while !st.load(Ordering::Relaxed) {
+                    let before = yielding::test_handles();
                     match std::fs::OpenOptions::new().write(true).share_mode(share).open(&f) {
                         // The same bytes again: the opens are what is tested.
                         Ok(file) => {
                             opened += 1;
                             write_all_at(&file, &[7u8; 4096], 0).unwrap();
                         }
-                        Err(e) => refused.push(e.to_string()),
+                        Err(e) => {
+                            // (A moment later: a read that opened just before the refusal is counted by then.)
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                            let after = yielding::test_handles();
+                            let why = format!("{e} ({:?})", e.raw_os_error());
+                            if before.0 > 0 || after.0 > 0 || after.1 != before.1 { ours.push(why) } else { others.push(why) }
+                        }
                     }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
                 }
-                (opened, refused)
+                (opened, ours, others)
             });
-            let unlocked = yielding::test_unlocked_opens();
+            let (unlocked, handles) = (yielding::test_unlocked_opens(), yielding::test_handles().1);
             let (mut copied, mut busy) = (0, Vec::new());
-            for _ in 0..20 {
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            // Until the copies opened the file a good many times (or tried for a while): a read open is what is tested.
+            while yielding::test_handles().1 - handles < 20 && (copied + busy.len() < 20 || std::time::Instant::now() < end) {
                 // A write moves the times, and a writer that shares nothing holds the file for a moment: a copy may
                 // give up for now, but never locks the writer out.
                 match copy_shared(&from, &to) {
@@ -1216,19 +1233,23 @@ mod tests {
                     }
                 }
             }
-            let unlocked = yielding::test_unlocked_opens() - unlocked;
+            let (unlocked, reads) = (yielding::test_unlocked_opens() - unlocked, yielding::test_handles().1 - handles);
             stop.store(true, Ordering::Relaxed);
-            let (opened, refused) = writer.join().unwrap();
+            let (opened, ours, others) = writer.join().unwrap();
             assert!(opened > 0);
             let seen = format!(
-                "share mode {share}: the writer was refused {} times ({opened} opens), first {:?}; copies: {copied} made, {} busy \
-                 (first {:?}); reads that held the file without an oplock: {unlocked}",
-                refused.len(),
-                refused.first(),
+                "share mode {share}: the writer was refused {} times while a copy's read may have been open, first {:?}, and \
+                 {} times while none was (another program), first {:?} ({opened} opens); copies: {reads} reads opened, \
+                 {copied} made, {} busy (first {:?}); reads that held the file without an oplock: {unlocked}",
+                ours.len(),
+                ours.first(),
+                others.len(),
+                others.first(),
                 busy.len(),
                 busy.first(),
             );
-            assert!(refused.is_empty(), "{seen}");
+            assert!(reads > 0, "the copies never opened the file, so nothing was tested: {seen}");
+            assert!(ours.is_empty(), "{seen}");
             // The writer's handle cannot be open beside a read here, so every read had its oplock.
             assert!(share != 2 || unlocked == 0, "{seen}");
         }
