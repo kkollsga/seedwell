@@ -191,6 +191,8 @@ pub struct FolderCore {
     streams: Arc<std::sync::Mutex<crate::lazy::Streams>>,
     /// Peers' chunks are fetched with the core let go ([`Self::set_fetch_apart`]).
     fetch_apart: bool,
+    /// Ends a pull round early ([`Self::set_round_end`]).
+    round_end: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     /// On demand: the folders (and files) kept on this device, `""` for all of it.
     pins: BTreeSet<String>,
     /// On demand: item identifiers, read from the records when first asked for.
@@ -265,6 +267,7 @@ impl FolderCore {
             list_first: false,
             streams: Default::default(),
             fetch_apart: false,
+            round_end: None,
             pins: BTreeSet::new(),
             items: None,
             online_only: Default::default(),
@@ -876,6 +879,7 @@ impl FolderCore {
             archive: self.cfg.archive,
             window,
             unsupported: &self.unsupported,
+            retrying: &self.retrying,
             awaiting_write: self.awaiting_write && self.signer.is_none(),
             on_demand: self.cfg.on_demand.then_some(&wanted as &dyn Fn(&str) -> bool),
             online_only: Some(&self.online_only),
@@ -885,6 +889,7 @@ impl FolderCore {
             ignore: &ignore,
             held: &self.held,
             gone: &self.gone,
+            end_early: self.round_end.as_deref(),
             round: Default::default(),
         };
         let r = f(&puller, &mut *self.store);
@@ -898,15 +903,36 @@ impl FolderCore {
 
     /// One pull round. `device_name` names devices in conflict copies.
     pub fn pull(&mut self, source: &dyn ChunkSource, device_name: &dyn Fn(ShortId) -> String, window: u64) -> io::Result<PullReport> {
+        self.durable_before_placing()?;
         let report = self.with_puller(source, device_name, window, |p, store| p.pull(store))?;
         self.released(&report.released)?;
         self.follow_availability(&report.holderless)?;
         self.prune_feed()?;
-        self.unsupported = report.unsupported.iter().map(|u| (u.path.clone(), u.clone())).collect();
-        self.retrying.clear();
+        // A round that went through every need says what is unsupported now. One that ended early saw only some: what
+        // it found is added, and what it did not reach stays as it was (else those paths count as needed again).
+        let found = report.unsupported.iter().map(|u| (u.path.clone(), u.clone()));
+        if report.ended_early {
+            self.unsupported.extend(found);
+            // Those it tried again are tried (unsupported again, they are in `unsupported` now).
+            for p in &report.tried_again {
+                self.retrying.remove(p);
+            }
+        } else {
+            self.unsupported = found.collect();
+            self.retrying.clear();
+        }
         // A `.seedwellignore` that arrived (the round ends after it) applies to the next round.
         self.refresh_ignore()?;
         Ok(report)
+    }
+
+    /// Before a round changes the disk: a peer's batches committed without waiting for the disk (a full send in
+    /// progress, [`IndexStore::apply_eventual`]) are made durable. A file the round places from one of them, renamed
+    /// into place before the round's commit, would otherwise outlive a crash that took the batch: no need points at
+    /// its version any more, and the next scan takes it for this device's own new version (a pulled delete there comes
+    /// back as this device's delete). One flush, only when something waits for it.
+    fn durable_before_placing(&mut self) -> io::Result<()> {
+        self.store.flush()
     }
 
     /// A placing round ([`Puller::place`]): what [`Self::pull`] does with the files whose downloads finished with the
@@ -922,6 +948,7 @@ impl FolderCore {
         if paths.is_empty() {
             return Ok(PullReport::default());
         }
+        self.durable_before_placing()?;
         let report = self.with_puller(source, device_name, window, |p, store| p.place(store, &paths))?;
         self.released(&report.released)?;
         self.follow_availability(&report.holderless)?;
@@ -1130,6 +1157,14 @@ impl FolderCore {
         self.fetch_apart = on;
     }
 
+    /// Asked by a pull round after every [`crate::pull::END_EARLY_EVERY`] steps it ran: true ends the round there
+    /// ([`PullReport::ended_early`]), everything it did recorded, the rest a later round's. The driver ends a round so
+    /// for a peer's index batch waiting for the core: a round that places tens of thousands of files holds the core for
+    /// many seconds.
+    pub fn set_round_end(&mut self, f: Option<Arc<dyn Fn() -> bool + Send + Sync>>) {
+        self.round_end = f;
+    }
+
     /// Its scans list and do not read ([`Self::set_list_first`], or an on-demand folder).
     pub fn lists_first(&self) -> bool {
         self.list_first || self.cfg.on_demand
@@ -1188,10 +1223,8 @@ impl FolderCore {
     /// the whole batch: the peer is misbehaving.
     pub fn apply_remote(&mut self, peer: ShortId, idx: RemoteIndex) -> Result<usize, RemoteError> {
         let path_ok = |p: &str| validate_path(p).is_ok() && crate::path::check_wire_path(p).is_ok();
-        for e in idx.entries.iter().filter(|e| path_ok(&e.file.info.path)) {
-            if !self.writers.verify(&e.file) {
-                return Err(RemoteError::BadSignature(e.file.info.path.clone()));
-            }
+        if let Some(bad) = first_unsigned(&self.writers, &idx.entries, &path_ok) {
+            return Err(RemoteError::BadSignature(bad.to_string()));
         }
         let mut dropped = false;
         let known = self.store.peer(peer)?.unwrap_or_default();
@@ -1234,7 +1267,14 @@ impl FolderCore {
             batch.set_peer(peer, PeerState { index_id: 0, max_seq });
         }
         let ops = batch.finish()?;
-        self.store.apply(ops)?;
+        // A full send in progress: none of its index counts as held until its end (its state says index 0), so a crash
+        // before that asks for the whole send again, and its batches need not reach the disk one by one (an fsync
+        // each, a third of applying one); its end makes them all durable.
+        if complete {
+            self.store.apply(ops)?;
+        } else {
+            self.store.apply_eventual(ops)?;
+        }
         // A device's entries went away (a full send starts over): an on-demand folder works its versions out anew.
         if dropped && self.cfg.on_demand {
             self.availability_from_scratch(false)?;
@@ -1368,6 +1408,38 @@ impl FolderCore {
         }
         Ok(out)
     }
+}
+
+/// Entries of a batch at least this many are checked on several threads ([`first_unsigned`]).
+const VERIFY_APART: usize = 128;
+
+/// The path of the first entry of `entries`, in their order, that `path_ok` takes and that is not signed by the writer
+/// it names; `None` when every one is. A batch of [`seedwell_sync_proto::msg::MAX_INDEX_ENTRIES`] costs about 20 ms of
+/// signature checks on one thread, two thirds of applying it (a device's first sync of 100 000 files: 2 s with the
+/// core held), so a big batch is checked in parts on up to four threads, the answer the same as one thread's.
+fn first_unsigned<'e>(writers: &WriterTable, entries: &'e [IndexEntry], path_ok: &(dyn Fn(&str) -> bool + Sync)) -> Option<&'e str> {
+    let first = |part: &'e [IndexEntry]| {
+        part.iter().find(|e| path_ok(&e.file.info.path) && !writers.verify(&e.file)).map(|e| e.file.info.path.as_str())
+    };
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(4);
+    if entries.len() < VERIFY_APART || threads < 2 {
+        return first(entries);
+    }
+    let size = entries.len().div_ceil(threads);
+    std::thread::scope(|s| {
+        let parts: Vec<_> =
+            entries.chunks(size).map(|part| (part, std::thread::Builder::new().spawn_scoped(s, move || first(part)).ok())).collect();
+        // In order: the first part with a bad entry names it, as one thread going through them all would. (A part no
+        // thread could be started for is checked here.)
+        parts
+            .into_iter()
+            .map(|(part, h)| match h {
+                Some(h) => h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)),
+                None => first(part),
+            })
+            .find(Option::is_some)
+            .flatten()
+    })
 }
 
 /// [`FolderCore::announce_since`] from any handle on the folder's index (a read-only view, so a peer's index is sent
@@ -1593,13 +1665,26 @@ impl FolderCore {
             return self.follow_availability_full(touched);
         }
         let mut paths: BTreeSet<String> = touched.iter().cloned().collect();
-        loop {
+        paths.extend(self.records_since_avail()?);
+        self.evaluate_availability(paths, false)
+    }
+
+    /// The paths of our records that changed since [`Self::follow_availability`] last looked. Read only when our
+    /// sequence moved on since: reading them makes the store durable first (what peers are sent from), and a peer's
+    /// batch, which changes no record of ours, would so wait for the disk each time (a full send's batches are
+    /// committed without it: [`IndexStore::apply_eventual`]).
+    fn records_since_avail(&mut self) -> io::Result<Vec<String>> {
+        let upto = self.store.meta()?.sequence;
+        let mut out = Vec::new();
+        while self.avail_seq < upto {
             let page = self.store.local_since(self.avail_seq, 1000)?;
             let Some(last) = page.last().map(|r| r.sequence) else { break };
-            paths.extend(page.into_iter().map(|r| r.file.info.path));
+            out.extend(page.into_iter().map(|r| r.file.info.path));
             self.avail_seq = last;
         }
-        self.evaluate_availability(paths, false)
+        // (Sequences without a record, the host's feed log's, are past too.)
+        self.avail_seq = self.avail_seq.max(upto);
+        Ok(out)
     }
 
     /// [`Self::follow_availability`] of a full folder, from what is cheap: the touched paths' needs and marks, read in
@@ -1621,16 +1706,13 @@ impl FolderCore {
         if !any {
             self.avail_seq = self.store.meta()?.sequence;
         } else {
-            loop {
-                let page = self.store.local_since(self.avail_seq, 1000)?;
-                let Some(last) = page.last().map(|r| r.sequence) else { break };
-                let changed: Vec<String> = page.into_iter().map(|r| r.file.info.path).collect();
-                for (p, (_, marked)) in changed.iter().zip(self.store.needs_at(&changed)?) {
+            let changed = self.records_since_avail()?;
+            for chunk in changed.chunks(1000) {
+                for (p, (_, marked)) in chunk.iter().zip(self.store.needs_at(chunk)?) {
                     if marked {
                         paths.insert(p.clone());
                     }
                 }
-                self.avail_seq = last;
             }
         }
         self.evaluate_availability(paths, false)

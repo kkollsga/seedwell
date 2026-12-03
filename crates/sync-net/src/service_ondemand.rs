@@ -95,7 +95,7 @@ struct FetchState {
 }
 
 /// The kinds of place a file a fetch waits for can be in ([`Places`]).
-const PLACES: [&str; 7] = [
+const PLACES: [&str; 8] = [
     "coming in the builds' batch",
     "coming in the streams' batch",
     "whole in a running batch",
@@ -103,6 +103,7 @@ const PLACES: [&str; 7] = [
     "queued in the builds' lane",
     "queued in the streams' lane",
     "in no lane",
+    "placed since its record was read",
 ];
 
 /// Where the files a fetch waits for are, by kind ([`PLACES`]): how many, and the first few.
@@ -702,10 +703,24 @@ impl SyncHandle {
                 }
             }
             // Each lock once a page, none held with another: the jobs' state, then each lane's queue.
-            let done: Vec<bool> = {
+            let (done, idle): (Vec<bool>, Vec<bool>) = {
                 let jobs = seedwell_sync::lazy::lock(&f.jobs);
-                asked.iter().map(|p| jobs.finished(p)).collect()
+                asked
+                    .iter()
+                    .map(|p| {
+                        let d = jobs.finished(p);
+                        (d, !d && !jobs.job_taken(p))
+                    })
+                    .unzip()
             };
+            // A file the jobs hold nothing of may have been placed since the snapshot: the round that places a finished
+            // download commits its record, then lets go of the download. Read as committed now, after the jobs' state,
+            // its record says here if so; else, read from the snapshot alone, it is neither here nor coming, it seems
+            // to wait on a device, and with the device it came from gone the fetch gives up as it arrives.
+            let mut placed = Vec::with_capacity(asked.len());
+            for (p, idle) in asked.iter().zip(&idle) {
+                placed.push(*idle && f.index.local(p)?.is_some_and(|r| !r.dataless && !r.file.info.deleted));
+            }
             let queued: [Vec<bool>; 2] = [&f.fetcher, &f.streamer].map(|l| {
                 let l = lock(l);
                 asked.iter().zip(&done).map(|(p, d)| !d && l.is_queued(p)).collect()
@@ -717,6 +732,11 @@ impl SyncHandle {
                     finished += 1;
                     w.to_place |= lane.is_none();
                     st.places.add(if lane.is_some() { 2 } else { 3 }, p);
+                } else if placed[i] {
+                    // Here now (the next read finds it so): nothing of it is to come from anyone.
+                    finished += 1;
+                    st.here_count += 1;
+                    st.places.add(7, p);
                 } else if let Some(k) = lane {
                     // (Its bytes are asked now, also if a later job of it waits its turn too.)
                     in_batch[k] = true;
@@ -1729,10 +1749,13 @@ fn make_parents(c: &mut FolderCore, root: &Path, path: &str) -> Result<(), HostE
     Ok(())
 }
 
-/// **Tests** ([`SyncHandle::test_fetch_read_gap`]): waits until the record at `path` is committed as here, at most 30 s.
+/// **Tests** ([`SyncHandle::test_fetch_read_gap`]): waits until the record at `path` is committed as here and the round
+/// that placed it has let go of its download (the jobs' state holds it as finished no more), at most 30 s.
 fn test_read_gap(f: &FolderShared, path: &str) {
     let end = Instant::now() + Duration::from_secs(30);
-    while Instant::now() < end && f.index.local(path).ok().flatten().is_some_and(|r| r.dataless) {
+    while Instant::now() < end
+        && (f.index.local(path).ok().flatten().is_some_and(|r| r.dataless) || seedwell_sync::lazy::lock(&f.jobs).finished(path))
+    {
         std::thread::sleep(Duration::from_millis(20));
     }
 }

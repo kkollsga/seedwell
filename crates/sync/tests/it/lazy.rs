@@ -972,6 +972,76 @@ impl ChunkSource for Flaky<'_> {
     }
 }
 
+/// The failure: a full round that ends early (a peer's index batch waits for the core) takes the end marks off every
+/// download that ended, also of those whose steps it never reached; a download whose temp file went (its end says so
+/// and nothing else) is then looked at by no placing round, and waits for the next full pass. A round ended early
+/// takes off only the marks of the steps it took: the placing round after it notes the others again.
+#[test]
+fn a_round_ended_early_leaves_the_ends_it_did_not_reach_to_a_placing_round() {
+    let key = Key::rw([9; 32]);
+    let (mut a, mut b) = (dev_in(1, &key, false), dev_in(2, &key, false));
+    b.core.set_fetch_apart(true);
+    let n = 2 * seedwell_sync::pull::END_EARLY_EVERY + 100;
+    a.disk.fs.create_dir("d").unwrap();
+    for i in 0..n {
+        write_all(&a.disk.fs, &format!("d/f{i:04}"), &noise(100 + i, 500 + i as u64)).unwrap();
+    }
+    a.core.scan("").unwrap();
+    send(&a, &mut b);
+    let source = Maker::of(&a, None);
+    let name = |_: ShortId| "device".to_string();
+    b.core.pull(&source, &name, 64 << 20).unwrap();
+    let jobs = b.core.take_jobs();
+    assert_eq!(jobs.len(), n, "a job noted for each file");
+    // Every download ends with its temp file gone (removed while it ran): only its end mark says so.
+    for j in jobs {
+        b.core.job_ended(j.path(), JobEnd::Chunks(ChunksEnd::Gone));
+    }
+    // A batch waits at every look: the round ends early.
+    b.core.set_round_end(Some(Arc::new(|| true)));
+    let r = b.core.pull(&source, &name, 64 << 20).unwrap();
+    assert!(r.ended_early);
+    let mut noted: std::collections::BTreeSet<String> = b.core.take_jobs().iter().map(|j| j.path().to_string()).collect();
+    assert!(noted.len() < n, "the round ended before it noted them all: {}", noted.len());
+    b.core.set_round_end(None);
+    b.core.place(&source, &name, 64 << 20).unwrap();
+    noted.extend(b.core.take_noted_jobs().iter().map(|j| j.path().to_string()));
+    assert_eq!(noted.len(), n, "the placing round noted the ones the cut round did not reach");
+}
+
+/// The failure: a round ends early after a few hundred steps when a peer's batch waits, counting the steps it leaves
+/// alone (downloads that run now) as well, so rounds cut one after the other spend their turn on the same running
+/// downloads and note nothing new: no file is queued while a list streams in. Only the steps a round runs count.
+#[test]
+fn a_round_ended_early_counts_only_the_steps_it_ran() {
+    let key = Key::rw([9; 32]);
+    let (mut a, mut b) = (dev_in(1, &key, false), dev_in(2, &key, false));
+    b.core.set_fetch_apart(true);
+    let every = seedwell_sync::pull::END_EARLY_EVERY;
+    let n = 3 * every;
+    a.disk.fs.create_dir("d").unwrap();
+    for i in 0..n {
+        // One size: the round takes them in path order.
+        write_all(&a.disk.fs, &format!("d/f{i:04}"), &noise(500, 700 + i as u64)).unwrap();
+    }
+    a.core.scan("").unwrap();
+    send(&a, &mut b);
+    let source = Maker::of(&a, None);
+    let name = |_: ShortId| "device".to_string();
+    b.core.pull(&source, &name, 64 << 20).unwrap();
+    let jobs = b.core.take_jobs();
+    assert_eq!(jobs.len(), n);
+    // The first files' downloads run on; the rest ended with their temp files gone (to note again).
+    for j in jobs.iter().filter(|j| j.path() >= format!("d/f{:04}", every + 50).as_str()) {
+        b.core.job_ended(j.path(), JobEnd::Chunks(ChunksEnd::Gone));
+    }
+    b.core.set_round_end(Some(Arc::new(|| true)));
+    let r = b.core.pull(&source, &name, 64 << 20).unwrap();
+    assert!(r.ended_early);
+    let noted = b.core.take_jobs().len();
+    assert!(noted >= every, "a turn's worth of steps run before the round ends: {noted} noted");
+}
+
 /// The failures of fetching a hashed file's chunks with the core let go (as `seedwell-sync-net` does: the round notes what
 /// must come from peers, a job fetches it, a later round places the file): what is here already fetched again, a
 /// chunk that did not come lost (or the file placed without it), a chunk fetched twice, or the file placed with the
@@ -1570,6 +1640,46 @@ fn taking_the_jobs_a_placing_round_noted_reads_no_download_kept() {
     let before = work(&b).1;
     b.core.take_jobs();
     assert!(work(&b).1 - before >= 500, "after a full round, each one");
+}
+
+/// The failure: every download that ever ran stays among the bytes here ([`seedwell_sync::lazy::Streams::keep_here`]),
+/// those cut off before their first byte came (a listing's jobs, while its device answers busy) as well as those placed,
+/// and each settling looks up every one in the store, holding the jobs' lock the running downloads report to: the cost
+/// of a settling grows with the folder, and a big first sync slows as it goes (seen at a million files). What is kept is
+/// what is here and not placed: of 200 files placed and 200 cut off with nothing here, none.
+#[test]
+fn settling_looks_at_no_download_placed_or_cut_off_with_nothing_here() {
+    let key = Key::rw([9; 32]);
+    let files = small(400, 4);
+    let (a, mut b, jobs) = noted(&key, &files);
+    let maker = Maker::of(&a, None);
+    let streams = b.core.streams();
+    let placed: std::collections::BTreeSet<&str> = files[..200].iter().map(|(p, _)| p.as_str()).collect();
+    let (first, later): (Vec<_>, Vec<_>) = jobs.into_iter().partition(|j| placed.contains(j.path()));
+    assert_eq!((first.len(), later.len()), (200, 200));
+    for (p, end) in run_jobs(&*b.core.fs(), &maker, b.core.store(), first, &|| false, 64 << 20, &mut 0, &*streams) {
+        b.core.job_ended(&p, end.unwrap());
+    }
+    let name = |_: ShortId| "device".to_string();
+    assert_eq!(b.core.place(&maker, &name, 64 << 20).unwrap().done, 200);
+    // Their device has none of the rest now: each comes back with all of it still to come.
+    for (p, _) in &files[200..] {
+        a.disk.fs.remove_file(p).unwrap();
+    }
+    let maker = Maker::of(&a, None);
+    for (p, end) in run_jobs(&*b.core.fs(), &maker, b.core.store(), later, &|| false, 64 << 20, &mut 0, &*streams) {
+        let end = end.unwrap();
+        assert!(matches!(&end, JobEnd::Chunks(ChunksEnd::Fetched(c)) if !c.remaining.is_empty()), "{p}: cut off");
+        b.core.job_ended(&p, end);
+    }
+    let visits = std::cell::Cell::new(0);
+    let mut s = seedwell_sync::lazy::lock(&streams);
+    s.keep_here(|_, _| {
+        visits.set(visits.get() + 1);
+        true
+    });
+    assert_eq!(visits.get(), 0, "no download placed or with nothing here looked at");
+    assert_eq!(s.here_total(), 0);
 }
 
 /// The failure: a round's commit makes each directory it changed durable with a full flush of its own (macOS

@@ -387,6 +387,469 @@ async fn topics_hold_their_own_messages_and_unread_counts() {
     }
 }
 
+/// The failure: a member's device gets a channel's messages from a member it does not know yet before the membership
+/// that says that member may post, drops them, and asks for nothing more on that session (the "C has the topic"
+/// timeout of `topics_hold_their_own_messages_and_unread_counts`). The answer to its ChatHave went from a task of its
+/// own, and the link's Members from another that a busy runtime ran later. Here the link's task runs only after that
+/// answer went out: the membership must still be first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_channel_link_sends_the_membership_before_any_message() {
+    // Nothing came before the membership: a message that did would be dropped (and only got by asking again).
+    assert_eq!(c_comes_back_after_bo_posted(|a| a.test_chat_link_late(true)).await, 0, "messages before the membership");
+}
+
+/// The failure: messages that come before the membership that admits their author are dropped and never asked for
+/// again on that session: from Seedwell 0.1.24 and earlier, which answered a ChatHave before it sent the membership,
+/// or passed on by a member whose session told of the admission later than another passed on the author's first
+/// message. Once the membership comes, they must be asked for again. Here A plays 0.1.24's order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn messages_that_came_before_their_authors_admission_are_asked_for_again() {
+    assert!(c_comes_back_after_bo_posted(|a| a.test_chat_old_order(true)).await > 0, "A's order put the message first");
+}
+
+/// C is a member of A's channel and away while Bo joins and posts; Bo is gone when C comes back, so only A can tell C
+/// about Bo and give it Bo's message. `before` tunes A before C comes back. C must end up with Bo's message. Returns
+/// how many messages C dropped because their author could not post there (not known as a member yet).
+async fn c_comes_back_after_bo_posted(before: impl FnOnce(&SyncHandle)) -> u64 {
+    let (a, b, c) = (device("Anna").await, device("Bo").await, device("Cy").await);
+    let id: FolderId = a.h.chat_new("Family", false).await.unwrap().id.parse().unwrap();
+    join(&c.h, &a.h, &id, Role::ReadWrite, addr(&a)).await;
+    let c = c.stop().await;
+    join(&b.h, &a.h, &id, Role::ReadWrite, addr(&a)).await;
+    b.h.chat_send(&id, None, MessageKind::Text, "while you were away", None, None).await.unwrap();
+    until(20, "A has it", || texts(&a.h, &id).len() == 1).await;
+    b.h.shutdown().await;
+    before(&a.h);
+    let c = c.start("Cy").await;
+    c.h.add_address(&id, addr(&a)).unwrap();
+    until(20, "C knows Bo", || c.h.members(&id).is_ok_and(|m| m.len() == 3)).await;
+    until(20, "C has Bo's message", || texts(&c.h, &id) == ["while you were away"]).await;
+    let dropped = c.h.test_chat_dropped_cannot_post();
+    a.h.shutdown().await;
+    c.h.shutdown().await;
+    dropped
+}
+
+/// The failure: a device that never kept a removed member's messages drops them as they come again (a member's
+/// answer to its ChatHave holds every author's), notes them as from an author it does not know, and asks again on
+/// every later change of the membership (an admission, a name signed again, the Agents setting), getting them all
+/// again each time. A removed author's messages must cause no asking again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removed_members_messages_are_not_asked_for_again() {
+    let (a, b, c) = (device("Anna").await, device("Bo").await, device("Cy").await);
+    let id: FolderId = a.h.chat_new("Family", false).await.unwrap().id.parse().unwrap();
+    join(&c.h, &a.h, &id, Role::ReadWrite, addr(&a)).await;
+    let c = c.stop().await;
+    join(&b.h, &a.h, &id, Role::ReadWrite, addr(&a)).await;
+    b.h.chat_send(&id, None, MessageKind::Text, "while a member", None, None).await.unwrap();
+    until(20, "A has it", || texts(&a.h, &id).len() == 1).await;
+    a.h.remove_device(&id, &b.h.device_id()).unwrap();
+    b.h.shutdown().await;
+    let c = c.start("Cy").await;
+    c.h.add_address(&id, addr(&a)).unwrap();
+    until(20, "C dropped Bo's message", || c.h.test_chat_dropped_cannot_post() > 0).await;
+    // Two later changes, applied in turn on C: once the second shows, the first was handled.
+    for user in ["Anna K", "Anna L"] {
+        let mut s = a.h.settings();
+        s.user_name = user.into();
+        a.h.set_settings(s).unwrap();
+        until(20, "C has A's name", || c.h.members(&id).is_ok_and(|m| m.iter().any(|d| d.user == user))).await;
+    }
+    assert_eq!(c.h.test_chat_asked_again(), 0, "asked again for a removed member's messages");
+    assert!(texts(&c.h, &id).is_empty());
+    a.h.shutdown().await;
+    c.h.shutdown().await;
+}
+
+/// A, Bo and C share channel "Family", and C is away. Returns them, the channel, and C's state.
+async fn three_with_c_away() -> (Device, Device, crate::utp::Stopped, FolderId) {
+    let (a, b, c) = (device("Anna").await, device("Bo").await, device("Cy").await);
+    let id: FolderId = a.h.chat_new("Family", false).await.unwrap().id.parse().unwrap();
+    join(&b.h, &a.h, &id, Role::ReadWrite, addr(&a)).await;
+    join(&c.h, &a.h, &id, Role::ReadWrite, addr(&a)).await;
+    let c = c.stop().await;
+    (a, b, c, id)
+}
+
+/// C comes back while A writes nothing to it (C's session's queue full from its start), and waits until A's session
+/// with C has queued the channel's first membership (what follows is queued behind it).
+async fn back_while_a_writes_nothing(a: &Device, c: crate::utp::Stopped, id: &FolderId) -> Device {
+    a.h.test_hold_writes(true);
+    let c = c.start("Cy").await;
+    c.h.add_address(id, addr(a)).unwrap();
+    until(20, "A's session with C has the channel's membership queued", || a.h.test_chat_linked(&c.h.device_id(), id)).await;
+    c
+}
+
+/// Bo's messages `seqs` (of `body`) reach A, `per` at a time: a backlog to C while A writes nothing to it, more frames
+/// than the session's control queue takes of the chat queue's at once.
+async fn backlog(a: &Device, b: &Device, id: &FolderId, seqs: std::ops::RangeInclusive<u64>, per: usize, body: &str) {
+    let msgs: Vec<Vec<u8>> = seqs.map(|seq| b.h.test_sign(id, seq, &format!("{body} {seq}"))).collect();
+    for part in msgs.chunks(per) {
+        a.h.test_receive(id, b.h.device_id(), part).await.unwrap();
+    }
+}
+
+/// The failure: the messages waiting to be passed on to a slow peer held their channel (its store, every message in
+/// memory) after it was left or deleted here, until the backlog drained. A channel left must go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_channel_left_is_not_kept_by_messages_waiting_for_a_slow_peer() {
+    let (a, b, c, id) = three_with_c_away().await;
+    let c = back_while_a_writes_nothing(&a, c, &id).await;
+    backlog(&a, &b, &id, 1..=20, 1, "waiting").await;
+    let kept = a.h.test_channel_kept(&id);
+    assert!(kept());
+    a.h.chat_leave(&id).unwrap();
+    until(20, "the channel left is gone", || !kept()).await;
+    a.h.test_hold_writes(false);
+    for d in [&a, &b, &c] {
+        d.h.shutdown().await;
+    }
+}
+
+/// The failure: the messages waiting to be passed on to a slow peer had no bound. Past it the backlog is dropped, and
+/// the peer must still get every message once it reads again (what came since the oldest one dropped goes again).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dropped_relay_backlog_still_reaches_the_peer() {
+    let (a, b, c, id) = three_with_c_away().await;
+    a.h.test_relay_ids_max(100);
+    let c = back_while_a_writes_nothing(&a, c, &id).await;
+    let n = 300;
+    backlog(&a, &b, &id, 1..=n, 25, "message").await;
+    assert!(a.h.test_relay_dropped() >= 1, "the backlog was dropped");
+    let sessions = a.h.test_sessions();
+    a.h.test_hold_writes(false);
+    until(30, "C has them all", || texts(&c.h, &id).len() == n as usize).await;
+    assert_eq!(a.h.test_sessions(), sessions, "in the same session");
+    for d in [&a, &b, &c] {
+        d.h.shutdown().await;
+    }
+}
+
+/// The order the messages came to `d` in channel `id`.
+fn arrival(d: &Device, id: &FolderId) -> Vec<String> {
+    d.h.chat_read_unread(id, None, "test", 10_000, true).unwrap().into_iter().map(|m| m.body).collect()
+}
+
+/// The failure: this device's own post waits behind the messages passed on to a slow peer (a backlog over the
+/// internet), and reaches it minutes late. It must go ahead of that backlog.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_own_post_goes_ahead_of_a_relay_backlog() {
+    let (a, b, c, id) = three_with_c_away().await;
+    let c = back_while_a_writes_nothing(&a, c, &id).await;
+    let n = 300;
+    backlog(&a, &b, &id, 1..=n, 25, "passed on").await;
+    a.h.chat_send(&id, None, MessageKind::Text, "mine", None, None).await.unwrap();
+    a.h.chat_send(&id, None, MessageKind::Text, "mine too", None, None).await.unwrap();
+    a.h.test_hold_writes(false);
+    until(30, "C has them all", || texts(&c.h, &id).len() == n as usize + 2).await;
+    let came = arrival(&c, &id);
+    let (at, then) = (came.iter().position(|b| b == "mine").unwrap(), came.iter().position(|b| b == "mine too").unwrap());
+    assert!(at < n as usize / 2 && at < then, "the own posts came {at}th and {then}th of {}", came.len());
+    for d in [&a, &b, &c] {
+        d.h.shutdown().await;
+    }
+}
+
+/// C comes back while A writes nothing to it, its outgoing queue not filled: what is queued there waits, nothing
+/// else; and waits until A's session with C has queued the channel's first membership.
+async fn back_while_a_holds_its_writes(a: &Device, c: crate::utp::Stopped, id: &FolderId) -> Device {
+    a.h.test_hold_writes_unfilled(true);
+    let c = c.start("Cy").await;
+    c.h.add_address(id, addr(a)).unwrap();
+    until(20, "A's session with C has the channel's membership queued", || a.h.test_chat_linked(&c.h.device_id(), id)).await;
+    c
+}
+
+/// The failure: the chat queue's task put every frame it had into the session's control queue (up to 256 frames of a
+/// megabyte), and an own post, behind them there, waited for all of them on a slow link. At most a few of the queue's
+/// frames may wait in the control queue (`shared::RELAY_FRAMES`, 4): the post comes behind those and the one the task
+/// holds, whatever the machine's speed (A writes nothing until all is queued).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_own_post_waits_behind_a_few_frames_of_a_backlog() {
+    let (a, b, c, id) = three_with_c_away().await;
+    let c = back_while_a_holds_its_writes(&a, c, &id).await;
+    // 40 frames of 10 messages wait to go to C, then A posts.
+    let (n, per) = (400u64, 10usize);
+    backlog(&a, &b, &id, 1..=n, per, "passed on").await;
+    a.h.chat_send(&id, None, MessageKind::Text, "mine", None, None).await.unwrap();
+    a.h.test_hold_writes(false);
+    until(60, "C has them all", || texts(&c.h, &id).len() == n as usize + 1).await;
+    let at = arrival(&c, &id).iter().position(|b| b == "mine").unwrap();
+    assert!(at <= 5 * per, "the own post came {at}th");
+    for d in [&a, &b, &c] {
+        d.h.shutdown().await;
+    }
+}
+
+/// The failure: a channel linked while a backlog of another channel waits to go to the peer queued its first
+/// membership behind that backlog, and with it every own post in it: on a slow link the new channel stayed empty for
+/// minutes. Its membership and own posts must go ahead of the other channel's backlog.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_channel_linked_meanwhile_goes_ahead_of_another_channels_backlog() {
+    let (a, b, c, id) = three_with_c_away().await;
+    // A slow link to C (every frame waits 50 ms), and nothing written until all is queued.
+    a.h.test_write_pause(Duration::from_millis(50));
+    let c = back_while_a_holds_its_writes(&a, c, &id).await;
+    let n = 400;
+    backlog(&a, &b, &id, 1..=n, 10, "passed on").await;
+    // C joins a channel of A's while connected; A posts in it.
+    let y: FolderId = a.h.chat_new("Other", false).await.unwrap().id.parse().unwrap();
+    let link = a.h.create_invite(&y, Role::ReadWrite, 1, 7).unwrap().link;
+    c.h.chat_join(&link).await.unwrap();
+    until(20, "A's session with C has the new channel's membership queued", || a.h.test_chat_linked(&c.h.device_id(), &y)).await;
+    a.h.chat_send(&y, None, MessageKind::Text, "in the new one", None, None).await.unwrap();
+    a.h.test_hold_writes(false);
+    until(30, "C has the post in the new channel", || texts(&c.h, &y) == ["in the new one"]).await;
+    let behind = texts(&c.h, &id).len();
+    assert!(behind < n as usize / 2, "{behind} of the backlog's {n} came first");
+    until(60, "C has the backlog", || texts(&c.h, &id).len() == n as usize).await;
+    for d in [&a, &b, &c] {
+        d.h.shutdown().await;
+    }
+}
+
+/// The failure: a member's post waits to be passed on to a slow peer while the member's removal goes at once: the
+/// peer, told of the removal first, drops the post for good (a removed author is never asked for). The post must
+/// reach the peer, also behind a backlog.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_post_passed_on_before_its_authors_removal_reaches_a_slow_peer() {
+    let (a, b, c, id) = three_with_c_away().await;
+    let c = back_while_a_writes_nothing(&a, c, &id).await;
+    backlog(&a, &b, &id, 1..=100, 10, "earlier").await;
+    // Bo's post reaches A, then A removes Bo, while A writes nothing to C.
+    let post = b.h.test_sign(&id, 101, "before I was removed");
+    a.h.test_receive(&id, b.h.device_id(), &[post]).await.unwrap();
+    a.h.remove_device(&id, &b.h.device_id()).unwrap();
+    until(20, "A removed Bo", || a.h.members(&id).is_ok_and(|m| m.len() == 2)).await;
+    a.h.test_hold_writes(false);
+    until(20, "C has the post", || texts(&c.h, &id).iter().any(|t| t == "before I was removed")).await;
+    for d in [&a, &b, &c] {
+        d.h.shutdown().await;
+    }
+}
+
+/// The failure: a member made an owner gets the owner key at once while the membership that makes it an owner waits
+/// behind a backlog: it is not an owner yet when the key comes, drops it, and never gets it again. The key must stay
+/// behind its membership.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_owner_key_reaches_a_member_made_owner_behind_a_backlog() {
+    let (a, b, c, id) = three_with_c_away().await;
+    let c = back_while_a_writes_nothing(&a, c, &id).await;
+    backlog(&a, &b, &id, 1..=100, 10, "earlier").await;
+    a.h.set_role(&id, &c.h.device_id(), Role::Owner).unwrap();
+    a.h.test_hold_writes(false);
+    until(20, "C is an owner", || role(&c.h, &id) == Some(Role::Owner)).await;
+    // Only an owner with the key changes roles.
+    until(20, "C has the owner key", || c.h.set_role(&id, &b.h.device_id(), Role::ReadWrite).is_ok()).await;
+    for d in [&a, &b, &c] {
+        d.h.shutdown().await;
+    }
+}
+
+/// The failure: the answer to a peer's ChatHave went outside the order of the session's chat frames, and a member's
+/// removal queued after it overtook it: the peer, told of the removal first, dropped that member's messages in the
+/// answer for good. The answer must keep its place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_to_a_chathave_is_not_overtaken_by_a_later_removal() {
+    let (a, b, c, id) = three_with_c_away().await;
+    // Bo posts while C is away: A's answer to C's ChatHave holds it.
+    b.h.chat_send(&id, None, MessageKind::Text, "while you were away", None, None).await.unwrap();
+    until(20, "A has it", || texts(&a.h, &id).len() == 1).await;
+    let answers = a.h.test_chat_answers();
+    let c = back_while_a_writes_nothing(&a, c, &id).await;
+    until(20, "A answered C's ChatHave", || a.h.test_chat_answers() > answers).await;
+    a.h.remove_device(&id, &b.h.device_id()).unwrap();
+    until(20, "A removed Bo", || a.h.members(&id).is_ok_and(|m| m.len() == 2)).await;
+    a.h.test_hold_writes(false);
+    until(20, "C has Bo's post", || texts(&c.h, &id) == ["while you were away"]).await;
+    for d in [&a, &b, &c] {
+        d.h.shutdown().await;
+    }
+}
+
+/// The failure: messages passed on to a slow peer (a link over the internet while this device catches up fast, a
+/// large photo channel) went at once, counted against the cap that ends a session whose peer takes nothing, and a
+/// healthy session ended over and over. More than that cap waiting for a peer must leave its session up, and the peer
+/// must get them all once it reads again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn messages_passed_on_to_a_slow_peer_keep_its_session() {
+    let (a, b, c, id) = three_with_c_away().await;
+    let c = back_while_a_writes_nothing(&a, c, &id).await;
+    let sessions = a.h.test_sessions();
+    // Bo's messages reach A, about 18 MiB, more than the cap on what is sent at once.
+    let n = 1100;
+    backlog(&a, &b, &id, 1..=n, 50, &"x".repeat(16 * 1024 - 64)).await;
+    a.h.test_hold_writes(false);
+    until(60, "C has them all", || texts(&c.h, &id).len() == n as usize).await;
+    assert_eq!(a.h.test_sessions(), sessions, "C's session stayed up");
+    for d in [&a, &b, &c] {
+        d.h.shutdown().await;
+    }
+}
+
+/// The failure: a batch whose author is let write between its two looks took the author off the note, though an
+/// earlier batch's message by it was dropped and noted too; the change that let it write, between its `add` and its
+/// look at the sessions, then found no note, and the earlier message never came. One thread here, so that change
+/// runs after the batch, as when it waits for its turn.
+#[tokio::test]
+async fn a_batch_whose_author_is_let_write_meanwhile_keeps_an_earlier_batchs_note() {
+    let (a, b, c) = (device("Anna").await, device("Bo").await, device("Cy").await);
+    let id: FolderId = a.h.chat_new("Family", false).await.unwrap().id.parse().unwrap();
+    join(&b.h, &a.h, &id, Role::ReadOnly, addr(&a)).await;
+    join(&c.h, &a.h, &id, Role::ReadWrite, addr(&a)).await;
+    let first = b.h.test_sign(&id, 1, "first");
+    a.h.test_receive(&id, c.h.device_id(), &[first]).await.unwrap();
+    // The second batch's author is let write between its two looks.
+    let (h, bd) = (a.h.clone(), b.h.device_id());
+    a.h.test_chat_before_recheck(Box::new(move || h.set_role(&id, &bd, Role::ReadWrite).unwrap()));
+    let second = b.h.test_sign(&id, 2, "second");
+    a.h.test_receive(&id, c.h.device_id(), &[second]).await.unwrap();
+    assert_eq!(texts(&a.h, &id), ["second"]);
+    until(20, "A asks C again for the first", || a.h.test_chat_asked_again() >= 1).await;
+    for d in [&a, &b, &c] {
+        d.h.shutdown().await;
+    }
+}
+
+/// The failure: messages of a member at Read only (not noted, as its role is known) are never asked for again once
+/// an owner lets it write: a device that dropped them while it could not post never gets them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn messages_of_a_member_let_write_are_asked_for_again() {
+    let (a, b, c) = (device("Anna").await, device("Bo").await, device("Cy").await);
+    let id: FolderId = a.h.chat_new("Family", false).await.unwrap().id.parse().unwrap();
+    join(&b.h, &a.h, &id, Role::ReadOnly, addr(&a)).await;
+    join(&c.h, &a.h, &id, Role::ReadWrite, addr(&a)).await;
+    // Signed by Bo while at Read only, passed on to A by C.
+    let early = b.h.test_sign(&id, 1, "before I could post");
+    a.h.test_receive(&id, c.h.device_id(), &[early]).await.unwrap();
+    assert!(texts(&a.h, &id).is_empty());
+    a.h.set_role(&id, &b.h.device_id(), Role::ReadWrite).unwrap();
+    until(20, "A asks C again", || a.h.test_chat_asked_again() >= 1).await;
+    for d in [&a, &b, &c] {
+        d.h.shutdown().await;
+    }
+}
+
+/// The failure: a removed member's messages are never asked for again, also once an owner lets it in again (a
+/// channel's later grant overrides a removal): a device that dropped them while the member was out never gets them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_let_in_again_has_its_messages_asked_for_again() {
+    let (a, b, c) = (device("Anna").await, device("Bo").await, device("Cy").await);
+    let id: FolderId = a.h.chat_new("Family", false).await.unwrap().id.parse().unwrap();
+    join(&c.h, &a.h, &id, Role::ReadWrite, addr(&a)).await;
+    let c = c.stop().await;
+    join(&b.h, &a.h, &id, Role::ReadWrite, addr(&a)).await;
+    b.h.chat_send(&id, None, MessageKind::Text, "while a member", None, None).await.unwrap();
+    until(20, "A has it", || texts(&a.h, &id).len() == 1).await;
+    a.h.remove_device(&id, &b.h.device_id()).unwrap();
+    until(20, "B knows", || role(&b.h, &id).is_none()).await;
+    let b = b.stop().await;
+    let c = c.start("Cy").await;
+    c.h.add_address(&id, addr(&a)).unwrap();
+    until(20, "C dropped Bo's message", || c.h.test_chat_dropped_cannot_post() > 0).await;
+    // Bo leaves and joins again with a new link: the owner's new grant lets it in again.
+    let b = b.start("Bo").await;
+    b.h.chat_leave(&id).unwrap();
+    join(&b.h, &a.h, &id, Role::ReadWrite, addr(&a)).await;
+    b.h.shutdown().await;
+    until(20, "C has Bo's message", || texts(&c.h, &id) == ["while a member"]).await;
+    a.h.shutdown().await;
+    c.h.shutdown().await;
+}
+
+/// The failure: the one loop that handles every session's news (a new session told where we are, relay and
+/// rendezvous messages, addresses) waits for room in one session's outgoing queue, and a peer that reads nothing
+/// holds up that news for every other session. With B's queue full and B taking nothing, a new session with C must
+/// still be handled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_news_of_a_session_is_handled_while_another_takes_nothing() {
+    let (a, b, c) = (device("Anna").await, device("Bo").await, device("Cy").await);
+    let id: FolderId = a.h.chat_new("Family", false).await.unwrap().id.parse().unwrap();
+    join(&b.h, &a.h, &id, Role::ReadWrite, addr(&a)).await;
+    join(&c.h, &a.h, &id, Role::ReadWrite, addr(&a)).await;
+    let (bd, cd) = (b.h.device_id(), c.h.device_id());
+    let (b, c) = (b.stop().await, c.stop().await);
+    // Nothing is counted until a test starts it (the count would keep every device ever met).
+    let told = (a.h.test_hub_told(&bd), a.h.test_hub_told(&cd));
+    assert_eq!(told, (0, 0), "counted before a test asked");
+    a.h.test_count_hub();
+    a.h.test_hold_writes(true);
+    let b = b.start("Bo").await;
+    b.h.add_address(&id, addr(&a)).unwrap();
+    // B's new session is up: its news waits for room in B's queue, which B never frees.
+    until(20, "B is connected", || a.h.members(&id).is_ok_and(|m| m.iter().any(|d| d.device == bd && d.online))).await;
+    let c = c.start("Cy").await;
+    c.h.add_address(&id, addr(&a)).unwrap();
+    until(20, "A handled C's session", || a.h.test_hub_told(&cd) > told.1).await;
+    assert!(a.h.test_hub_told(&bd) > told.0, "and B's before it");
+    a.h.test_hold_writes(false);
+    for d in [&a, &b, &c] {
+        d.h.shutdown().await;
+    }
+}
+
+/// The failure: opening a folder offers it to every connected device, waiting for room in each session's queue: a
+/// peer that takes nothing (its queue full) held up adding a folder, resuming one, or moving one, for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn adding_a_folder_does_not_wait_for_a_session_that_takes_nothing() {
+    let (a, c) = (device("Anna").await, device("Cy").await);
+    let id: FolderId = a.h.chat_new("Family", false).await.unwrap().id.parse().unwrap();
+    join(&c.h, &a.h, &id, Role::ReadWrite, addr(&a)).await;
+    let c = c.stop().await;
+    a.h.test_hold_writes(true);
+    let c = c.start("Cy").await;
+    c.h.add_address(&id, addr(&a)).unwrap();
+    until(20, "C is connected", || a.h.members(&id).is_ok_and(|m| m.iter().any(|d| d.device == c.h.device_id() && d.online))).await;
+    let dir = tempfile::tempdir().unwrap();
+    tokio::time::timeout(Duration::from_secs(10), a.h.add_folder(dir.path().to_path_buf())).await.expect("the folder was added").unwrap();
+    a.h.test_hold_writes(false);
+    a.h.shutdown().await;
+    c.h.shutdown().await;
+}
+
+/// The failure: a session waits for room in its outgoing queue before it reads on: in its start (a channel's
+/// membership, the Join of a folder or channel it is joining), in its reader (the answer to a ChatJoin) or in its
+/// applier (a changed membership told to the sessions), which stops the reader in turn. With that queue full (a full
+/// index send) and the peer not reading either (waiting the same way), neither side ever reads again, the session
+/// never ends (the quiet timeout is the reader's), and every new session with that device is refused as "already
+/// connected" until an app restarts. Here A writes nothing and its queue is full from the start: A must still read
+/// everything C sends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_reads_while_its_outgoing_queue_is_full() {
+    let (a, c) = (device("Anna").await, device("Cy").await);
+    let id: FolderId = a.h.chat_new("Family", false).await.unwrap().id.parse().unwrap();
+    join(&c.h, &a.h, &id, Role::ReadWrite, addr(&a)).await;
+    // A joins a channel of C's while C is away: the session's start offers it.
+    let other: FolderId = c.h.chat_new("Other", false).await.unwrap().id.parse().unwrap();
+    let link = c.h.create_invite(&other, Role::ReadWrite, 1, 7).unwrap().link;
+    let c = c.stop().await;
+    a.h.chat_join(&link).await.unwrap();
+    a.h.test_hold_writes(true);
+    let c = c.start("Cy").await;
+    c.h.add_address(&id, addr(&a)).unwrap();
+    // C's user name, signed into the membership it sends A: A's membership changes, and A tells its sessions.
+    let name = |user: &str| {
+        let mut s = c.h.settings();
+        s.user_name = user.into();
+        c.h.set_settings(s).unwrap();
+    };
+    let ah = &a.h;
+    let read = move |user: &'static str| move || ah.members(&id).is_ok_and(|m| m.iter().any(|d| d.user == user));
+    name("Cy K");
+    until(20, "A read C's name", read("Cy K")).await;
+    // C joins a channel of A's while connected: A's reader admits it and answers its ChatJoin.
+    let third: FolderId = a.h.chat_new("Third", false).await.unwrap().id.parse().unwrap();
+    let link = a.h.create_invite(&third, Role::ReadWrite, 1, 7).unwrap().link;
+    c.h.chat_join(&link).await.unwrap();
+    until(20, "A admitted C", || a.h.members(&third).is_ok_and(|m| m.len() == 2)).await;
+    name("Cy L");
+    until(20, "A read C's next name", read("Cy L")).await;
+    a.h.test_hold_writes(false);
+    a.h.shutdown().await;
+    c.h.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_message_in_an_unknown_topic_shows_under_general_until_the_topic_arrives() {
     let (a, b) = (device("Anna").await, device("Bo").await);

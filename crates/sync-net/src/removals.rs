@@ -110,7 +110,7 @@ pub(crate) async fn deliver(ctx: &Arc<Ctx>, f: &Arc<Space>, req: RemoveRequest) 
         if p.device_pk == device {
             cut_off(f, &p).await;
         } else if f.role_of(&p.device_pk) == Some(Role::Owner) {
-            let _ = p.control.send(Message::RemoveRequest(req.clone())).await;
+            p.control.send_now(Message::RemoveRequest(req.clone()));
         }
     }
 }
@@ -119,7 +119,7 @@ pub(crate) async fn deliver(ctx: &Arc<Ctx>, f: &Arc<Space>, req: RemoveRequest) 
 /// over it.
 pub(crate) async fn cut_off(f: &Space, p: &PeerHandle) {
     if f.kind == SpaceKind::Folder {
-        let _ = p.control.send(Message::Close(Close { reason: "an admin of the folder asked to remove this device".into() })).await;
+        p.control.send_now(Message::Close(Close { reason: "an admin of the folder asked to remove this device".into() }));
     } else {
         p.folders.write().unwrap_or_else(|e| e.into_inner()).remove(&f.id);
     }
@@ -132,7 +132,7 @@ pub(crate) async fn send_waiting(f: &Space, p: &PeerHandle) {
     }
     let waiting: Vec<RemoveRequest> = lock(&f.removals).iter().filter(|x| x.refused.is_none()).map(|x| x.request.clone()).collect();
     for req in waiting {
-        let _ = p.control.send(Message::RemoveRequest(req)).await;
+        p.control.send_now(Message::RemoveRequest(req));
     }
 }
 
@@ -206,7 +206,7 @@ pub(crate) async fn on_request(ctx: &Arc<Ctx>, peer: &Arc<PeerHandle>, f: Arc<Sp
     if let Some(why) = refused.as_mut() {
         why.truncate(why.floor_char_boundary(MAX_REMOVE_REASON));
     }
-    let _ = peer.control.send(Message::RemoveReply(RemoveReply { folder_id: f.id, device: req.device, refused })).await;
+    peer.control.send_now(Message::RemoveReply(RemoveReply { folder_id: f.id, device: req.device, refused }));
 }
 
 /// On the admin's device: `peer` answered. Only an owner's device's answer counts (any other member could otherwise

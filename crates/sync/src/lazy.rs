@@ -884,6 +884,12 @@ impl Streams {
             || self.chunks.get(path).is_some_and(|c| c.remaining.is_empty())
     }
 
+    /// A job for `path` is taken and has not ended yet: it waits its turn in a lane, or runs. A path that has none and is
+    /// not [`Self::finished`] either has nothing on its way here, or was placed and its download let go of.
+    pub fn job_taken(&self, path: &str) -> bool {
+        self.running.contains_key(path)
+    }
+
     /// What the jobs' state holds of `path`, in words (for a fetch that gives up to say where its files were): its job
     /// noted, running (how many), whole, prepared, being placed, its chunks (how many still to come), cut off, failed
     /// (why), ended and not looked at yet, the bytes its temp file holds; "nothing" when none of these.
@@ -1025,8 +1031,11 @@ impl Streams {
     /// missing, or places the file; failed, it says why. Needs no core: a round never holds up a job's end.
     pub fn job_ended(&mut self, path: &str, end: JobEnd, now_ns: i64) {
         self.whole.remove(path);
-        // What its temp file holds still counts (its job said how much); an end that keeps nothing, nothing.
-        let kept = matches!(&end, JobEnd::Stream(StreamEnd::Done(_) | StreamEnd::Waiting(Some(_))) | JobEnd::Chunks(ChunksEnd::Fetched(_)));
+        // What its temp file holds still counts (its job said how much); an end that keeps nothing, nothing. Nor is a
+        // path kept that has nothing here (a download cut off before its first byte came): every settling looks at what
+        // is kept ([`Self::keep_here`]), and a listing's jobs cut off while its device is busy would be all of them.
+        let kept = matches!(&end, JobEnd::Stream(StreamEnd::Done(_) | StreamEnd::Waiting(Some(_))) | JobEnd::Chunks(ChunksEnd::Fetched(_)))
+            && self.here.get(path).is_some_and(|(_, b)| *b > 0);
         if !kept {
             self.forget_here(path);
         }

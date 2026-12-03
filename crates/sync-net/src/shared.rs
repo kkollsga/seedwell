@@ -348,6 +348,13 @@ pub struct FolderShared {
     pub pulls_begun: std::sync::atomic::AtomicU64,
     /// And over.
     pub pulls_over: std::sync::atomic::AtomicU64,
+    /// How many times the folder's loop woke so far (tests: a loop that wakes at once, again and again).
+    pub loop_turns: std::sync::atomic::AtomicU64,
+    /// The step of the pull's retry as the last pull ended, in ms (0: none) (tests: a path waiting for a device left
+    /// without a retry, or with one backed off for each change).
+    pub retry_step_ms: AtomicU64,
+    /// The pulls a change asked for (`fresh`) that are over.
+    pub pulls_fresh: AtomicU64,
     /// On demand: the paths kept on this device (a copy of the core's, for listing items without it).
     pub pins: Mutex<std::collections::BTreeSet<String>>,
     /// On demand: the items a host lists, read from `index` (never waiting for the core).
@@ -372,6 +379,8 @@ pub struct FolderShared {
     /// The runtime pulls: a full pass when a peer's index (or anything else) changed what we need
     /// ([`PullWake::notify_one`]), a placing pass when only jobs ended ([`PullWake::jobs_settled`]).
     pub remote_changed: PullWake,
+    /// A peer's index batches waiting for the core go before the next pull round ([`IndexTurn`]).
+    pub index_turn: IndexTurn,
     /// What the runtime is doing, for the snapshot.
     pub live: Mutex<Live>,
     /// Who listed the folder, as its index says, read off the status's thread ([`ListedLook`]).
@@ -393,6 +402,8 @@ pub struct FolderShared {
     pub fetches: Mutex<Fetches>,
     /// Tests only: each batch an index session announces starts with this pause.
     pub announce_pause: Mutex<std::time::Duration>,
+    /// Tests only: while set, an index session does not announce a batch after the first of its send until it is cleared.
+    pub announce_hold: AtomicBool,
     /// Tests only: each host's write (`od_write`) pauses this long with the content in place and the core held, before
     /// reading it in (as a big file's hashing takes).
     pub write_wait: Mutex<std::time::Duration>,
@@ -415,14 +426,145 @@ pub struct FolderShared {
 
 /// What wakes a folder's pulls ([`FolderShared::remote_changed`]), and why: a full pass reads and checks every need, a
 /// placing pass only the files whose downloads finished (`FolderCore::place`). Anything that may have changed what the
-/// folder needs (a peer's index, a scan, a setting, a request, the ignore file, a retry) asks for a full pass; the
-/// fetch lanes ask for a placing pass when jobs settle. A placing pass runs only when nothing asked for a full one since
-/// the last full pass began, so it never stands in for one.
+/// folder needs (a scan, a setting, a request, the ignore file, a retry) asks for a full pass; a peer's index batch asks
+/// for one that may wait its turn ([`PullKind::Index`]); the fetch lanes ask for a placing pass when jobs settle. A
+/// placing pass runs only when nothing asked for a full one since the last full pass began, or while a full pass for a
+/// peer's index waits its turn, so it never stands in for one.
 #[derive(Default)]
 pub struct PullWake {
     notify: Notify,
     full: AtomicBool,
+    index: AtomicBool,
     placing: AtomicBool,
+}
+
+/// Lets a peer's index batches take the folder's core before pull rounds ([`FolderShared::index_turn`]). A device's
+/// first sync of a big folder gets the list in batches of [`seedwell_sync_proto::msg::MAX_INDEX_ENTRIES`] while the
+/// pulls it starts run rounds that each read every need. The core's lock favours neither, and a pass's rounds one after
+/// the other (each locks again at once, and each finds the directories of the batches just in to make, so the pass went
+/// on) held the batches up for most of the pass: the list of 100 000 files took 44 s to come in, not 4. So a round
+/// waits while a batch waits for the core ([`Self::let_pass`]), a round ends within a few hundred steps when one does
+/// ([`Self::round_end`], given to the core), and a pass ends after a round that a batch waited for
+/// ([`Self::cut_short`]): its jobs go to the lanes at once, and what it left is a later pass's, which the batch's
+/// applier asks for ([`Self::take_cut`]). The full pass after a cut goes to its end ([`Self::begin_full_pass`]): while
+/// a list streams in, a batch nearly always waits, and passes cut one after the other would leave the pull standing
+/// until the list ends; so at most every other pass is cut. Nothing else changes: a scan step and a host's call take
+/// the core as before, and a batch never waits for a pull (no lock order between them). Clones share one state.
+#[derive(Clone, Default)]
+pub struct IndexTurn(Arc<Turn>);
+
+/// [`IndexTurn`]'s state.
+#[derive(Default)]
+struct Turn {
+    waiting: Mutex<Tickets>,
+    gone: std::sync::Condvar,
+    cut: AtomicBool,
+    /// A pass was cut short: the next full pass goes to its end.
+    whole_next: AtomicBool,
+    /// The full pass running now goes to its end: it lets no batch go first and is not cut.
+    whole: AtomicBool,
+}
+
+/// The batches waiting for the core, each by the ticket it got when it asked ([`IndexTurn::ask`]).
+#[derive(Default)]
+struct Tickets {
+    /// The next ticket.
+    next: u64,
+    /// The tickets of the batches waiting now.
+    open: BTreeSet<u64>,
+}
+
+/// A full pass under way ([`IndexTurn::begin_full_pass`]): over when dropped.
+pub struct FullPass<'a>(&'a Turn);
+
+impl Drop for FullPass<'_> {
+    fn drop(&mut self) {
+        self.0.whole.store(false, Ordering::SeqCst);
+    }
+}
+
+/// A batch's wait for the core ([`IndexTurn::ask`]): over when dropped, right after the core is taken.
+pub struct TurnAsked<'a>(&'a Turn, u64);
+
+impl Drop for TurnAsked<'_> {
+    fn drop(&mut self) {
+        lock(&self.0.waiting).open.remove(&self.1);
+        self.0.gone.notify_all();
+    }
+}
+
+impl IndexTurn {
+    /// A batch is about to wait for the core: pull rounds let it go first until the returned guard is dropped (drop
+    /// it once the core is taken).
+    pub fn ask(&self) -> TurnAsked<'_> {
+        let mut t = lock(&self.0.waiting);
+        let ticket = t.next;
+        t.next += 1;
+        t.open.insert(ticket);
+        TurnAsked(&self.0, ticket)
+    }
+
+    /// Called by a pull, on a blocking thread, before it takes the core for a round: returns once every batch that
+    /// waited for the core when it was called has taken it (at once when none did). Those that ask later go after the
+    /// round: with batches of two peers one after the other, the pull still gets its turn.
+    pub fn let_pass(&self) {
+        if self.0.whole.load(Ordering::SeqCst) {
+            return;
+        }
+        let upto = self.passing_point();
+        self.wait_for(upto);
+    }
+
+    /// The batches waiting now: those [`Self::let_pass`] lets go first.
+    fn passing_point(&self) -> u64 {
+        lock(&self.0.waiting).next
+    }
+
+    /// Returns once every batch that asked before `upto` has taken the core.
+    fn wait_for(&self, upto: u64) {
+        let mut t = lock(&self.0.waiting);
+        while t.open.first().is_some_and(|first| *first < upto) {
+            t = self.0.gone.wait(t).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// Batches waiting for the core now.
+    pub fn waiting(&self) -> usize {
+        lock(&self.0.waiting).open.len()
+    }
+
+    /// Whether the pass running now ends for a batch: one waits for the core, and the pass is not one that goes to its
+    /// end ([`Self::begin_full_pass`]). Asked with the core held.
+    pub fn cut_now(&self) -> bool {
+        !self.0.whole.load(Ordering::SeqCst) && self.waiting() > 0
+    }
+
+    /// For [`seedwell_sync::folder::FolderCore::set_round_end`]: a round ends early when [`Self::cut_now`].
+    pub fn round_end(&self) -> Arc<dyn Fn() -> bool + Send + Sync> {
+        let turn = self.clone();
+        Arc::new(move || turn.cut_now())
+    }
+
+    /// A full pass begins: it goes to its end when the pass before it was cut short (no batch goes first, nothing cuts
+    /// it). Hold the returned guard for the pass.
+    pub fn begin_full_pass(&self) -> FullPass<'_> {
+        let whole = self.0.whole_next.swap(false, Ordering::SeqCst);
+        self.0.whole.store(whole, Ordering::SeqCst);
+        FullPass(&self.0)
+    }
+
+    /// A pass ended early for a waiting batch, with more it could have done: the next batch applied asks for another
+    /// pass (or, in a full send, the send's next pass or its end does), and the next full pass goes to its end. Called
+    /// with the core held, so the batch, which takes the core next, sees it.
+    pub fn cut_short(&self) {
+        self.0.cut.store(true, Ordering::SeqCst);
+        self.0.whole_next.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether a pass was cut short since this was last asked ([`Self::cut_short`]); the asker now owes it a pass.
+    pub fn take_cut(&self) -> bool {
+        self.0.cut.swap(false, Ordering::SeqCst)
+    }
 }
 
 /// The pass a [`PullWake`] asks for.
@@ -432,6 +574,10 @@ pub enum PullKind {
     Full,
     /// The finished downloads alone ([`seedwell_sync::folder::FolderCore::place`]).
     Placing,
+    /// Every need, after a peer's index batch: the runtime runs it at once or, right after another full pass, once as
+    /// long has passed as that pass took (`runtime::Pacing`). A listing of many batches so starts a pass per few
+    /// batches, not one per batch reading every need so far (quadratic in the folder), and its batches get the core.
+    Index,
 }
 
 impl PullWake {
@@ -441,29 +587,45 @@ impl PullWake {
         self.notify.notify_one();
     }
 
+    /// A peer's index batch was stored: a full pass, which may wait its turn ([`PullKind::Index`]).
+    pub fn index_changed(&self) {
+        self.index.store(true, Ordering::SeqCst);
+        self.notify.notify_one();
+    }
+
     /// Jobs came to their end (done, failed, temp file gone): a placing pass, unless a full one is asked for too.
     pub fn jobs_settled(&self) {
         self.placing.store(true, Ordering::SeqCst);
         self.notify.notify_one();
     }
 
-    /// Wakes after [`Self::notify_one`] or [`Self::jobs_settled`]; [`Self::take`] then says which pass.
+    /// Wakes after [`Self::notify_one`], [`Self::index_changed`] or [`Self::jobs_settled`]; [`Self::take`] then says
+    /// which pass.
     pub async fn notified(&self) {
         self.notify.notified().await;
     }
 
-    /// The pass asked for since the last call (a full one wins), and none is asked for any more; `None` when a pass
-    /// that began since took it already.
+    /// The pass asked for since the last call (a full one wins, then a peer's index), and that is asked for no more;
+    /// `None` when a pass that began since took it already. A full pass takes everything asked; [`PullKind::Index`]
+    /// leaves a placing pass asked for, for the runtime to take next when the index's pass waits its turn.
     pub fn take(&self) -> Option<PullKind> {
-        let full = self.full.swap(false, Ordering::SeqCst);
-        let placing = self.placing.swap(false, Ordering::SeqCst);
-        if full {
+        if self.full.swap(false, Ordering::SeqCst) {
+            self.clear();
             Some(PullKind::Full)
-        } else if placing {
+        } else if self.index.swap(false, Ordering::SeqCst) {
+            Some(PullKind::Index)
+        } else if self.placing.swap(false, Ordering::SeqCst) {
             Some(PullKind::Placing)
         } else {
             None
         }
+    }
+
+    /// A full pass begins: it covers whatever was asked for before it.
+    pub fn clear(&self) {
+        self.full.store(false, Ordering::SeqCst);
+        self.index.store(false, Ordering::SeqCst);
+        self.placing.store(false, Ordering::SeqCst);
     }
 }
 
@@ -858,8 +1020,8 @@ pub struct PeerHandle {
     pub local: SocketAddr,
     /// The session's TLS exporter value (folder proofs made later in the session are bound to it).
     pub exporter: [u8; 32],
-    /// Small and urgent messages (index, requests, control).
-    pub control: mpsc::Sender<Message>,
+    /// Small and urgent messages (index, requests, control), in one order for every sender ([`Control`]).
+    pub control: Control,
     /// File data (responses to its requests).
     pub data: mpsc::Sender<Message>,
     next_id: AtomicU32,
@@ -869,6 +1031,20 @@ pub struct PeerHandle {
     reading_held: AtomicBool,
     /// The folders and channels shared over this connection, with the access the peer proved.
     pub folders: RwLock<BTreeMap<FolderId, Access>>,
+    /// The channels linked on this session whose first membership is in its chat queue ([`Self::mark_members_out`]).
+    members_out: watch::Sender<BTreeSet<FolderId>>,
+    /// Per channel, the authors of messages this peer sent that could not post here (not admitted yet, removed, at
+    /// Read only): asked for again over this session once one of them may post ([`crate::chat::ask_again_if_admitted`]).
+    pub ask_again: Mutex<BTreeMap<FolderId, Noted>>,
+    /// Every chat frame for this peer, in one order ([`crate::chat::ChatQueue`]), and its task's state.
+    pub(crate) chat_relay: Mutex<crate::chat::ChatQueue>,
+    /// Wakes the chat queue's task.
+    pub(crate) chat_relay_wake: Notify,
+    /// The relayed frames in the control queue at once ([`RELAY_FRAMES`]): what is sent at once (this device's own
+    /// posts) waits behind only these, not behind a backlog of up to [`CONTROL_ROOM`] frames of a megabyte.
+    pub(crate) relay_room: Arc<tokio::sync::Semaphore>,
+    /// The short answers waiting for room on the data channel (at most [`ASIDES_MAX`], `peer::answer_aside`).
+    pub(crate) asides: Arc<tokio::sync::Semaphore>,
     /// Bytes of our requests not answered yet (to spread requests over peers).
     pub inflight: AtomicU64,
     /// Bytes received and sent over this connection.
@@ -876,7 +1052,7 @@ pub struct PeerHandle {
     /// Bytes sent.
     pub tx_bytes: AtomicU64,
     /// The session ended.
-    pub closed: watch::Sender<bool>,
+    pub closed: Arc<watch::Sender<bool>>,
     /// Its key for private messages, from this session (only over a direct one, `crate::direct::direct_ok`).
     pub direct_key: Mutex<Option<seedwell_sync_proto::direct::DirectKey>>,
     /// Its user's name, from its DirectJoin (empty: none given, or an older Seedwell).
@@ -912,6 +1088,191 @@ pub struct PeerHandle {
     streams_pending: Mutex<HashMap<u32, oneshot::Sender<seedwell_sync_proto::msg::StreamData>>>,
 }
 
+/// The most authors noted for asking again per channel and session ([`Noted`]).
+pub const NOTED_MAX: usize = 256;
+
+/// The authors of a channel's messages that a session sent and that could not post here ([`PeerHandle::ask_again`]):
+/// at most [`NOTED_MAX`] (any key signs a message, so a peer could send messages of ever new authors); past them only
+/// that some were left out, and then any change of the membership asks again. (So a peer that sent messages of more
+/// than that many throwaway keys gets a ChatHave on every later change of that channel's membership in this session:
+/// one frame each, and the answer brings only what this device lacks.)
+#[derive(Debug, Default)]
+pub struct Noted {
+    authors: BTreeSet<[u8; 32]>,
+    any: bool,
+}
+
+impl Noted {
+    /// Notes `authors`.
+    pub(crate) fn note(&mut self, authors: impl IntoIterator<Item = [u8; 32]>) {
+        for a in authors {
+            if self.any {
+                return;
+            }
+            if self.authors.len() >= NOTED_MAX && !self.authors.contains(&a) {
+                self.authors.clear();
+                self.any = true;
+                return;
+            }
+            self.authors.insert(a);
+        }
+    }
+
+    /// The membership changed: ask again now, when one of the authors `may_post` (or some were left out). Asking
+    /// forgets them all (an answer brings their messages again, and those still left out are noted again).
+    pub(crate) fn ask(&mut self, may_post: impl Fn(&[u8; 32]) -> bool) -> bool {
+        let ask = self.any || self.authors.iter().any(may_post);
+        if ask {
+            *self = Noted::default();
+        }
+        ask
+    }
+}
+
+/// The most short answers of a session that may wait for room on its data channel at once (`peer::answer_aside`).
+pub const ASIDES_MAX: usize = 1024;
+
+/// The frames passed on by a session's relay task that wait in its control queue at once ([`PeerHandle::relay_room`]).
+pub const RELAY_FRAMES: usize = 4;
+
+/// How many frames the senders that may send much keep waiting in a session's control queue at once.
+pub const CONTROL_ROOM: usize = 256;
+
+/// The most frames sent at once ([`Control::send_now`]) that may wait in a session's control queue: past it (or past
+/// [`NOW_BYTES_MAX`]) the peer has taken nothing for long, and the session ends.
+pub const NOW_FRAMES_MAX: usize = 4096;
+/// About the most bytes of frames sent at once that may wait in a session's control queue ([`NOW_FRAMES_MAX`]).
+pub const NOW_BYTES_MAX: usize = 16 << 20;
+
+/// A frame in a session's control queue, with the room it takes ([`Control`]; none for one sent at once, counted
+/// instead until it is written).
+pub struct Queued {
+    pub(crate) msg: Message,
+    pub(crate) room: Option<tokio::sync::OwnedSemaphorePermit>,
+    pub(crate) now: Option<NowSlot>,
+    /// Room of another limit it takes until it is written (a relayed frame's, [`PeerHandle::relay_room`]).
+    pub(crate) held: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+/// The frames sent at once that wait in a session's control queue, and about their bytes.
+#[derive(Default)]
+struct NowCount {
+    frames: std::sync::atomic::AtomicUsize,
+    bytes: std::sync::atomic::AtomicUsize,
+}
+
+/// One frame sent at once, counted in [`NowCount`] until it is written (or the queue is dropped).
+pub(crate) struct NowSlot {
+    count: Arc<NowCount>,
+    bytes: usize,
+}
+
+impl Drop for NowSlot {
+    fn drop(&mut self) {
+        self.count.frames.fetch_sub(1, Ordering::SeqCst);
+        self.count.bytes.fetch_sub(self.bytes, Ordering::SeqCst);
+    }
+}
+
+/// About the bytes `m` takes on the wire, for [`NOW_BYTES_MAX`] (the big ones counted by what they carry).
+fn rough_size(m: &Message) -> usize {
+    match m {
+        Message::ChatMessages(c) => c.messages.iter().map(|x| x.body.len() + x.extra.len() + 200).sum(),
+        Message::Members(m) => 256 * m.statements.len(),
+        Message::DirectMessages(d) => 1024 * d.messages.len(),
+        _ => 256,
+    }
+}
+
+/// The session ended: its writer takes nothing more.
+#[derive(Debug)]
+pub struct SessionEnded;
+
+/// A session's queue of small and urgent messages, in one order for every sender. A sender that may send much (an
+/// index, a channel's messages, its own requests) waits for room ([`Self::send`]: at most [`CONTROL_ROOM`] such frames
+/// wait at once, the writer frees one as it writes it). The session's reader and applier, and what they call, never
+/// wait ([`Self::send_now`]): what they send is small and few (an answer to a Join, a membership, a reply), and a
+/// reader that waits for room in its own queue while the peer does the same never reads again, and its session never
+/// ends (its quiet timeout is the reader's).
+pub struct Control {
+    tx: mpsc::UnboundedSender<Queued>,
+    room: Arc<tokio::sync::Semaphore>,
+    now: Arc<NowCount>,
+    /// The session's flag that it ended ([`PeerHandle::closed`]): raised when too much waits ([`NOW_FRAMES_MAX`]).
+    closed: Arc<watch::Sender<bool>>,
+    /// The peer, for the log.
+    who: String,
+}
+
+/// Room taken in a session's control queue ([`Control::reserve`]): what it sends goes in at once.
+pub struct ControlPermit<'a> {
+    tx: &'a mpsc::UnboundedSender<Queued>,
+    room: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl ControlPermit<'_> {
+    /// Queues `msg` in the room taken.
+    pub fn send(self, msg: Message) {
+        let _ = self.tx.send(Queued { msg, room: Some(self.room), now: None, held: None });
+    }
+
+    /// Queues `msg` in the room taken, holding `held` too until it is written.
+    pub(crate) fn send_holding(self, msg: Message, held: tokio::sync::OwnedSemaphorePermit) {
+        let _ = self.tx.send(Queued { msg, room: Some(self.room), now: None, held: Some(held) });
+    }
+}
+
+impl Control {
+    /// A queue with `room` frames for the senders that wait, for the session whose end `closed` says; the receiver
+    /// goes to the session's writer.
+    fn new(room: usize, closed: Arc<watch::Sender<bool>>, who: String) -> (Self, mpsc::UnboundedReceiver<Queued>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        (Control { tx, room: Arc::new(tokio::sync::Semaphore::new(room)), now: Arc::default(), closed, who }, rx)
+    }
+
+    /// Waits for room, then queues `msg`.
+    pub async fn send(&self, msg: Message) -> Result<(), SessionEnded> {
+        self.reserve().await?.send(msg);
+        Ok(())
+    }
+
+    /// Waits for room for one frame. (A session that ended frees its room: its queue is dropped.)
+    pub async fn reserve(&self) -> Result<ControlPermit<'_>, SessionEnded> {
+        if self.tx.is_closed() {
+            return Err(SessionEnded);
+        }
+        let room = self.room.clone().acquire_owned().await.map_err(|_| SessionEnded)?;
+        if self.tx.is_closed() {
+            return Err(SessionEnded);
+        }
+        Ok(ControlPermit { tx: &self.tx, room })
+    }
+
+    /// Queues `msg` if there is room now. False when there is none (or the session ended).
+    pub fn try_send(&self, msg: Message) -> bool {
+        let Ok(room) = self.room.clone().try_acquire_owned() else { return false };
+        self.tx.send(Queued { msg, room: Some(room), now: None, held: None }).is_ok()
+    }
+
+    /// Queues `msg` at once, past the room the waiting senders keep: for the session's reader and applier and what
+    /// they call. False once the session ended. Past [`NOW_FRAMES_MAX`] frames (or [`NOW_BYTES_MAX`]) waiting, the
+    /// peer has taken nothing for long: the session ends, and `msg` is not queued (the next session sends again what
+    /// the peer lacks).
+    pub fn send_now(&self, msg: Message) -> bool {
+        let bytes = rough_size(&msg);
+        let frames = self.now.frames.fetch_add(1, Ordering::SeqCst) + 1;
+        let total = self.now.bytes.fetch_add(bytes, Ordering::SeqCst) + bytes;
+        let slot = NowSlot { count: self.now.clone(), bytes };
+        if frames > NOW_FRAMES_MAX || total > NOW_BYTES_MAX {
+            if !self.closed.send_replace(true) {
+                eprintln!("seedwell sync: the session with {} ends: it has taken nothing for long ({} messages, about {} KiB, wait to go to it)", self.who, frames - 1, (total - bytes) / 1024);
+            }
+            return false;
+        }
+        self.tx.send(Queued { msg, room: None, now: Some(slot), held: None }).is_ok()
+    }
+}
+
 impl PeerHandle {
     /// A handle for a new session; the receivers go to its writer task.
     #[allow(clippy::too_many_arguments)]
@@ -925,11 +1286,11 @@ impl PeerHandle {
         exporter: [u8; 32],
         dialed: bool,
         via: crate::session::Via,
-    ) -> (Arc<Self>, mpsc::Receiver<Message>, mpsc::Receiver<Message>) {
+    ) -> (Arc<Self>, mpsc::UnboundedReceiver<Queued>, mpsc::Receiver<Message>) {
         let lan = via != crate::session::Via::Relay && crate::session::is_lan(remote.ip());
-        let (control, crx) = mpsc::channel(256);
+        let closed = Arc::new(watch::channel(false).0);
+        let (control, crx) = Control::new(CONTROL_ROOM, closed.clone(), format!("{name} ({})", DeviceId::of_public_key(&device_pk)));
         let (data, drx) = mpsc::channel(64);
-        let (closed, _) = watch::channel(false);
         let h = Arc::new(PeerHandle {
             device: DeviceId::of_public_key(&device_pk),
             device_pk,
@@ -948,6 +1309,12 @@ impl PeerHandle {
             pending: Mutex::new(HashMap::new()),
             reading_held: AtomicBool::new(false),
             folders: RwLock::new(BTreeMap::new()),
+            members_out: watch::Sender::new(BTreeSet::new()),
+            ask_again: Mutex::new(BTreeMap::new()),
+            chat_relay: Mutex::new(crate::chat::ChatQueue::default()),
+            chat_relay_wake: Notify::new(),
+            relay_room: Arc::new(tokio::sync::Semaphore::new(RELAY_FRAMES)),
+            asides: Arc::new(tokio::sync::Semaphore::new(ASIDES_MAX)),
             inflight: AtomicU64::new(0),
             rx_bytes: AtomicU64::new(0),
             tx_bytes: AtomicU64::new(0),
@@ -977,6 +1344,55 @@ impl PeerHandle {
     /// The session carries channels (both sides have [`seedwell_sync_proto::msg::FEATURE_CHAT`]).
     pub fn chat(&self) -> bool {
         self.agreed.features & seedwell_sync_proto::msg::FEATURE_CHAT != 0
+    }
+
+    /// Starts sharing channel `id` over this session at `access`: the peer's ChatHave and messages for it are taken
+    /// from now on, and nothing of it goes out until its membership did ([`crate::chat::link_members`]). Never waits (the
+    /// session's reader calls it, and the outgoing queue may be full while the peer reads nothing either).
+    pub fn link_channel(&self, id: FolderId, access: Access) {
+        self.members_out.send_if_modified(|out| out.remove(&id));
+        self.folders.write().unwrap_or_else(|e| e.into_inner()).insert(id, access);
+    }
+
+    /// Channel `id`'s link queued its membership in the session's chat queue (`chat::link_members`, which calls this
+    /// under the queue's lock): its messages may go in behind it, and [`Self::members_out_wait`] returns.
+    pub(crate) fn mark_members_out(&self, id: FolderId) {
+        self.members_out.send_if_modified(|out| out.insert(id));
+    }
+
+    /// Channel `id`'s membership went out on this session ([`Self::mark_members_out`]).
+    pub fn members_went(&self, id: &FolderId) -> bool {
+        self.members_out.borrow().contains(id)
+    }
+
+    /// Waits until channel `id`'s membership went out on this session ([`Self::mark_members_out`]). False when the
+    /// session ended first.
+    pub async fn members_out_wait(&self, id: &FolderId) -> bool {
+        let mut out = self.members_out.subscribe();
+        let mut closed = self.closed.subscribe();
+        tokio::select! {
+            r = out.wait_for(|o| o.contains(id)) => r.is_ok(),
+            _ = closed.wait_for(|c| *c) => false,
+        }
+    }
+
+    /// Sends `msg` (of channel `id`, if it is shared over this session and its membership went out on it; `id` none: a
+    /// membership frame) as there is room, within the chat queue's own room ([`Self::relay_room`]). False when it did
+    /// not go (or the session ended).
+    pub(crate) async fn send_relayed(&self, id: Option<&FolderId>, msg: Message) -> bool {
+        let Ok(held) = self.relay_room.clone().acquire_owned().await else { return false };
+        let Ok(permit) = self.control.reserve().await else { return false };
+        if id.is_some_and(|id| self.access(id).is_none() || !self.members_went(id)) {
+            return false;
+        }
+        permit.send_holding(msg, held);
+        true
+    }
+
+    /// Sends `msg` about channel `id` at once ([`Control::send_now`]) if `id` is shared over this session and its
+    /// membership went out on it: a ChatHave asked again (which no order of frames to the peer depends on).
+    pub fn send_shared_now(&self, id: &FolderId, msg: Message) -> bool {
+        self.access(id).is_some() && self.members_went(id) && self.control.send_now(msg)
     }
 
     /// The access the peer proved in `folder` (or channel), if it shares it with us over this session (none once the
@@ -1021,6 +1437,11 @@ impl PeerHandle {
             return None;
         }
         Some(rx)
+    }
+
+    /// Our requests of chunks and stream pieces the peer has not answered yet.
+    pub fn requests_pending(&self) -> usize {
+        lock(&self.pending).len() + lock(&self.streams_pending).len()
     }
 
     /// The session stops reading (`held`) until the frames it has to apply are taken, or reads again. While it does
@@ -1424,9 +1845,18 @@ pub struct Ctx {
     pub stream_wait: Mutex<std::time::Duration>,
     /// **Tests:** a pause before each chunk this device serves is read (a slow link, a slow device).
     pub serve_wait: Mutex<std::time::Duration>,
+    /// Answers to peers' requests on their way now (`peer::spawn_serving`).
+    pub serves_running: std::sync::atomic::AtomicUsize,
+    /// Answers to peers' requests given up because their folder stopped while they waited (`peer::spawn_serving`).
+    pub serves_cut: std::sync::atomic::AtomicUsize,
+    /// Peers' requests waiting for their session's serving budget now (`peer::serving_budget`).
+    pub budget_waits: std::sync::atomic::AtomicUsize,
     /// **Tests:** chunks of the paths that start with this are not answered while it stands (a device that stopped
     /// sending some files of a batch).
     pub serve_hold: Mutex<Option<String>>,
+    /// The KiB of answers a session has on their way at once (`peer::SERVE_BUDGET_KIB`; **tests:** less, read as a
+    /// session starts).
+    pub serve_budget_kib: std::sync::atomic::AtomicUsize,
     /// **Tests:** a pause in each scan step, the folder's core held (a slow disk under a scan).
     pub scan_hold: Mutex<std::time::Duration>,
     /// **Tests:** a pause at the end of each job of a folder's lanes, its index and files held (a slow disk's flush, a
@@ -1441,6 +1871,8 @@ pub struct Ctx {
     /// **Tests:** a pull round with a finished download to place starts after a pause this long, the folder's core let
     /// go (a round late under load: the bytes are here, their record is not yet).
     pub place_wait: Mutex<std::time::Duration>,
+    /// **Tests:** while set, a pull round with a finished download to place does not start (until the test lets it go).
+    pub place_gate: AtomicBool,
     /// **Tests:** hold queries and rename requests go unanswered, as an earlier Seedwell leaves them.
     pub silent_ondemand: std::sync::atomic::AtomicBool,
     /// Bumped (SeqCst) whenever a folder opens or closes here (pause, resume, stop, reopen, LAN-only, removal,
@@ -1459,6 +1891,38 @@ pub struct Ctx {
     pub setups_waiting: std::sync::atomic::AtomicUsize,
     /// **Tests:** hold queries are answered yes, whatever is held (a member that lies).
     pub yes_to_holds: std::sync::atomic::AtomicBool,
+    /// **Tests:** how a channel link's task runs ([`crate::chat::LINK_LATE`], [`crate::chat::LINK_OLD_ORDER`]; 0: as
+    /// it comes).
+    pub chat_link_mode: std::sync::atomic::AtomicU8,
+    /// **Tests:** the answers to peers' ChatHaves that waited for the membership, and those that went, counted while
+    /// `chat_link_mode` is set.
+    pub chat_haves: watch::Sender<(u64, u64)>,
+    /// **Tests:** channel messages dropped because their author may not post here: not a member (not yet, or not any
+    /// more), or at Read only.
+    pub chat_dropped_cannot_post: AtomicU64,
+    /// **Tests:** the times a session was asked again for a channel's messages ([`crate::chat::ask_again_if_admitted`]).
+    pub chat_asked_again: AtomicU64,
+    /// **Tests:** per device, its sessions the hub loop has told where we are (a new session's news handled).
+    pub hub_told: Mutex<BTreeMap<DeviceId, u64>>,
+    /// **Tests:** `hub_told` counts while set (else it stays empty: no record of every device ever met).
+    pub hub_counting: AtomicBool,
+    /// **Tests:** runs once, in the next batch of channel messages with some an author may not post, after they are
+    /// noted for asking again and before they are looked at again ([`crate::chat`]'s `on_messages`).
+    #[allow(clippy::type_complexity)]
+    pub chat_before_recheck: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// The most message ids that may wait in a session's relay queue ([`crate::chat::RELAY_IDS_MAX`]; **tests:** less).
+    pub relay_ids_max: std::sync::atomic::AtomicUsize,
+    /// **Tests:** the times a session's relay backlog was dropped (to go again from its oldest message).
+    pub relay_dropped: AtomicU64,
+    /// **Tests:** the answers to peers' ChatHaves made so far.
+    pub chat_answers: AtomicU64,
+    /// **Tests:** each frame a session writes waits this long first (a slow link; for sessions started after).
+    pub write_pause: Mutex<std::time::Duration>,
+    /// **Tests:** a session started while writes are held has its outgoing queue filled (as by a full index send).
+    pub writes_filled: AtomicBool,
+    /// **Tests:** sessions write nothing while set, and a session's outgoing queue is full when its channels link (a
+    /// peer that reads nothing, its socket full).
+    pub writes_held: watch::Sender<bool>,
     /// Devices that asked to join this device's devices group with a pairing link it made, waiting for the user to
     /// confirm or refuse (in memory only; each lapses with its link).
     pub pairing: Mutex<Vec<crate::devices::PairRequest>>,
@@ -1472,6 +1936,10 @@ pub struct Ctx {
     pub hold_switch: AtomicBool,
     /// **Tests:** switches waiting there now.
     pub switches_waiting: std::sync::atomic::AtomicUsize,
+    /// **Tests:** a round of the user's devices waits once it has read the group, before it acts on what follows.
+    pub hold_round: AtomicBool,
+    /// **Tests:** rounds waiting there now.
+    pub rounds_waiting: std::sync::atomic::AtomicUsize,
     /// Sessions may still be coming up until then (the service started, the network changed, a session began): a
     /// fetch whose file no connected device has waits for them until then, and says so after (SPEC §7G.11).
     pub settling: Mutex<std::time::Instant>,
@@ -1550,6 +2018,42 @@ impl Drop for Freeing {
 }
 
 #[cfg(test)]
+mod control_tests {
+    use super::*;
+
+    /// The failure: the authors noted for asking again grow without end in a session (any key signs a message, and a
+    /// peer can send messages of ever new ones). Past [`NOTED_MAX`] they must stay bounded, and asking again must
+    /// still happen on the next change.
+    #[test]
+    fn the_authors_noted_for_asking_again_are_bounded() {
+        let mut n = Noted::default();
+        n.note((0..NOTED_MAX as u32).map(|i| { let mut k = [0u8; 32]; k[..4].copy_from_slice(&i.to_be_bytes()); k }));
+        assert!(!n.ask(|_| false), "none may post: nothing to ask");
+        n.note((0..1000u32).map(|i| { let mut k = [1u8; 32]; k[..4].copy_from_slice(&i.to_be_bytes()); k }));
+        assert!(n.authors.len() <= NOTED_MAX, "{} noted", n.authors.len());
+        assert!(n.ask(|_| false), "some were left out: any change asks");
+        assert!(n.authors.is_empty() && !n.any);
+    }
+
+    /// The failure: what the session's reader and applier send at once (memberships, replies, channel messages passed
+    /// on) piles up without end while the peer takes nothing, until the device runs out of memory. Past
+    /// [`NOW_FRAMES_MAX`] waiting frames the session must end.
+    #[tokio::test]
+    async fn a_session_whose_queue_fills_with_what_is_sent_at_once_ends() {
+        let addr: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let agreed = seedwell_sync_proto::msg::Agreed { protocol: seedwell_sync_proto::msg::PROTOCOL, features: 0 };
+        let (peer, _crx, _drx) = PeerHandle::new([7; 32], "X".into(), "Seedwell".into(), agreed, addr, addr, [0; 32], true, crate::session::Via::Tcp);
+        let mut queued = 0;
+        while peer.control.send_now(Message::Ping) {
+            queued += 1;
+            assert!(queued <= NOW_FRAMES_MAX, "no end to what waits");
+        }
+        assert_eq!(queued, NOW_FRAMES_MAX);
+        assert!(peer.is_closed(), "the session ended");
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1584,6 +2088,104 @@ mod tests {
         assert_eq!(w.take(), Some(PullKind::Full));
         w.notified().await;
         assert_eq!(w.take(), None, "the wake left behind runs nothing");
+    }
+
+    /// The failure: a peer's index batch whose full pass waits its turn swallows the end of a download that came with it
+    /// (no placing pass runs meanwhile), or stands in for a full pass something else asked for (a scan's: run late). The
+    /// index's pass is said first and leaves the placing one asked for; anything else that asks for a full pass wins.
+    #[tokio::test]
+    async fn a_peers_batch_leaves_a_jobs_end_to_be_taken_and_never_stands_in_for_a_full_pass() {
+        let w = PullWake::default();
+        w.jobs_settled();
+        w.index_changed();
+        w.notified().await;
+        assert_eq!(w.take(), Some(PullKind::Index));
+        assert_eq!(w.take(), Some(PullKind::Placing), "the job's end, for a placing pass meanwhile");
+        assert_eq!(w.take(), None);
+        w.index_changed();
+        w.notify_one();
+        assert_eq!(w.take(), Some(PullKind::Full), "a full pass asked for runs as one");
+        assert_eq!(w.take(), None, "and it covers the batch");
+        w.index_changed();
+        w.jobs_settled();
+        w.clear();
+        assert_eq!(w.take(), None, "a full pass that began covers both");
+    }
+
+    /// The failures (a hang): a pull that let a peer's index batch go first waits on after the batch took the core (the
+    /// count of waiting batches not lowered: every pull of the folder stands still from then on), or a round goes on
+    /// for as long as it likes while a batch waits. Called as the applier and a pull call them, from their own threads:
+    /// the pull goes on once every batch that waited took the core, and a round's look says a batch waits exactly while
+    /// one does.
+    #[test]
+    fn a_pull_that_let_a_batch_go_first_goes_on_once_the_batch_took_the_core() {
+        let turn = IndexTurn::default();
+        let round_end = turn.round_end();
+        turn.let_pass();
+        assert!(!round_end(), "nobody waits: a round goes on");
+        let (first, second) = (turn.ask(), turn.ask());
+        assert!(round_end(), "a batch waits: a round ends");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let t2 = turn.clone();
+        let pull = std::thread::spawn(move || {
+            t2.let_pass();
+            tx.send(()).unwrap();
+        });
+        drop(first);
+        drop(second);
+        // (A guard against a hang, not a time anything is held to.)
+        rx.recv_timeout(std::time::Duration::from_secs(30)).expect("the pull goes on once the batches took the core");
+        pull.join().unwrap();
+        assert!(!round_end() && turn.waiting() == 0);
+    }
+
+    /// The failure: a pull lets the batches waiting for the core go first until none waits, and with two peers whose
+    /// batches come one after the other none ever stops waiting: the pull stands still for as long as the lists come,
+    /// or gets in only when the timing allows. A pull waits for the batches that waited when it asked, not for those
+    /// that asked after it.
+    #[test]
+    fn a_pull_waits_for_the_batches_before_it_not_for_those_after() {
+        let turn = IndexTurn::default();
+        let first = turn.ask();
+        // The pull asks for its turn now; a batch of the other peer's asks after it, and waits on.
+        let upto = turn.passing_point();
+        let _second = turn.ask();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let t2 = turn.clone();
+        let pull = std::thread::spawn(move || {
+            t2.wait_for(upto);
+            tx.send(()).unwrap();
+        });
+        drop(first);
+        // (A guard against a hang, not a time anything is held to.)
+        rx.recv_timeout(std::time::Duration::from_secs(30)).expect("the pull goes once the batch before it took the core");
+        pull.join().unwrap();
+        assert_eq!(turn.waiting(), 1, "the later batch still waits");
+    }
+
+    /// The failure: while a list streams in, a batch nearly always waits, and every pass is cut short after a few
+    /// hundred steps: the pull never gets through the list it has, and nothing it did not reach is queued. The pass
+    /// after a cut goes to its end (no batch goes first, nothing cuts it), and the one after that may be cut again.
+    #[test]
+    fn the_full_pass_after_one_cut_short_goes_to_its_end() {
+        let turn = IndexTurn::default();
+        let round_end = turn.round_end();
+        let waits = turn.ask();
+        {
+            let _pass = turn.begin_full_pass();
+            assert!(turn.cut_now() && round_end(), "a batch waits: the pass is cut");
+            turn.cut_short();
+        }
+        assert!(turn.take_cut());
+        {
+            let _pass = turn.begin_full_pass();
+            assert!(!turn.cut_now() && !round_end(), "the pass after a cut goes to its end");
+            // (It lets no batch go first: this returns at once though one waits.)
+            turn.let_pass();
+        }
+        let _pass = turn.begin_full_pass();
+        assert!(turn.cut_now(), "and the one after it may be cut again");
+        drop(waits);
     }
 
     /// The failure: a session closed (the service stopped, the device went away) while a download waited for a

@@ -145,7 +145,7 @@ pub struct MessageInfo {
     /// Its images and files (SPEC §7G.7 *Attachments*), in order; `body` is then the caption alone.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<AttachmentInfo>,
-    /// Where its attachments are asked for ([`Place`]): the channel's id, or `dm:<device>` for a private message.
+    /// Where its attachments are asked for ([`crate::room::Place`]): the channel's id, or `dm:<device>` for a private message.
     #[serde(default)]
     pub place: String,
 }
@@ -316,6 +316,9 @@ pub struct ChannelShared {
     pub(crate) blobs: Blobs,
     /// Its messages' files on this device.
     pub(crate) files: Files,
+    /// Held while who may post is decided and messages are queued to the sessions (`on_messages`), and while a change
+    /// of the membership queues its Members (`roles::changed`): each session gets them in the order they happened.
+    pub(crate) order: Mutex<()>,
 }
 
 impl Room for ChannelShared {
@@ -593,6 +596,16 @@ impl Store {
             .collect()
     }
 
+    /// The ids of what the peer lacks ([`Self::missing_for`]), without the messages.
+    pub(crate) fn missing_ids(&self, have: &ChatHave) -> Vec<[u8; 16]> {
+        let theirs: HashMap<&[u8; 32], &AuthorHave> = have.authors.iter().map(|a| (&a.author, a)).collect();
+        self.msgs
+            .values()
+            .filter(|s| s.msg.at_ms >= have.floor_at_ms && !theirs.get(&s.msg.author).is_some_and(|a| a.has(s.msg.seq)))
+            .map(|s| s.msg.id)
+            .collect()
+    }
+
     /// The highest sequence number of `author` held.
     pub(crate) fn highest(&self, author: &[u8; 32]) -> u64 {
         self.seqs.get(author).and_then(|q| q.last().copied()).unwrap_or(0)
@@ -600,6 +613,21 @@ impl Store {
 
     fn key_of(&self, id: &[u8; 16]) -> Option<Key> {
         self.ids.get(id).copied()
+    }
+
+    /// The message `id`, if this device holds it.
+    fn message(&self, id: &[u8; 16]) -> Option<ChatMessage> {
+        self.key_of(id).and_then(|k| self.msgs.get(&k)).map(|s| s.msg.clone())
+    }
+
+    /// When the message `id` arrived here, if this device holds it.
+    fn received_of(&self, id: &[u8; 16]) -> Option<u64> {
+        self.key_of(id).and_then(|k| self.msgs.get(&k)).map(|s| s.received_ms)
+    }
+
+    /// The messages that arrived here at `since` or later, by id.
+    fn ids_since(&self, since: u64) -> Vec<[u8; 16]> {
+        self.msgs.values().filter(|s| s.received_ms >= since).map(|s| s.msg.id).collect()
     }
 
     /// The topic a message shows under: its own if this device knows it, else General (`None`).
@@ -791,6 +819,7 @@ impl SyncHandle {
             wake_dir: self.inner.dir.clone(),
             blobs,
             files,
+            order: Mutex::new(()),
         });
         {
             let mut members = ch.members.write().unwrap_or_else(|e| e.into_inner());
@@ -827,7 +856,7 @@ impl SyncHandle {
             }
             let join = own_chat_join(&self.inner.ctx, &[id], &p.exporter, &p.device_pk);
             if !join.channels.is_empty() {
-                let _ = p.control.send(Message::ChatJoin(join)).await;
+                p.control.send_now(Message::ChatJoin(join));
             }
         }
     }
@@ -1289,12 +1318,21 @@ impl SyncHandle {
         ChatMessage::sign(&self.inner.ctx.key, id, draft).map(|m| m.to_bytes()).unwrap_or_default()
     }
 
-    /// **Tests only:** messages (wire form) arrive for a channel as if a peer passed them on.
+    /// **Tests only:** whether the channel `id` (as it is now) is still in memory, asked later: a channel left must go.
+    #[doc(hidden)]
+    pub fn test_channel_kept(&self, id: &FolderId) -> Box<dyn Fn() -> bool + Send + Sync> {
+        let weak = self.inner.ctx.registry.channel(id).map(|c| Arc::downgrade(&c));
+        Box::new(move || weak.as_ref().is_some_and(|w| w.upgrade().is_some()))
+    }
+
+    /// **Tests only:** messages (wire form) arrive for a channel as if the peer `from` passed them on (over its session,
+    /// when one is up).
     #[doc(hidden)]
     pub async fn test_receive(&self, id: &FolderId, from: DeviceId, messages: &[Vec<u8>]) -> Result<(), SyncError> {
         let c = self.channel(id)?;
         let msgs = messages.iter().filter_map(|b| ChatMessage::from_bytes(b).ok()).collect();
-        on_messages(&self.inner.ctx, from, &c, msgs).await;
+        let session = self.inner.ctx.registry.peer(&from);
+        on_messages(&self.inner.ctx, from, session.as_deref(), &c, msgs).await;
         Ok(())
     }
 
@@ -1401,8 +1439,8 @@ fn info(ctx: &Ctx, c: &ChannelShared, store: &Store, s: &Stored, names: &HashMap
     }
 }
 
-/// Tells watchers about new messages, wakes the agent of the channel, and passes them on to every other
-/// connected member (`from`: the device they came from, which has them).
+/// Tells watchers about new messages and wakes the agent of the channel; this device's own (`from` none) go to every
+/// connected member ([`push_messages`]).
 async fn announce(ctx: &Arc<Ctx>, c: &Arc<ChannelShared>, new: &[ChatMessage], from: Option<DeviceId>, names: &HashMap<DeviceId, Names>) {
     if new.is_empty() {
         return;
@@ -1419,12 +1457,225 @@ async fn announce(ctx: &Arc<Ctx>, c: &Arc<ChannelShared>, new: &[ChatMessage], f
         }
         let _ = ctx.chat_events.send(ChatEvent { message: i, agents });
     }
-    for p in ctx.registry.peers() {
-        if Some(p.device) == from || !p.chat() || p.access(&c.id).is_none() {
-            continue;
+    // This device's own posts go to every connected member; messages from a peer were passed on as they were kept
+    // (`on_messages`, in order with the channel's memberships).
+    if from.is_none() {
+        let ids: Vec<[u8; 16]> = new.iter().map(|m| m.id).collect();
+        // Under the channel's order, as messages from peers are: this device removed (or made Read only) meanwhile
+        // posts nothing more.
+        let _order = lock(&c.order);
+        if !c.may_post(ctx.key.public_key()) {
+            return;
         }
-        for part in batches(new.to_vec()) {
-            let _ = p.control.send(Message::ChatMessages(ChatMessages { channel_id: c.id, messages: part })).await;
+        for p in ctx.registry.peers() {
+            if p.chat() && p.access(&c.id).is_some() {
+                push_messages(ctx, &p, c, ids.clone(), true);
+            }
+        }
+    }
+}
+
+/// The most message ids that may wait in a session's chat queue ([`ChatQueue`]); past them the backlog is dropped and
+/// what came since its oldest message goes again ([`ChatItem::Since`]).
+pub(crate) const RELAY_IDS_MAX: usize = 100_000;
+
+/// A chat frame for a peer, in its session's chat queue ([`ChatQueue`]).
+pub(crate) enum ChatItem {
+    /// A channel's membership, or a channel's owner key right behind the membership that makes the peer an owner.
+    Membership(FolderId, Message),
+    /// Messages of a channel by id, and the earliest arrival here among them: passed on, an answer to the peer's
+    /// ChatHave, or this device's own posts (`own`).
+    Messages { channel: FolderId, ids: Vec<[u8; 16]>, since: u64, own: bool },
+    /// Every message of a channel that arrived here since then (in place of messages dropped, [`RELAY_IDS_MAX`]).
+    Since { channel: FolderId, since: u64 },
+}
+
+/// A session's chat queue: every chat frame for the peer goes through it (its link's first membership too), and its
+/// task sends them in its order as there is room ([`chat_loop`]). The order holds by how items go in:
+///
+/// - a membership item goes at the end: memberships never overtake each other, and no message overtakes a membership
+///   queued before it (a removal that overtook a post made the peer drop the post for good; an owner key that
+///   overtook the membership making the peer an owner was dropped for good);
+/// - messages may overtake messages (the peer keeps a set): this device's own posts go right after the last
+///   membership item (after own posts already there, which keep their order), ahead of messages passed on, so a
+///   backlog to a slow peer never holds them up;
+/// - messages of a channel go in only after its link's membership did ([`link_members`]): before it, the answer to the
+///   peer's ChatHave brings them, which waits for it.
+///
+/// Pushing never waits (the session's reader and applier push), and its task ends with the session.
+#[derive(Default)]
+pub(crate) struct ChatQueue {
+    items: std::collections::VecDeque<ChatItem>,
+    /// The message ids in it.
+    ids: usize,
+    /// The task runs.
+    running: bool,
+}
+
+impl ChatQueue {
+    /// Drops the messages waiting: in each stretch between two membership items, each channel's messages go again
+    /// from the earliest arrival among them, in the place of its first item there. Never across a membership.
+    fn compact(&mut self) {
+        let mut out = std::collections::VecDeque::new();
+        let mut at: HashMap<FolderId, usize> = HashMap::new();
+        for item in self.items.drain(..) {
+            match item {
+                // This device's own posts keep their place (they go ahead of what is passed on).
+                own @ ChatItem::Messages { own: true, .. } => out.push_back(own),
+                ChatItem::Messages { channel, since, .. } | ChatItem::Since { channel, since } => match at.get(&channel) {
+                    Some(&i) => {
+                        if let ChatItem::Since { since: m, .. } = &mut out[i] {
+                            *m = (*m).min(since);
+                        }
+                    }
+                    None => {
+                        at.insert(channel, out.len());
+                        out.push_back(ChatItem::Since { channel, since });
+                    }
+                },
+                m @ ChatItem::Membership(..) => {
+                    // A new stretch: nothing before the membership merges with what comes after it.
+                    at.clear();
+                    out.push_back(m);
+                }
+            }
+        }
+        self.items = out;
+        self.ids = self.items.iter().map(|i| if let ChatItem::Messages { ids, .. } = i { ids.len() } else { 0 }).sum();
+    }
+
+    /// Where an item of channel `channel` goes ahead of what waits: right after that channel's last membership item
+    /// (memberships of other channels say nothing of it) and the own posts behind it, which keep their order. This
+    /// device's own posts go there, and the first membership of a channel linked while a backlog of others waits.
+    fn place_of(&self, channel: &FolderId) -> usize {
+        let mut i = self.items.iter().rposition(|it| matches!(it, ChatItem::Membership(c, _) if c == channel)).map_or(0, |m| m + 1);
+        while matches!(self.items.get(i), Some(ChatItem::Messages { own: true, .. })) {
+            i += 1;
+        }
+        i
+    }
+}
+
+/// Starts the chat queue's task of session `p` if none runs, and wakes it.
+fn wake_queue(ctx: &Arc<Ctx>, p: &Arc<PeerHandle>, q: &mut ChatQueue) {
+    if !q.running {
+        q.running = true;
+        tokio::spawn(chat_loop(ctx.clone(), p.clone()));
+    }
+    p.chat_relay_wake.notify_one();
+}
+
+/// Queues membership frames of channel `channel` (its Members, and its OwnerKey right behind) for session `p`, in this
+/// order and behind everything queued before them. Never waits.
+pub(crate) fn push_membership(ctx: &Arc<Ctx>, p: &Arc<PeerHandle>, channel: FolderId, frames: Vec<Message>) {
+    let mut q = lock(&p.chat_relay);
+    q.items.extend(frames.into_iter().map(|m| ChatItem::Membership(channel, m)));
+    wake_queue(ctx, p, &mut q);
+}
+
+/// Queues the first membership of channel `id` on a link that starts: from now on its messages may go in
+/// ([`push_messages`]). Ahead of a backlog of other channels ([`ChatQueue::place_of`]): nothing of this channel can wait
+/// before it (its messages go in only after it). `members` none: a channel gone here.
+pub(crate) fn link_members(ctx: &Arc<Ctx>, p: &Arc<PeerHandle>, id: FolderId, members: Option<Message>) {
+    let mut q = lock(&p.chat_relay);
+    if let Some(m) = members {
+        let at = q.place_of(&id);
+        q.items.insert(at, ChatItem::Membership(id, m));
+        wake_queue(ctx, p, &mut q);
+    }
+    p.mark_members_out(id);
+}
+
+/// Queues the messages `ids` of channel `c` for session `p` ([`ChatQueue`] says where). Not before the channel's
+/// link put its membership in (the answer to the peer's ChatHave brings them then), and nothing for ids no longer
+/// held here. Past [`RELAY_IDS_MAX`] waiting the backlog is dropped, to go again from its oldest message. Never waits.
+pub(crate) fn push_messages(ctx: &Arc<Ctx>, p: &Arc<PeerHandle>, c: &ChannelShared, ids: Vec<[u8; 16]>, own: bool) {
+    let Some(since) = ({
+        let s = lock(&c.store);
+        ids.iter().filter_map(|id| s.received_of(id)).min()
+    }) else {
+        return;
+    };
+    let mut q = lock(&p.chat_relay);
+    if !p.members_went(&c.id) {
+        return;
+    }
+    q.ids += ids.len();
+    let item = ChatItem::Messages { channel: c.id, ids, since, own };
+    if own {
+        let at = q.place_of(&c.id);
+        q.items.insert(at, item);
+    } else {
+        q.items.push_back(item);
+    }
+    if q.ids > ctx.relay_ids_max.load(std::sync::atomic::Ordering::Relaxed) {
+        q.compact();
+        ctx.relay_dropped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    wake_queue(ctx, p, &mut q);
+}
+
+/// Messages read from the store and sent at once: at most this many ids at a time under its lock.
+const READ_PAGE: usize = 256;
+
+/// A session's chat queue task: sends what is queued, in order, as there is room (at most [`RELAY_FRAMES`] of its
+/// frames wait in the control queue: what goes at once waits behind those only). Messages of a channel no longer
+/// shared with the peer are skipped; they are read from the store as they go, a page at a time (one dropped from the
+/// store meanwhile is not sent). Ends with the session.
+///
+/// [`RELAY_FRAMES`]: crate::shared::RELAY_FRAMES
+async fn chat_loop(ctx: Arc<Ctx>, p: Arc<PeerHandle>) {
+    let mut closed = p.closed.subscribe();
+    loop {
+        if p.is_closed() {
+            return;
+        }
+        let item = {
+            let mut q = lock(&p.chat_relay);
+            let item = q.items.pop_front();
+            if let Some(ChatItem::Messages { ids, .. }) = &item {
+                q.ids -= ids.len();
+            }
+            item
+        };
+        let Some(item) = item else {
+            tokio::select! {
+                _ = p.chat_relay_wake.notified() => continue,
+                _ = closed.wait_for(|c| *c) => return,
+            }
+        };
+        match item {
+            ChatItem::Membership(_, m) => {
+                if !p.send_relayed(None, m).await {
+                    return;
+                }
+            }
+            ChatItem::Messages { channel, ids, .. } => send_ids(&ctx, &p, channel, ids).await,
+            ChatItem::Since { channel, since } => {
+                let ids = ctx.registry.channel(&channel).map(|c| lock(&c.store).ids_since(since)).unwrap_or_default();
+                send_ids(&ctx, &p, channel, ids).await;
+            }
+        }
+    }
+}
+
+/// Sends the messages `ids` of `channel` to `p` as there is room, a page read at a time; nothing when the channel is
+/// no longer shared with it (or gone here: not kept for this).
+async fn send_ids(ctx: &Ctx, p: &PeerHandle, channel: FolderId, ids: Vec<[u8; 16]>) {
+    for page in ids.chunks(READ_PAGE) {
+        if p.access(&channel).is_none() {
+            return;
+        }
+        let Some(c) = ctx.registry.channel(&channel) else { return };
+        let msgs: Vec<ChatMessage> = {
+            let s = lock(&c.store);
+            page.iter().filter_map(|i| s.message(i)).collect()
+        };
+        drop(c);
+        for part in batches(msgs) {
+            if !p.send_relayed(Some(&channel), Message::ChatMessages(ChatMessages { channel_id: channel, messages: part })).await {
+                return;
+            }
         }
     }
 }
@@ -1564,58 +1815,147 @@ pub(crate) fn check_chat_join(ctx: &Ctx, j: &ChatJoin, peer_pk: &[u8; 32], expor
     out
 }
 
-/// Starts sharing a channel over a session: the membership first, then what we hold.
+/// **Tests** ([`Ctx::chat_link_mode`]): a link's task runs only once the answer to the peer's ChatHave went or waits
+/// (as a busy runtime may run the task late).
+pub(crate) const LINK_LATE: u8 = 1;
+/// **Tests:** as [`LINK_LATE`], and the answer does not wait for the membership: the order of Seedwell 0.1.24 and
+/// earlier.
+pub(crate) const LINK_OLD_ORDER: u8 = 2;
+
+/// Starts sharing a channel over a session: the membership first, then what we hold. Never waits (the session's
+/// reader calls it). The channel is shared at once, so the peer's ChatHave and messages are taken, but nothing of it
+/// goes to the peer before its membership ([`link_members`], in the session's chat queue): the answer to its ChatHave
+/// waits for it, and a message passed on before it is left to that answer ([`push_messages`]). The peer drops a
+/// message whose author it may not post.
 pub(crate) fn start_chat_link(ctx: &Arc<Ctx>, peer: &Arc<PeerHandle>, id: FolderId, access: Access) -> tokio::task::JoinHandle<()> {
-    peer.folders.write().unwrap_or_else(|e| e.into_inner()).insert(id, access);
+    peer.link_channel(id, access);
     let (ctx, peer) = (ctx.clone(), peer.clone());
+    let (waiting, answered) = *ctx.chat_haves.borrow();
     tokio::spawn(async move {
-        let Some(c) = ctx.registry.channel(&id) else { return };
+        if ctx.chat_link_mode.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+            let _ = ctx.chat_haves.subscribe().wait_for(|n| n.0 > waiting || n.1 > answered).await;
+        }
+        let Some(c) = ctx.registry.channel(&id) else {
+            link_members(&ctx, &peer, id, None);
+            return;
+        };
         // An owner: the removals this device asked for and still waits for (as a folder's link does).
         crate::removals::send_waiting(&c.space, &peer).await;
         c.members.write().unwrap_or_else(|e| e.into_inner()).insert(peer.device);
         let _ = ctx.hub.send(HubMsg::MemberSeen { folder: id, device: peer.device });
         let statements: Vec<Statement> = c.membership.read().unwrap_or_else(|e| e.into_inner()).statements().cloned().collect();
+        link_members(&ctx, &peer, id, Some(Message::Members(Members { folder_id: id, statements })));
         let have = lock(&c.store).have(id);
-        let _ = peer.control.send(Message::Members(Members { folder_id: id, statements })).await;
-        let _ = peer.control.send(Message::ChatHave(have)).await;
         // A member that may hold images this device waits for, or files it downloads.
         if peer.has(seedwell_sync_proto::msg::FEATURE_BLOBS) {
             let room: Arc<dyn Room> = c.clone();
             crate::blobs::kick(&ctx, &room);
             crate::files::resume(&ctx, &room);
         }
+        // Not kept while the ChatHave waits for room (a slow peer): a channel left meanwhile goes.
+        drop(c);
+        let _ = peer.control.send(Message::ChatHave(have)).await;
     })
 }
 
-/// A peer said what it holds: send what it lacks. A higher sequence number of this device's than we know (this
-/// device lost its store) moves our counter past it.
-pub(crate) async fn on_have(ctx: &Arc<Ctx>, peer: &Arc<PeerHandle>, c: &Arc<ChannelShared>, have: ChatHave) {
+/// A peer said what it holds: send what it lacks, once the channel's membership went out on the session (the peer
+/// drops a message whose author it does not know as a member yet). A higher sequence number of this device's than we
+/// know (this device lost its store) moves our counter past it.
+///
+/// The channel is not kept while this waits (for the membership, for room on a slow peer): one left meanwhile goes.
+pub(crate) async fn on_have(ctx: &Arc<Ctx>, peer: &Arc<PeerHandle>, c: Arc<ChannelShared>, have: ChatHave) {
+    let mode = ctx.chat_link_mode.load(std::sync::atomic::Ordering::SeqCst);
     let me = *ctx.key.public_key();
     if let Some(high) = have.authors.iter().find(|a| a.author == me).and_then(AuthorHave::highest) {
         let mut s = lock(&c.settings);
         s.seq = s.seq.max(high);
     }
-    let missing = lock(&c.store).missing_for(&have);
-    for part in batches(missing) {
-        if peer.control.send(Message::ChatMessages(ChatMessages { channel_id: c.id, messages: part })).await.is_err() {
-            return;
+    let old_order = mode == LINK_OLD_ORDER;
+    if mode != 0 && !old_order && !peer.members_went(&c.id) {
+        ctx.chat_haves.send_modify(|n| n.0 += 1);
+    }
+    let (id, weak) = (c.id, Arc::downgrade(&c));
+    drop(c);
+    if (old_order || peer.members_out_wait(&id).await)
+        && let Some(c) = weak.upgrade()
+    {
+        ctx.chat_answers.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if old_order {
+            let missing = lock(&c.store).missing_for(&have);
+            drop(c);
+            for part in batches(missing) {
+                if peer.control.send(Message::ChatMessages(ChatMessages { channel_id: id, messages: part })).await.is_err() {
+                    break;
+                }
+            }
+        } else {
+            // In the session's chat queue: a membership queued before it (a removal) is not overtaken.
+            let missing = lock(&c.store).missing_ids(&have);
+            push_messages(ctx, peer, &c, missing, false);
         }
+    }
+    if mode != 0 {
+        ctx.chat_haves.send_modify(|n| n.1 += 1);
     }
 }
 
-/// Messages from a peer (`from`): those whose author may post now are kept, told about and passed on.
-pub(crate) async fn on_messages(ctx: &Arc<Ctx>, from: DeviceId, c: &Arc<ChannelShared>, msgs: Vec<ChatMessage>) {
+/// Messages from a peer (`from`, over the session `peer`): those whose author may post now are kept, told about and
+/// passed on. Those of an author this device does not know as a member yet (its admission still on its way: a peer of
+/// Seedwell 0.1.24 or earlier sends them before the membership, another member may pass them on before this device
+/// hears of it) are asked for again over that session once the membership admits one of them
+/// ([`ask_again_if_admitted`]); a removed author's once an owner lets it in again.
+pub(crate) async fn on_messages(ctx: &Arc<Ctx>, from: DeviceId, peer: Option<&PeerHandle>, c: &Arc<ChannelShared>, msgs: Vec<ChatMessage>) {
     let received = now_ms();
     let mut new: Vec<ChatMessage> = Vec::new();
+    let mut unknown: Vec<ChatMessage> = Vec::new();
     let journal = lock(&c.store).journal.clone();
+    // Who may post is decided, and what is kept passed on, under the channel's order: a change of the membership
+    // queues its Members to the sessions under it too, so one applied meanwhile goes behind these messages, and one
+    // applied before decided them.
+    // (Signatures checked before: not while other sessions' messages and memberships wait for the order.)
+    let msgs: Vec<ChatMessage> = msgs.into_iter().filter(|m| m.verify(&c.id)).collect();
+    let order = lock(&c.order);
     for m in msgs {
-        if !m.verify(&c.id) || !c.may_post(&m.author) {
+        if !c.may_post(&m.author) {
+            unknown.push(m);
             continue;
         }
         if lock(&c.store).insert(m.clone(), received) {
             new.push(m);
         }
     }
+    if !unknown.is_empty() {
+        // Noted per author that may not post now: one not admitted yet, one at Read only (it may be let write), one
+        // removed (a channel's owner may let it in again: a later grant). Until it may post it is never asked for.
+        if let Some(p) = peer {
+            lock(&p.ask_again).entry(c.id).or_default().note(unknown.iter().map(|m| m.author));
+        }
+        // (Tests: something happens between the note and the second look.)
+        let hook = lock(&ctx.chat_before_recheck).take();
+        if let Some(hook) = hook {
+            hook();
+        }
+        // Admitted meanwhile: kept now. Otherwise the change that admits the author comes after the note, and sees it.
+        // The note stays: it may be another batch's too, whose messages that change must still ask for (taken off
+        // here, a change between its `add` and its look at the sessions found nothing), and a note left costs at most
+        // one ChatHave more.
+        for m in unknown {
+            if !c.may_post(&m.author) {
+                ctx.chat_dropped_cannot_post.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            } else if lock(&c.store).insert(m.clone(), received) {
+                new.push(m);
+            }
+        }
+    }
+    if !new.is_empty() {
+        let ids: Vec<[u8; 16]> = new.iter().map(|m| m.id).collect();
+        for p in ctx.registry.peers() {
+            if p.device != from && p.chat() && p.access(&c.id).is_some() {
+                push_messages(ctx, &p, c, ids.clone(), false);
+            }
+        }
+    }
+    drop(order);
     // A batch is written at once, after the store is let go (as `ChannelShared::keep` writes one).
     let upto = journal.queued();
     if let Err(e) = write_through(&c.store, &journal, upto) {
@@ -1626,6 +1966,28 @@ pub(crate) async fn on_messages(ctx: &Arc<Ctx>, from: DeviceId, c: &Arc<ChannelS
         crate::blobs::kick(ctx, &room);
     }
     announce(ctx, c, &new, Some(from), &seen_names(ctx)).await;
+}
+
+/// The membership of channel `c` changed: the session `p` is asked again for what it holds if it sent messages of an
+/// author that could not post then (not admitted yet, removed, at Read only), who may post now. True when it asked.
+pub(crate) fn ask_again_if_admitted(ctx: &Ctx, c: &ChannelShared, p: &PeerHandle) -> bool {
+    let ask = {
+        let mut notes = lock(&p.ask_again);
+        let Some(noted) = notes.get_mut(&c.id) else { return false };
+        // (An answer brings their messages again, and those of authors that still may not post are noted again. Kept
+        // while none may post: a removed one may be let in again, one at Read only let write.)
+        let ask = noted.ask(|a| c.may_post(a));
+        if ask {
+            notes.remove(&c.id);
+        }
+        ask
+    };
+    if ask {
+        ctx.chat_asked_again.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let have = lock(&c.store).have(c.id);
+        p.send_shared_now(&c.id, Message::ChatHave(have));
+    }
+    ask
 }
 
 /// Devices' names as this device knows them now: as last seen in a private conversation, then from a session's
@@ -1856,7 +2218,7 @@ mod tests {
         let store = Store::open(dir.path().join("x.chat"), (10, MAX_BYTES), seal()).unwrap();
         let blobs = Blobs::new(dir.path().join("x.blobs"), seal());
         let files = Files::open(dir.path().join("x.files"), seal());
-        let c = ChannelShared { space: Arc::new(space), store: Mutex::new(store), settings: Mutex::new(Settings::default()), wake: Mutex::new(None), wake_dir: dir.path().to_path_buf(), blobs, files };
+        let c = ChannelShared { space: Arc::new(space), store: Mutex::new(store), settings: Mutex::new(Settings::default()), wake: Mutex::new(None), wake_dir: dir.path().to_path_buf(), blobs, files, order: Mutex::new(()) };
         // More than a pipe holds, to a command that never reads: stopped after its time.
         let started = std::time::Instant::now();
         let sleep = if cfg!(windows) { "ping -n 61 127.0.0.1 >NUL" } else { "sleep 60" };

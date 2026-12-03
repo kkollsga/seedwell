@@ -36,12 +36,59 @@ const RETRY_MAX: Duration = Duration::from_secs(300);
 const PULL_WINDOW: u64 = 64 << 20;
 /// Pull rounds in one go (each round re-plans; a round that does nothing ends it).
 const MAX_ROUNDS: usize = 64;
+/// The longest a full pass for a peer's index batch waits for its turn ([`Pacing`]).
+const PACE_MAX: Duration = Duration::from_secs(5);
 /// A scan step holds the folder's core about this long at most (plus the one file it is on), then commits and lets go.
 const SCAN_STEP: Duration = Duration::from_millis(100);
 /// The longest a folder's deletes wait to be decided over while the watcher keeps holding removes back.
 const SETTLE_WAIT: Duration = Duration::from_secs(600);
 /// Files this big and bigger are hashed with the core let go (a few ms of reading and more).
 const HASH_APART: u64 = 4 << 20;
+
+/// When a full pass that only a peer's index batch asked for ([`PullKind::Index`]) runs: at once, unless another full
+/// pass ended a moment ago; then once as long has passed since as that pass took (at most [`PACE_MAX`]). A pass reads
+/// every need, so its cost grows with what the folder needs: a listing of a big folder arrives in hundreds of batches,
+/// and a pass after each one would read the whole list so far each time (quadratic: 100 000 files took 26 s to list
+/// instead of 4) while holding the core the batches wait for. Paced, the passes take at most about half of the time,
+/// and what came meanwhile is read once, by the next one.
+#[derive(Default)]
+struct Pacing {
+    /// Not before this: the end of the last full pass plus as long as it took.
+    next: Option<Instant>,
+    /// A peer's index batch asked for a pass that waits for [`Self::next`].
+    waiting: bool,
+}
+
+impl Pacing {
+    /// A full pass ran from `began` to `ended`: it covers every index batch before it.
+    fn ran(&mut self, began: Instant, ended: Instant) {
+        self.next = Some(ended + ended.saturating_duration_since(began).min(PACE_MAX));
+        self.waiting = false;
+    }
+
+    /// A peer's index batch asks for a full pass at `now`: true when it must wait for its turn ([`Self::due`]).
+    fn wait(&mut self, now: Instant) -> bool {
+        let wait = self.next.is_some_and(|t| now < t);
+        self.waiting |= wait;
+        wait
+    }
+
+    /// When the pass that waits for its turn runs.
+    fn due(&self) -> Option<Instant> {
+        self.next.filter(|_| self.waiting)
+    }
+
+    /// Whether the pass that waited for its turn is due at `now`; if so it is taken (it waits no more), whether or not
+    /// it then gets to run: a pass that cannot (the folder missing) or fails leaves nothing due, or the loop would wake
+    /// for it at once, again and again.
+    fn take_due(&mut self, now: Instant) -> bool {
+        let due = self.due().is_some_and(|t| now >= t);
+        if due {
+            self.waiting = false;
+        }
+        due
+    }
+}
 
 fn now_s() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
@@ -110,6 +157,7 @@ pub async fn run(ctx: Arc<Ctx>, f: Arc<FolderShared>, mut stop: watch::Receiver<
     let seed = u64::from_be_bytes(f.id.0[..8].try_into().unwrap_or([0; 8]));
     let mut next_full = Instant::now() + jitter(FULL_SCAN, seed);
     let mut retry: Option<(Instant, Duration)> = None;
+    let mut pacing = Pacing::default();
     let mut last_settle = Instant::now();
 
     let f2 = f.clone();
@@ -120,7 +168,7 @@ pub async fn run(ctx: Arc<Ctx>, f: Arc<FolderShared>, mut stop: watch::Receiver<
     if *stop.borrow() {
         return;
     }
-    pull(&ctx, &f, &mut retry, PullKind::Full).await;
+    pull(&ctx, &f, &mut retry, &mut pacing, PullKind::Full, false).await;
     if *stop.borrow() {
         return;
     }
@@ -133,7 +181,7 @@ pub async fn run(ctx: Arc<Ctx>, f: Arc<FolderShared>, mut stop: watch::Receiver<
         let deadline = agg.next_deadline().map(|d| started + Duration::from_millis(d));
         // Until the watcher runs, the folder looks for changes itself every few seconds.
         let poll = watcher.is_some().then(|| Instant::now() + WATCHER_POLL);
-        let wake = [Some(next_full), deadline, retry.map(|(t, _)| t), poll].into_iter().flatten().min().unwrap_or(next_full);
+        let wake = [Some(next_full), deadline, retry.map(|(t, _)| t), poll, pacing.due()].into_iter().flatten().min().unwrap_or(next_full);
         tokio::select! {
             _ = stop.changed() => {}
             w = async { watcher.as_mut().expect("guarded").await }, if watcher.is_some() => {
@@ -152,12 +200,17 @@ pub async fn run(ctx: Arc<Ctx>, f: Arc<FolderShared>, mut stop: watch::Receiver<
                 None => events = None,
             },
             _ = f.remote_changed.notified() => match f.remote_changed.take() {
-                Some(PullKind::Full) => {
-                    retry = None;
-                    pull(&ctx, &f, &mut retry, PullKind::Full).await;
-                }
+                // A peer's index batch right after a full pass waits its turn (the timer above runs it); finished
+                // downloads are placed meanwhile, and anything else that asked runs.
+                Some(PullKind::Index) if pacing.wait(Instant::now()) => match f.remote_changed.take() {
+                    Some(PullKind::Full) => pull(&ctx, &f, &mut retry, &mut pacing, PullKind::Full, true).await,
+                    Some(PullKind::Placing) => pull(&ctx, &f, &mut retry, &mut pacing, PullKind::Placing, false).await,
+                    Some(PullKind::Index) | None => {}
+                },
+                // (Something changed: if its round waits again, the retry starts over from its first step.)
+                Some(PullKind::Full | PullKind::Index) => pull(&ctx, &f, &mut retry, &mut pacing, PullKind::Full, true).await,
                 // Only jobs ended since: their files are placed, nothing else is read (the retry stays as it was).
-                Some(PullKind::Placing) => pull(&ctx, &f, &mut retry, PullKind::Placing).await,
+                Some(PullKind::Placing) => pull(&ctx, &f, &mut retry, &mut pacing, PullKind::Placing, false).await,
                 // A pass that began since took it.
                 None => {}
             },
@@ -167,12 +220,20 @@ pub async fn run(ctx: Arc<Ctx>, f: Arc<FolderShared>, mut stop: watch::Receiver<
                 let _ = tokio::task::spawn_blocking(move || lock(&f2.core).retry_unsupported()).await;
                 scan(&ctx, &f, "").await;
                 settle_deletes(&f).await;
-                pull(&ctx, &f, &mut retry, PullKind::Full).await;
+                pull(&ctx, &f, &mut retry, &mut pacing, PullKind::Full, false).await;
             }
             _ = tokio::time::sleep_until(wake.into()) => {}
         }
+        f.loop_turns.fetch_add(1, Ordering::Relaxed);
         if f.paused.load(Ordering::Relaxed) {
             set_state(&f, FolderState::Paused);
+            // Nothing runs while it is paused, and resuming scans and pulls it all (`set_paused`): what the timers and
+            // the watcher's events were for is done then. Kept, a deadline that passed (the watcher's events, a retry,
+            // the hourly scan) would wake this loop at once, again and again, for as long as it stays paused.
+            agg = Aggregator::new();
+            retry = None;
+            pacing.waiting = false;
+            next_full = Instant::now() + jitter(FULL_SCAN, seed ^ now_s());
             continue;
         }
         let now = Instant::now();
@@ -211,8 +272,10 @@ pub async fn run(ctx: Arc<Ctx>, f: Arc<FolderShared>, mut stop: watch::Receiver<
         if caught_up {
             lock(&f.live).watching = true;
         }
-        if changed || retry.is_some_and(|(t, _)| now >= t) {
-            pull(&ctx, &f, &mut retry, PullKind::Full).await;
+        // (A peer's index batch whose pass waited for its turn: it is due.)
+        let paced = pacing.take_due(now);
+        if changed || paced || retry.is_some_and(|(t, _)| now >= t) {
+            pull(&ctx, &f, &mut retry, &mut pacing, PullKind::Full, paced).await;
         }
     }
 }
@@ -399,8 +462,13 @@ async fn settle_deletes(f: &Arc<FolderShared>) -> bool {
 /// pulled again. `kind`: full rounds over every need, or placing rounds over the downloads that finished
 /// ([`seedwell_sync::folder::FolderCore::place`]: asked for only when jobs ended and nothing else changed, see
 /// [`crate::shared::PullWake`]). A full pass takes what was asked for before it began: it covers both. After a rescan
-/// the next pass is a full one (the scan may have changed any need).
-async fn pull(ctx: &Arc<Ctx>, f: &Arc<FolderShared>, retry: &mut Option<(Instant, Duration)>, kind: PullKind) {
+/// the next pass is a full one (the scan may have changed any need). A full pass says when it ended to `pacing`.
+///
+/// `fresh`: what the folder needs changed (a peer's index, a batch that waited its turn): a full round left waiting
+/// starts its retry over from the first step. The retry itself stays until a full round has run: a pull that cannot run
+/// (the folder paused or missing) or whose round fails keeps it for later ([`retry_next`]), so a path waiting for a
+/// device is never left without one (a scan that finds the folder back pulls only if something changed).
+async fn pull(ctx: &Arc<Ctx>, f: &Arc<FolderShared>, retry: &mut Option<(Instant, Duration)>, pacing: &mut Pacing, kind: PullKind, fresh: bool) {
     // Counted however the pass ends (a fetch's wait for one begun after its request ends with it).
     struct Over<'a>(&'a FolderShared);
     impl Drop for Over<'_> {
@@ -410,13 +478,31 @@ async fn pull(ctx: &Arc<Ctx>, f: &Arc<FolderShared>, retry: &mut Option<(Instant
     }
     f.pulls_begun.fetch_add(1, Ordering::SeqCst);
     let _over = Over(f);
+    pass(ctx, f, retry, pacing, kind, fresh).await;
+    // (Before it counts as over.)
+    f.retry_step_ms.store(retry.map_or(0, |(_, d)| d.as_millis().max(1) as u64), Ordering::SeqCst);
+    if fresh {
+        f.pulls_fresh.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// [`pull`]'s work.
+async fn pass(ctx: &Arc<Ctx>, f: &Arc<FolderShared>, retry: &mut Option<(Instant, Duration)>, pacing: &mut Pacing, kind: PullKind, fresh: bool) {
     if f.paused.load(Ordering::Relaxed) || lock(&f.live).state == FolderState::Missing {
-        return;
+        return retry_next(retry, PassEnd::NotRun, fresh, Instant::now());
     }
     let mut kind = kind;
+    // When the first full round began (the placing rounds and rescans before it are not what pacing measures).
+    let mut began: Option<Instant> = None;
+    // A full pass after one cut short for a peer's batch goes to its end (`IndexTurn::begin_full_pass`).
+    let mut full_pass = None;
     for _ in 0..3 {
         if kind == PullKind::Full {
-            f.remote_changed.take();
+            full_pass.get_or_insert_with(|| f.index_turn.begin_full_pass());
+            // It covers whatever was asked before it, a peer's batch that waited for its turn too (also if it fails).
+            f.remote_changed.clear();
+            pacing.waiting = false;
+            began.get_or_insert_with(Instant::now);
         }
         let full = kind == PullKind::Full;
         set_state(f, FolderState::Syncing);
@@ -439,21 +525,28 @@ async fn pull(ctx: &Arc<Ctx>, f: &Arc<FolderShared>, retry: &mut Option<(Instant
                 lock(&f2.live).pending = sample_pending(&lock(&f2.core));
             }
             let mut total = PullReport::default();
+            // A round ended early or the pass was cut: it did not reach every need.
+            let mut short = false;
             for _ in 0..MAX_ROUNDS {
                 // (Tests: a round late under load, a finished download waiting for it.)
+                while ctx2.place_gate.load(Ordering::SeqCst) && seedwell_sync::lazy::lock(&f2.jobs).any_finished() {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
                 let late = *lock(&ctx2.place_wait);
                 if !late.is_zero() && seedwell_sync::lazy::lock(&f2.jobs).any_finished() {
                     std::thread::sleep(late);
                 }
                 // The core is held for one round at a time (each round's records are committed at its end): a peer's
                 // index batches, the file provider's changes and a scan step get their turn between rounds.
+                // A peer's index batch waiting for the core goes first (`IndexTurn`).
+                f2.index_turn.let_pass();
                 let mut core = lock(&f2.core);
                 let r = if full { core.pull(&source, &names, PULL_WINDOW)? } else { core.place(&source, &names, PULL_WINDOW)? };
                 // A `.seedwellignore` arrived: what it no longer ignores was never scanned (a whole scan follows).
                 if core.take_ignore_changed() {
                     f2.rescan.notify_one();
                 }
-                let done = r.done;
+                let (done, ended) = (r.done, r.ended_early);
                 merge(&mut total, r);
                 // After each round, so the other devices hear "receiving" while big files still come.
                 if done > 0 {
@@ -482,11 +575,20 @@ async fn pull(ctx: &Arc<Ctx>, f: &Arc<FolderShared>, retry: &mut Option<(Instant
                 if full {
                     lock(&f2.live).pending = sample_pending(&core);
                 }
+                // A peer's index batch waits for the core: the pass ends here, its jobs go to the lanes, and the
+                // rest is a later pass's (`IndexTurn::cut_short`). Noted before the core is let go, so the batch,
+                // which takes it next, sees the note.
+                let cut = (done > 0 || ended) && f2.index_turn.cut_now();
+                if cut {
+                    f2.index_turn.cut_short();
+                }
+                short |= cut || ended;
                 drop(core);
-                if done == 0 || *f2.stopped.borrow() {
+                if done == 0 || cut || *f2.stopped.borrow() {
                     break;
                 }
             }
+            f2.index_turn.let_pass();
             let mut core = lock(&f2.core);
             // A hold that other devices' deletes released (or that a round changed) shows as it is now.
             lock(&f2.live).deletes = core.deletes_held().ok().flatten();
@@ -500,13 +602,19 @@ async fn pull(ctx: &Arc<Ctx>, f: &Arc<FolderShared>, retry: &mut Option<(Instant
             // Issues of earlier pulls whose paths need nothing any more: they are settled.
             let earlier: Vec<String> = lock(&f2.live).pull_issues.keys().cloned().collect();
             let settled: Vec<String> = earlier.into_iter().filter(|p| !core.still_needed(p).unwrap_or(true)).collect();
-            Ok::<_, std::io::Error>((total, seq, settled))
+            Ok::<_, std::io::Error>((total, seq, settled, short))
         })
         .await;
-        let (report, seq, settled) = match res {
+        let (report, seq, settled, short) = match res {
             Ok(Ok(x)) => x,
-            Ok(Err(e)) => return set_error(f, format!("pull: {e}")),
-            Err(e) => return set_error(f, format!("pull: {e}")),
+            Ok(Err(e)) => {
+                retry_next(retry, PassEnd::NotRun, fresh, Instant::now());
+                return set_error(f, format!("pull: {e}"));
+            }
+            Err(e) => {
+                retry_next(retry, PassEnd::NotRun, fresh, Instant::now());
+                return set_error(f, format!("pull: {e}"));
+            }
         };
         if report.done > 0 {
             f.local_seq.send_replace(seq);
@@ -531,18 +639,8 @@ async fn pull(ctx: &Arc<Ctx>, f: &Arc<FolderShared>, retry: &mut Option<(Instant
         // An unsupported path is not retried on a timer: it would fail the same way until its version
         // changes (a pull follows that) or a rescan is asked for.
         let stuck = report.waiting > 0 || !report.failed.is_empty();
-        if full {
-            *retry = if stuck {
-                let next = retry.map_or(RETRY_FIRST, |(_, d)| (d * 2).min(RETRY_MAX));
-                Some((Instant::now() + next, next))
-            } else {
-                None
-            };
-        } else if stuck && retry.is_none() {
-            // A placing pass saw only its own paths: it never clears a retry the last full pass set for the others,
-            // and makes sure one comes for what it left waiting or failed.
-            *retry = Some((Instant::now() + RETRY_FIRST, RETRY_FIRST));
-        }
+        let end = if full { PassEnd::Full { short, stuck } } else { PassEnd::Placing { stuck } };
+        retry_next(retry, end, fresh, Instant::now());
         if report.rescan.is_empty() {
             break;
         }
@@ -552,6 +650,65 @@ async fn pull(ctx: &Arc<Ctx>, f: &Arc<FolderShared>, retry: &mut Option<(Instant
         kind = PullKind::Full;
     }
     settle(f).await;
+    if let Some(began) = began {
+        pacing.ran(began, Instant::now());
+    }
+}
+
+/// How a pull pass ended, for its retry ([`retry_next`]).
+#[derive(Clone, Copy, Debug)]
+enum PassEnd {
+    /// It could not run (the folder paused or missing), or its round failed.
+    NotRun,
+    /// A full pass: `short` when it was cut short for a peer's batch or a round ended early (it did not reach every
+    /// need), `stuck` when something it reached waits or failed.
+    Full { short: bool, stuck: bool },
+    /// A placing pass (only the downloads that finished): `stuck` as for a full one.
+    Placing { stuck: bool },
+}
+
+/// The folder's retry after a pass that ended so. `fresh`: what the folder needs changed (a peer's index, a batch that
+/// waited its turn): a retry starts over from its first step ([`pull`]).
+/// - A full pass that reached every need sets it from what it saw: none when nothing waits or failed, else the next
+///   step of the back-off.
+/// - One cut short never reached the paths past the cut, failed ones among them: the retry stays as it was (one due
+///   already comes its step later, not at once), and there is one, so those paths come again even if nothing else asks
+///   for a pass.
+/// - A placing pass saw only its own paths: it never clears a retry the last full pass set for the others, and makes
+///   sure one comes for what it left waiting or failed.
+/// - A pull that could not run, or whose round failed: a retry it was for comes again later, backed off as a stuck
+///   pass's is (or from its first step when `fresh`). Left as it was, its time already past, the folder's loop would
+///   wake at once and pull again, over and over, until the folder is back (a missing one may wait for the hourly
+///   scan); backed off for every change that comes meanwhile, a few batches would put it minutes away.
+fn retry_next(retry: &mut Option<(Instant, Duration)>, end: PassEnd, fresh: bool, now: Instant) {
+    let backed_off = |d: Duration| if fresh { RETRY_FIRST } else { (d * 2).min(RETRY_MAX) };
+    match end {
+        PassEnd::Full { short: false, stuck } => {
+            *retry = stuck.then(|| {
+                let next = retry.map_or(RETRY_FIRST, |(_, d)| backed_off(d));
+                (now + next, next)
+            });
+        }
+        PassEnd::Full { short: true, .. } => {
+            *retry = Some(match *retry {
+                // Due already (the pass ran for it): its step again from now, or the loop pulls again at once.
+                Some((at, d)) if at <= now => (now + d, d),
+                Some(kept) => kept,
+                None => (now + RETRY_FIRST, RETRY_FIRST),
+            });
+        }
+        PassEnd::Placing { stuck } => {
+            if stuck && retry.is_none() {
+                *retry = Some((now + RETRY_FIRST, RETRY_FIRST));
+            }
+        }
+        PassEnd::NotRun => {
+            if let Some((_, d)) = *retry {
+                let next = backed_off(d);
+                *retry = Some((now + next, next));
+            }
+        }
+    }
 }
 
 /// Queues the jobs the pull rounds want done with the folder's core let go ([`seedwell_sync::lazy::Job`]: streams of
@@ -935,6 +1092,7 @@ fn set_error(f: &FolderShared, e: String) {
 mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
 
     use seedwell_sync::folder::{FolderConfig, FolderCore, RemoteIndex};
     use seedwell_sync::fs::{Fs, MemFs, write_all};
@@ -1062,5 +1220,122 @@ mod tests {
         // Nothing needed: nothing listed.
         let key = FolderSecret::from_bytes([7; 32]);
         assert_eq!(sample_pending(&core(3, &key).1), (Vec::new(), false));
+    }
+
+    /// The failure: a full pass cut short for a peer's batch (it never reached the paths past the cut) clears the retry
+    /// as a pass over every need does when nothing it saw failed, or starts it over for the change it ran for: a failed
+    /// path past the cut is not tried again until something else asks for a pass. A cut pass keeps the retry, and makes
+    /// sure there is one; a pass over every need still clears it or backs it off.
+    #[test]
+    fn a_pass_cut_short_keeps_the_retry_and_makes_sure_of_one() {
+        use super::PassEnd::{Full, NotRun};
+        let now = Instant::now();
+        let backed = Some((now + Duration::from_secs(40), Duration::from_secs(40)));
+        let mut r = backed;
+        super::retry_next(&mut r, Full { short: true, stuck: false }, true, now);
+        assert_eq!(r, backed, "kept as it was");
+        let mut r = None;
+        super::retry_next(&mut r, Full { short: true, stuck: false }, true, now);
+        assert_eq!(r, Some((now + super::RETRY_FIRST, super::RETRY_FIRST)), "one comes for what it did not reach");
+        let mut r = backed;
+        super::retry_next(&mut r, Full { short: false, stuck: false }, false, now);
+        assert_eq!(r, None, "a pass over every need with nothing stuck clears it");
+        let mut r = backed;
+        super::retry_next(&mut r, Full { short: false, stuck: true }, false, now);
+        assert_eq!(r, Some((now + Duration::from_secs(80), Duration::from_secs(80))), "and backs it off when stuck");
+        // A cut pass that ran when the retry was due: its step again from now, not at once (the loop would pull again).
+        let due = Some((now - Duration::from_secs(1), Duration::from_secs(40)));
+        let mut r = due;
+        super::retry_next(&mut r, Full { short: true, stuck: true }, false, now);
+        assert_eq!(r, Some((now + Duration::from_secs(40), Duration::from_secs(40))), "its step again from now");
+        // (A pull that could not run keeps it for later, as before.)
+        let mut r = backed;
+        super::retry_next(&mut r, NotRun, false, now);
+        assert_eq!(r, Some((now + Duration::from_secs(80), Duration::from_secs(80))));
+        let mut r = None;
+        super::retry_next(&mut r, NotRun, true, now);
+        assert_eq!(r, None, "none made for a pull that did nothing");
+    }
+
+    /// A listing of `batches` batches of 1000 entries arrives as the runtime takes it: each batch holds the core
+    /// `apply` to be stored, then asks for a full pass, which holds it `per_need` for each need stored so far. Paced as
+    /// the runtime paces it (or not): the core's time in batches and in passes.
+    fn listing(batches: u32, apply: Duration, per_need: Duration, paced: bool) -> (Duration, Duration) {
+        let mut t = Instant::now();
+        let (mut in_batches, mut in_passes) = (Duration::ZERO, Duration::ZERO);
+        let mut pacing = super::Pacing::default();
+        for k in 1..=batches {
+            t += apply;
+            in_batches += apply;
+            // The timer of a pass that waited for its turn ran out meanwhile, or the batch's own may run.
+            let due = pacing.due().is_some_and(|d| t >= d);
+            if !paced || due || !pacing.wait(t) {
+                let cost = per_need * (k * 1000);
+                pacing.ran(t, t + cost);
+                t += cost;
+                in_passes += cost;
+            }
+        }
+        (in_batches, in_passes)
+    }
+
+    /// The failure: every batch of a peer's index starts a full pull pass, which reads and checks every need stored so
+    /// far while holding the core the next batch waits for: a listing of n batches costs passes over n²/2 batches' worth
+    /// of needs, and B took 26 s to list 100 000 files whose batches took 4 s to store (no file landed meanwhile). Paced,
+    /// the passes hold the core at most about as long as the batches do (plus the last pass), however costly a need is.
+    #[test]
+    fn the_passes_a_listing_starts_hold_the_core_no_longer_than_its_batches() {
+        let apply = Duration::from_millis(35);
+        for per_need in [Duration::from_micros(1), Duration::from_micros(12), Duration::from_micros(100)] {
+            let last = per_need * 100_000;
+            let (batches, passes) = listing(100, apply, per_need, true);
+            assert!(passes <= batches + last.min(super::PACE_MAX) * 2, "{per_need:?} a need: passes {passes:?}, batches {batches:?}");
+            // (Unpaced, the same listing's passes take far longer than its batches: what this test is for.)
+            let (batches, passes) = listing(100, apply, per_need, false);
+            assert!(passes > batches + last * 2, "{per_need:?}: {passes:?}");
+        }
+    }
+
+    /// The failure: a peer's batch that comes right after a full pass is dropped (its new files wait for the retry
+    /// timer, minutes once it has backed off), or waits for longer than that pass took. It waits as long as the pass took
+    /// (at most `PACE_MAX`), then its pass is due; one that comes later runs at once.
+    #[test]
+    fn a_batch_right_after_a_pass_waits_as_long_as_that_pass_took_then_runs() {
+        let t0 = Instant::now();
+        let mut p = super::Pacing::default();
+        assert!(!p.wait(t0), "no pass yet: at once");
+        assert_eq!(p.due(), None);
+        let took = Duration::from_millis(300);
+        p.ran(t0, t0 + took);
+        assert!(p.wait(t0 + took + Duration::from_millis(1)), "right after it: waits");
+        assert_eq!(p.due(), Some(t0 + took * 2), "for as long as it took");
+        assert!(!p.wait(t0 + took * 2), "then it may run");
+        p.ran(t0 + took * 2, t0 + took * 2);
+        assert_eq!(p.due(), None, "a pass ran: nothing waits");
+        // A pass of minutes keeps the next one waiting PACE_MAX at most.
+        let long = Duration::from_secs(600);
+        p.ran(t0, t0 + long);
+        assert!(p.wait(t0 + long));
+        assert_eq!(p.due(), Some(t0 + long + super::PACE_MAX));
+    }
+
+    /// The failure: the pass that waited for its turn comes due, and the pull it starts returns before any round (the
+    /// folder went missing: a drive unplugged) or its round fails (a full disk); nothing said it ran, so it stays due,
+    /// the loop's next wake is already past, and the loop runs pull after pull at full speed until the folder is back.
+    /// Taken when due, it is due no more whether or not it ran; a batch after that waits for its turn again.
+    #[test]
+    fn a_due_pass_that_could_not_run_is_due_no_more() {
+        let t0 = Instant::now();
+        let took = Duration::from_millis(300);
+        let mut p = super::Pacing::default();
+        p.ran(t0, t0 + took);
+        assert!(p.wait(t0 + took));
+        let at = p.due().expect("waits for its turn");
+        assert!(!p.take_due(at - Duration::from_millis(1)), "not before its time");
+        assert!(p.take_due(at), "due");
+        // (The pull returned early: no `ran`.)
+        assert_eq!(p.due(), None, "nothing due any more: the loop sleeps until something happens");
+        assert!(!p.take_due(at + Duration::from_secs(1)));
+        assert!(!p.wait(at + Duration::from_secs(1)), "the next batch, after its time, runs at once");
     }
 }

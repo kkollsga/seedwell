@@ -238,6 +238,52 @@ async fn a_fetch_whose_file_is_recorded_between_its_reads_is_not_given_up() {
     }
 }
 
+/// The failure: a fetch reads its file's record from one snapshot and what the jobs hold of it after, and the round that
+/// places the finished download commits the record after the snapshot and lets go of the download before the second
+/// read: the file is neither here (its record in the snapshot) nor coming (the jobs hold nothing of it), so it seems to
+/// wait on a device, and with the device it came from gone the fetch gives up with "not here yet (no device that has it
+/// is connected)" just as it arrives (the timing pass at utility priority, once in 13 runs, on
+/// `ondemand::a_folder_of_small_files_comes_in_batches_and_each_file_of_a_batch_is_coming_until_it_is_here`). The
+/// round's commit and its end land between the reads every time here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fetch_whose_download_is_placed_between_its_reads_is_not_given_up_once_its_maker_left() {
+    use seedwell_sync_net::service::FetchWait;
+    let film = noise(3_000_000, 10);
+    let (a, b, _fa, _fb, id) = owner_and_member(&[("Film.mkv", film.clone())], false).await;
+    b.h.test_fetch_times(Duration::ZERO, Duration::from_secs(30));
+    // The round that places the download is held until the maker has left (a gate, not a time: how long the maker's
+    // shutdown takes depends on the machine).
+    b.h.test_place_gate(true);
+    let end = Instant::now() + Duration::from_secs(60);
+    loop {
+        assert!(Instant::now() < end, "the download never came");
+        match b.h.od_fetch_wait(&id, "Film.mkv", Duration::from_millis(300)).await {
+            Ok(FetchWait::Coming { .. }) => {}
+            Ok(FetchWait::Here(_)) => panic!("placed while the round was held"),
+            Err(e) => panic!("the fetch gave up while its download came: {e}"),
+        }
+        let p = b.h.od_progress(&id, "Film.mkv").unwrap();
+        if p.done == p.total && !p.here {
+            break;
+        }
+    }
+    a.h.shutdown().await;
+    // (Else nothing is tested: the file would be here before the maker left.)
+    assert!(!b.h.od_progress(&id, "Film.mkv").unwrap().here, "placed before the maker had left");
+    b.h.test_fetch_read_gap(true);
+    b.h.test_place_gate(false);
+    let got = loop {
+        assert!(Instant::now() < end, "never here");
+        match b.h.od_fetch_wait(&id, "Film.mkv", Duration::from_millis(300)).await {
+            Ok(FetchWait::Here(got)) => break got,
+            Ok(FetchWait::Coming { .. }) => {}
+            Err(e) => panic!("the fetch gave up as its download was placed: {e}"),
+        }
+    };
+    assert_eq!(std::fs::read(&got.path).unwrap(), film);
+    b.h.shutdown().await;
+}
+
 /// The failure: a download that came to its end waits for the pull round that places and records it (a round late
 /// under load, a slow flush), and a fetch waiting on it meanwhile gives up with "not here yet": the device it came from
 /// sends nothing more (it is all here), so it counts as stalled; or that device went away, so none that has it is

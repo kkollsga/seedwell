@@ -3,9 +3,9 @@
 //! says how to pick a shape. It measures, it asserts only that every file arrived whole.
 //!
 //! What it is for: a folder of hundreds of thousands of files should pull at the link's speed with little overhead per
-//! file. The report splits the time into A's scan, B learning the index, and the pull itself, and gives the pull's
-//! rate in each tenth of the files: a rate that falls as the folder fills is work that grows with the folder (a step
-//! that lists a directory or reads every need per file), not the link.
+//! file. The report splits the time into A's scan, B learning the index (and when its first files were there), and the
+//! pull itself, and gives the pull's rate in each tenth of the files: a rate that falls as the folder fills is work
+//! that grows with the folder (a step that lists a directory or reads every need per file), not the link.
 //!
 //! Settings (environment):
 //! - `SEEDWELL_BENCH_SHAPE`: `small` (default: files of 1 to 16 KB, 100 to a directory), `flat` (the same files, all in
@@ -172,6 +172,8 @@ async fn pull_bench() {
     let started = Instant::now();
     b.h.add_address(&id, addr(&a)).unwrap();
     let mut listed: Option<Duration> = None;
+    // When the first files were on disk, looked for at every poll until then: how long the pull waited to start.
+    let mut first: Option<Duration> = None;
     // (files there, time) at each tenth of the files.
     let mut tenths: Vec<(u64, Duration)> = Vec::new();
     let mut counted = Instant::now();
@@ -185,6 +187,12 @@ async fn pull_bench() {
             }
             if f.files >= n && f.need_files == 0 && f.state == FolderState::UpToDate {
                 break now;
+            }
+        }
+        if first.is_none() {
+            let d = dest.clone();
+            if tokio::task::spawn_blocking(move || on_disk(&d)).await.unwrap() > 0 {
+                first = Some(now);
             }
         }
         if counted.elapsed() >= Duration::from_secs(1) {
@@ -209,6 +217,7 @@ async fn pull_bench() {
     };
     eprintln!("bench: A scanned in       {:>7.1} s  {}", secs(scan), rate(n, total, scan));
     eprintln!("bench: B knew every file  {:>7.1} s after its first address", secs(listed));
+    eprintln!("bench: first files there  {:>7.1} s after its first address", secs(first.unwrap_or(done)));
     eprintln!("bench: B had every file   {:>7.1} s  {}  ({:.2} ms a file)", secs(done), rate(n, total, done), secs(done) * 1000.0 / n as f64);
     eprintln!("bench: the pull by tenths of the files on disk, counted each second (a rate that falls is work that grows with the folder):");
     let mut before = (0u64, Duration::ZERO);

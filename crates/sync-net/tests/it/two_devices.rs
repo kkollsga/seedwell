@@ -704,6 +704,42 @@ async fn a_folder_moved_while_the_other_device_is_connected_keeps_syncing() {
     b.h.shutdown().await;
 }
 
+/// The failure: a device in the middle of a peer's full send (its first sync of a big folder) holds on to the folder
+/// until that session ends, waiting for the send's end, which never comes once the folder is moved, removed or switched
+/// (its later frames are dropped): the move answers "still busy", a removal leaves the index open. As the user does it:
+/// the folder moved on B while A's list is half in (A waits before each batch), and the move goes through; the moved
+/// folder gets all of A's files after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_folder_moved_in_the_middle_of_a_full_send_moves() {
+    let (a, b) = (device("Alpha").await, device("Beta").await);
+    let (fa, fb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    // More than one batch of the list (`MAX_INDEX_ENTRIES`).
+    let n = seedwell_sync_proto::msg::MAX_INDEX_ENTRIES + 200;
+    std::fs::create_dir_all(fa.path().join("d")).unwrap();
+    for i in 0..n {
+        std::fs::write(fa.path().join(format!("d/f{i:05}.txt")), format!("file {i}")).unwrap();
+    }
+    let st = a.h.add_folder(fa.path().to_path_buf()).await.unwrap();
+    let id: FolderId = st.id.parse().unwrap();
+    until(60, "A has scanned", || a.h.snapshot().folders.iter().any(|f| f.files as usize >= n)).await;
+    // A sends the first batch and holds the rest until the test lets them go: the send is in progress (its end not sent)
+    // for as long as the move takes, whatever the machine's speed.
+    a.h.test_announce_hold(&id, true);
+    let key = a.h.create_invite(&id, Role::ReadWrite, 1, 1).unwrap().link;
+    let dest = fb.path().join("Shared");
+    b.h.join_folder(&key, dest.clone()).await.unwrap();
+    b.h.add_address(&id, addr(&a)).unwrap();
+    let knows = |h: &SyncHandle| h.snapshot().folders.into_iter().find(|f| f.id == id.to_string()).map_or(0, |f| f.files + f.need_files);
+    until(30, "B has the first batch of the list", || knows(&b.h) > 0).await;
+    assert!((knows(&b.h) as usize) < n, "the list half in");
+    let moved = fb.path().join("Moved");
+    b.h.move_folder(&id, moved.clone()).await.expect("the move goes through in the middle of the list");
+    a.h.test_announce_hold(&id, false);
+    until(120, "the moved folder gets all of A's files", || files_below(&moved) == n).await;
+    a.h.shutdown().await;
+    b.h.shutdown().await;
+}
+
 /// Files below `root`, `.seedwell` left out.
 fn files_below(root: &Path) -> usize {
     let mut n = 0;
@@ -947,6 +983,266 @@ async fn only_the_builds_lane_counts_its_local_parts() {
     let _ = a.h.rescan(&id);
     until(30, "B has a.txt", || read(&dest.join("a.txt")).is_some()).await;
     assert!(b.h.test_local_steps(&id) >= 1, "a build of the lane is counted");
+    a.h.shutdown().await;
+    b.h.shutdown().await;
+}
+
+/// The failure: a paused folder's loop keeps the deadlines it had (the watcher's events held for a moment of quiet, a
+/// retry, the hourly scan) and acts on none of them while paused, so once one has passed it wakes at once, again and
+/// again, for as long as the folder stays paused: a core busy for nothing. Paused, it wakes only when something
+/// happens; resumed, it finds what changed meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_paused_folder_does_not_wake_again_and_again_and_finds_its_changes_when_resumed() {
+    let a = device("Alpha").await;
+    let fa = tempfile::tempdir().unwrap();
+    std::fs::write(fa.path().join("first.txt"), b"one").unwrap();
+    let id: FolderId = a.h.add_folder(fa.path().to_path_buf()).await.unwrap().id.parse().unwrap();
+    until(30, "the watcher runs", || a.h.test_watching(&id)).await;
+    a.h.set_paused(&id, true).await.unwrap();
+    // Changes the watcher reports while it is paused: held for 2 s of quiet, a deadline that then passes.
+    let before = a.h.test_loop_turns(&id);
+    for i in 0..5 {
+        std::fs::write(fa.path().join(format!("paused-{i}.txt")), b"two").unwrap();
+    }
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let turns = a.h.test_loop_turns(&id) - before;
+    // (A few for the events themselves; a loop that wakes at once makes millions in these 5 s.)
+    assert!(turns < 200, "{turns} wakes while paused");
+    a.h.set_paused(&id, false).await.unwrap();
+    until(30, "the changes made while paused are scanned", || {
+        a.h.snapshot().folders.first().is_some_and(|f| f.files >= 6 && f.state == FolderState::UpToDate)
+    })
+    .await;
+    a.h.shutdown().await;
+}
+
+/// The failure: a folder waits for a file (its retry timer runs, first step 10 s), and its folder goes missing (a drive
+/// unplugged). When the retry comes due, the pull returns at once (nothing runs while the folder is missing) and leaves
+/// the retry as it was, already past: the loop wakes and pulls again at once, over and over, until the folder is back
+/// (perhaps not before the hourly scan). The retry is backed off instead, as a stuck pull's is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_missing_folder_whose_retry_comes_due_does_not_pull_again_and_again() {
+    let (a, b) = (device("Alpha").await, device("Beta").await);
+    let (fa, fb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    std::fs::write(fa.path().join("a.txt"), vec![5u8; 10_000]).unwrap();
+    let id: FolderId = a.h.add_folder(fa.path().to_path_buf()).await.unwrap().id.parse().unwrap();
+    // B learns of the file and asks for it, and A takes its time: B's pull waits, and its retry timer runs.
+    a.h.test_serve_wait(Duration::from_secs(60));
+    let dest = fb.path().join("Shared");
+    b.h.join_folder(&a.h.create_invite(&id, Role::ReadWrite, 1, 1).unwrap().link, dest.clone()).await.unwrap();
+    b.h.add_address(&id, addr(&a)).unwrap();
+    until(30, "B needs the file", || b.h.snapshot().folders.first().is_some_and(|f| f.need_files >= 1)).await;
+    // Its folder goes missing (its marker gone, as on a drive that is not there).
+    std::fs::remove_dir_all(dest.join(".seedwell")).unwrap();
+    b.h.rescan(&id).unwrap();
+    until(30, "B's folder is missing", || b.h.snapshot().folders.first().is_some_and(|f| f.state == FolderState::Missing)).await;
+    // The retry (10 s after B's pull) comes due meanwhile.
+    let before = b.h.test_loop_turns(&id);
+    tokio::time::sleep(Duration::from_secs(14)).await;
+    let turns = b.h.test_loop_turns(&id) - before;
+    // (A few for the watcher and the timers; a loop that pulls again at once makes millions.)
+    assert!(turns < 200, "{turns} wakes while missing");
+    a.h.shutdown().await;
+    b.h.shutdown().await;
+}
+
+/// The failure: a folder waits for a file (its retry timer runs) and goes missing; a peer's index batch then asks for a
+/// full pull, which drops the retry before it runs (it starts again from its first step after a change) and returns at
+/// once (nothing runs while the folder is missing). The retry is gone: when the folder is back unchanged (its scan
+/// pulls nothing), the file waits for some other change or the hourly scan. A pull that does not get to run keeps it,
+/// and from its first step, however many changes come meanwhile (backed off for each, five batches put it 5 minutes
+/// away).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peers_change_while_the_folder_is_missing_keeps_its_retry() {
+    let (a, b) = (device("Alpha").await, device("Beta").await);
+    let (fa, fb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    std::fs::write(fa.path().join("a.txt"), vec![5u8; 10_000]).unwrap();
+    let id: FolderId = a.h.add_folder(fa.path().to_path_buf()).await.unwrap().id.parse().unwrap();
+    // B learns of the file and asks for it, and A takes its time: B's pull waits, and its retry timer runs.
+    a.h.test_serve_wait(Duration::from_secs(60));
+    let dest = fb.path().join("Shared");
+    b.h.join_folder(&a.h.create_invite(&id, Role::ReadWrite, 1, 1).unwrap().link, dest.clone()).await.unwrap();
+    b.h.add_address(&id, addr(&a)).unwrap();
+    until(30, "B waits for the file, its retry set", || b.h.test_pull_retry(&id).1.is_some()).await;
+    std::fs::remove_dir_all(dest.join(".seedwell")).unwrap();
+    b.h.rescan(&id).unwrap();
+    until(30, "B's folder is missing", || b.h.snapshot().folders.first().is_some_and(|f| f.state == FolderState::Missing)).await;
+    // Peers' changes while it is missing: each asks for a full pull, which cannot run. (Counted are only the pulls a
+    // change asked for: the rescan's own pull, which keeps the retry either way, is not one.)
+    for i in 0..4 {
+        let (over, _) = b.h.test_pull_retry(&id);
+        std::fs::write(fa.path().join(format!("later-{i}.txt")), b"later").unwrap();
+        until(30, "B's pull for A's change is over", || b.h.test_pull_retry(&id).0 > over).await;
+        assert_eq!(b.h.test_pull_retry(&id).1, Some(Duration::from_secs(10)), "the retry is kept, from its first step (change {i})");
+    }
+    a.h.shutdown().await;
+    b.h.shutdown().await;
+}
+
+/// The failure: a device answers a peer's request for a chunk on a task that holds the folder while it waits (the upload
+/// limit, a slow peer taking the answer; here a slow device), and nothing tells it the folder stopped: quitting waits
+/// its 10 s for the folder to close and gives up, and the service started again on the same state finds the folder's
+/// index still in use. Stopping cuts the answer short, and the folder opens again at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stopping_cuts_short_an_answer_that_waits_and_the_folder_opens_again() {
+    let start_in = |state: std::path::PathBuf| async move {
+        let secrets = Arc::new(FileSecrets::new(state.join("secrets")));
+        let mut opts = Options::new(state, "Seedwell test".into(), secrets);
+        opts.default_device_name = "Alpha".into();
+        opts.bind = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        opts.lan_discovery = false;
+        SyncHandle::start(opts).await.unwrap()
+    };
+    let sa = tempfile::tempdir().unwrap();
+    let a = start_in(sa.path().to_path_buf()).await;
+    let b = device("Beta").await;
+    let (fa, fb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    std::fs::write(fa.path().join("a.txt"), vec![5u8; 10_000]).unwrap();
+    let id: FolderId = a.add_folder(fa.path().to_path_buf()).await.unwrap().id.parse().unwrap();
+    // A answers B's request for the file's chunk only after a minute.
+    a.test_serve_wait(Duration::from_secs(60));
+    let dest = fb.path().join("Shared");
+    b.h.join_folder(&a.create_invite(&id, Role::ReadWrite, 1, 1).unwrap().link, dest.clone()).await.unwrap();
+    b.h.add_address(&id, SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), a.port())).unwrap();
+    until(30, "B asks for the file", || b.h.snapshot().folders.first().is_some_and(|f| f.need_files >= 1)).await;
+    until(30, "A's answer waits", || a.test_serves_waiting() >= 1).await;
+    a.shutdown().await;
+    // (B may ask again while it stops: each answer cut counts.)
+    assert!(a.test_serves_cut() >= 1, "the answer that waited is cut short");
+    drop(a);
+    // Started again on the same state: the folder's index is free, and the folder runs.
+    let a = start_in(sa.path().to_path_buf()).await;
+    until(30, "A's folder runs again", || {
+        a.snapshot().folders.first().is_some_and(|f| matches!(f.state, FolderState::UpToDate | FolderState::Syncing | FolderState::Scanning))
+    })
+    .await;
+    a.shutdown().await;
+    b.h.shutdown().await;
+}
+
+/// The failure: a device stops a folder while it is connected (the folder removed, or left) with an answer to a peer's
+/// request waiting, and cuts the answer short without a word: the peer's request waits out its whole time (60 s), its
+/// download then counts as failed and the user sees an issue. Cut short, the answer goes out as busy at once: the
+/// peer's request is answered (it asks another device, or again later).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_folder_stopped_mid_answer_answers_the_peer_busy_at_once() {
+    let (a, b) = (device("Alpha").await, device("Beta").await);
+    let (fa, fb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    std::fs::write(fa.path().join("a.txt"), vec![5u8; 10_000]).unwrap();
+    let id: FolderId = a.h.add_folder(fa.path().to_path_buf()).await.unwrap().id.parse().unwrap();
+    // A answers B's request for the file's chunk only after a minute.
+    a.h.test_serve_wait(Duration::from_secs(60));
+    let dest = fb.path().join("Shared");
+    b.h.join_folder(&a.h.create_invite(&id, Role::ReadWrite, 1, 1).unwrap().link, dest.clone()).await.unwrap();
+    b.h.add_address(&id, addr(&a)).unwrap();
+    until(30, "A's answer waits", || a.h.test_serves_waiting() >= 1).await;
+    until(30, "B's request waits", || b.h.test_requests_pending() >= 1).await;
+    // A stops syncing the folder; the session stays.
+    a.h.remove_folder_here(&id, false).await.unwrap();
+    assert!(a.h.test_serves_cut() >= 1);
+    // (Well inside the request's own 60 s.)
+    until(20, "B's request is answered", || b.h.test_requests_pending() == 0).await;
+    a.h.shutdown().await;
+    b.h.shutdown().await;
+}
+
+/// The failure: the session's reader waits for the serving budget, which answers hold while they wait for room on
+/// the data channel, whose writer waits for the peer to read: two devices that serve each other over a slow link, each
+/// reader waiting for its budget, never read again (and the reader's quiet time does not run while it waits). With the
+/// budget taken and a request waiting for it, the session must still read what the peer sends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_waiting_for_the_serving_budget_does_not_stop_the_session_reading() {
+    let (a, b) = (device("Alpha").await, device("Beta").await);
+    // A has room for one answer at a time, and holds back the answers of the files under "held/".
+    a.h.test_serve_budget(1);
+    let (f1, f2, fb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let one: FolderId = a.h.add_folder(f1.path().to_path_buf()).await.unwrap().id.parse().unwrap();
+    let two: FolderId = a.h.add_folder(f2.path().to_path_buf()).await.unwrap().id.parse().unwrap();
+    b.h.join_folder(&a.h.create_invite(&one, Role::ReadWrite, 1, 1).unwrap().link, fb.path().join("One")).await.unwrap();
+    b.h.join_folder(&a.h.create_invite(&two, Role::ReadWrite, 1, 1).unwrap().link, fb.path().join("Two")).await.unwrap();
+    b.h.add_address(&one, addr(&a)).unwrap();
+    b.h.add_address(&two, addr(&a)).unwrap();
+    until(30, "both joined", || b.h.snapshot().folders.len() == 2 && b.h.snapshot().folders.iter().all(|f| f.state == FolderState::UpToDate)).await;
+    a.h.test_serve_hold(Some("held/"));
+    // Folder one's answer takes the whole budget and waits; folder two's request waits for the budget behind it.
+    std::fs::create_dir(f1.path().join("held")).unwrap();
+    std::fs::write(f1.path().join("held/x.txt"), b"held back").unwrap();
+    until(30, "folder one's answer waits", || a.h.test_serves_waiting() >= 1).await;
+    std::fs::write(f2.path().join("y.txt"), b"two").unwrap();
+    until(30, "folder two's request waits for the budget", || a.h.test_budget_waits() >= 1).await;
+    // B's user name, signed into the membership it sends A.
+    let mut s = b.h.settings();
+    s.user_name = "Beta B".into();
+    b.h.set_settings(s).unwrap();
+    until(20, "A read B's name", || a.h.members(&one).is_ok_and(|m| m.iter().any(|d| d.user == "Beta B"))).await;
+    a.h.test_serve_hold(None);
+    a.h.shutdown().await;
+    b.h.shutdown().await;
+}
+
+/// The failure: a request waiting for the serving budget outlives its session: after a busy peer is gone, each of
+/// up to 1024 of them takes the budget in turn, reads its chunk (up to 16 MiB) from the disk, and only then finds
+/// nobody to send it to. A request waiting when the session ends must stop waiting, and never be served.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_waiting_for_the_serving_budget_is_dropped_when_its_session_ends() {
+    let (a, b) = (device("Alpha").await, device("Beta").await);
+    a.h.test_serve_budget(1);
+    let (f1, f2, fb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let one: FolderId = a.h.add_folder(f1.path().to_path_buf()).await.unwrap().id.parse().unwrap();
+    let two: FolderId = a.h.add_folder(f2.path().to_path_buf()).await.unwrap().id.parse().unwrap();
+    b.h.join_folder(&a.h.create_invite(&one, Role::ReadWrite, 1, 1).unwrap().link, fb.path().join("One")).await.unwrap();
+    b.h.join_folder(&a.h.create_invite(&two, Role::ReadWrite, 1, 1).unwrap().link, fb.path().join("Two")).await.unwrap();
+    b.h.add_address(&one, addr(&a)).unwrap();
+    b.h.add_address(&two, addr(&a)).unwrap();
+    until(30, "both joined", || b.h.snapshot().folders.len() == 2 && b.h.snapshot().folders.iter().all(|f| f.state == FolderState::UpToDate)).await;
+    // Folder one's answer holds the whole budget; folder two's request waits for it.
+    a.h.test_serve_hold(Some("held/"));
+    std::fs::create_dir(f1.path().join("held")).unwrap();
+    std::fs::write(f1.path().join("held/x.txt"), b"held back").unwrap();
+    until(30, "folder one's answer waits", || a.h.test_serves_waiting() >= 1).await;
+    std::fs::write(f2.path().join("y.txt"), b"two").unwrap();
+    until(30, "folder two's request waits for the budget", || a.h.test_budget_waits() >= 1).await;
+    // B goes away: the waiting request goes with its session, while the budget is still held.
+    b.h.shutdown().await;
+    until(20, "the request no longer waits", || a.h.test_budget_waits() == 0).await;
+    a.h.test_serve_hold(None);
+    until(20, "nothing is served any more", || a.h.test_serves_waiting() == 0).await;
+    a.h.shutdown().await;
+}
+
+/// The failure: a peer's request for a folder waits for the session's serving budget (taken by answers of another
+/// folder, behind the upload limit) on the session's read loop, which holds the folder meanwhile: stopping that folder
+/// (a removal, a move, leaving it) waits for it to close until it gives up, and the user is told it is still busy. The
+/// wait holds no folder, a stop ends it (the request is answered busy), and the folder closes at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_waiting_for_the_serving_budget_does_not_keep_its_folder_from_stopping() {
+    let (a, b) = (device("Alpha").await, device("Beta").await);
+    // A has room for one answer at a time, and holds back the answers of the files under "held/".
+    a.h.test_serve_budget(1);
+    a.h.test_stop_wait(Duration::from_secs(3));
+    let (f1, f2, fb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let one: FolderId = a.h.add_folder(f1.path().to_path_buf()).await.unwrap().id.parse().unwrap();
+    let two: FolderId = a.h.add_folder(f2.path().to_path_buf()).await.unwrap().id.parse().unwrap();
+    let (d1, d2) = (fb.path().join("One"), fb.path().join("Two"));
+    b.h.join_folder(&a.h.create_invite(&one, Role::ReadWrite, 1, 1).unwrap().link, d1.clone()).await.unwrap();
+    b.h.join_folder(&a.h.create_invite(&two, Role::ReadWrite, 1, 1).unwrap().link, d2.clone()).await.unwrap();
+    b.h.add_address(&one, addr(&a)).unwrap();
+    b.h.add_address(&two, addr(&a)).unwrap();
+    until(30, "both joined", || b.h.snapshot().folders.len() == 2 && b.h.snapshot().folders.iter().all(|f| f.state == FolderState::UpToDate)).await;
+    a.h.test_serve_hold(Some("held/"));
+    // Folder one's answer takes the whole budget and waits.
+    std::fs::create_dir(f1.path().join("held")).unwrap();
+    std::fs::write(f1.path().join("held/x.txt"), b"held back").unwrap();
+    until(30, "folder one's answer waits", || a.h.test_serves_waiting() >= 1).await;
+    // Folder two's request comes behind it and waits for the budget.
+    std::fs::write(f2.path().join("y.txt"), b"two").unwrap();
+    until(30, "B asks for both", || b.h.test_requests_pending() >= 2).await;
+    until(30, "folder two's request waits for the budget", || a.h.test_budget_waits() >= 1).await;
+    // Folder two moves here: it stops, closes (else "still busy" after the stop's wait) and starts again at its new place.
+    let moved = tempfile::tempdir().unwrap();
+    a.h.move_folder(&two, moved.path().join("Two")).await.expect("folder two stops, closes and moves");
+    until(20, "B's request of folder two is answered", || b.h.test_requests_pending() == 1).await;
+    a.h.test_serve_hold(None);
     a.h.shutdown().await;
     b.h.shutdown().await;
 }

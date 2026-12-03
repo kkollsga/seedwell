@@ -321,6 +321,26 @@ pub(crate) fn read_only_statement(m: &Membership, serials: &mut Serials, on: boo
     if m.read_only() == on { Vec::new() } else { vec![Body::ReadOnly { on, serial: serials.next(), at_s: now_s() }] }
 }
 
+/// Sends the session `p` the membership of `f` (`statements`), and the owner key `key` right behind it, at once; a
+/// channel's through the session's chat queue ([`crate::chat::push_membership`]), in order with every chat frame
+/// queued before them.
+fn send_members(ctx: &Arc<Ctx>, f: &Space, p: &Arc<crate::shared::PeerHandle>, statements: &[Statement], key: Option<&FolderSecret>) {
+    let mut frames = vec![Message::Members(Members { folder_id: f.id, statements: statements.to_vec() })];
+    frames.extend(key.map(|s| Message::OwnerKey(OwnerKey { folder_id: f.id, secret: *s.as_bytes() })));
+    match ctx.registry.channel(&f.id).filter(|_| f.kind == SpaceKind::Channel) {
+        // Under the channel's order: messages decided before this change go to the session before it.
+        Some(c) => {
+            let _order = lock(&c.order);
+            crate::chat::push_membership(ctx, p, f.id, frames);
+        }
+        None => {
+            for m in frames {
+                p.control.send_now(m);
+            }
+        }
+    }
+}
+
 pub(crate) async fn changed(ctx: &Arc<Ctx>, f: &Arc<Space>) {
     let me = *ctx.key.public_key();
     // Admitted (or not named here yet): the others learn this device's name with the statements below.
@@ -397,7 +417,7 @@ pub(crate) async fn changed(ctx: &Arc<Ctx>, f: &Arc<Space>) {
         match f.role_of(&p.device_pk) {
             None => {
                 // Told first, so it knows; then the session ends (a channel only stops being shared over it).
-                let _ = p.control.send(Message::Members(Members { folder_id: f.id, statements: statements.clone() })).await;
+                send_members(ctx, f, &p, &statements, None);
                 // A channel or the devices group only stops being shared over it (the session may carry folders).
                 if f.kind != SpaceKind::Folder {
                     p.folders.write().unwrap_or_else(|e| e.into_inner()).remove(&f.id);
@@ -405,18 +425,19 @@ pub(crate) async fn changed(ctx: &Arc<Ctx>, f: &Arc<Space>) {
                 }
                 let ended = f.membership.read().unwrap_or_else(|e| e.into_inner()).expired(&p.device_pk);
                 let reason = if ended { "this folder is no longer shared" } else { "this device was removed from a folder" }.to_string();
-                let _ = p.control.send(Message::Close(seedwell_sync_proto::msg::Close { reason })).await;
+                p.control.send_now(Message::Close(seedwell_sync_proto::msg::Close { reason }));
             }
             // A device this one (an admin) asked the owners to remove: cut off here until their removal comes.
             Some(_) if crate::removals::waiting(f, &p.device_pk) => crate::removals::cut_off(f, &p).await,
             Some(r) => {
                 crate::removals::send_waiting(f, &p).await;
                 p.folders.write().unwrap_or_else(|e| e.into_inner()).insert(f.id, r.access());
-                let _ = p.control.send(Message::Members(Members { folder_id: f.id, statements: statements.clone() })).await;
-                if r == Role::Owner
-                    && let Some(s) = &secret
+                send_members(ctx, f, &p, &statements, secret.as_ref().filter(|_| r == Role::Owner));
+                // Messages it sent whose author this device did not know: asked for again once one may post.
+                if f.kind == SpaceKind::Channel
+                    && let Some(c) = ctx.registry.channel(&f.id)
                 {
-                    let _ = p.control.send(Message::OwnerKey(OwnerKey { folder_id: f.id, secret: *s.as_bytes() })).await;
+                    crate::chat::ask_again_if_admitted(ctx, &c, &p);
                 }
             }
         }

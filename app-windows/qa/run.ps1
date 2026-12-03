@@ -168,14 +168,22 @@ function CfDehydrate([string]$path) {
 
 function Fail([string]$why) { throw $why }
 
+# A test may note what it last saw in $script:WaitSaw (a status line that did not match yet): a timeout says it, so a
+# failure on a machine nobody can look at (CI) says what was there instead. Each WaitFor has its own (a nested one, such
+# as Qa's, gives the outer one's back when it ends).
+$script:WaitSaw = $null
 function WaitFor([scriptblock]$test, [int]$ms, [string]$what) {
+  $outer = $script:WaitSaw
+  $script:WaitSaw = $null
   $clock = [Diagnostics.Stopwatch]::StartNew()
   while ($clock.ElapsedMilliseconds -lt $ms) {
     $r = & $test
-    if ($r) { return $r }
+    if ($r) { $script:WaitSaw = $outer; return $r }
     Start-Sleep -Milliseconds 100
   }
-  Fail "timed out after $ms ms waiting for $what"
+  $saw = $script:WaitSaw
+  $script:WaitSaw = $outer
+  Fail "timed out after $ms ms waiting for $what$(if ($saw) { "; it last saw: $saw" })"
 }
 
 # A file's text for a check that polls it, or nothing while it is not there or busy: a read never ends a check, and
@@ -3174,7 +3182,7 @@ $checks.chooser = {
   try {
     WaitFor { (List $dir) -join ' ' -match 'awaiting-choice' } 10000 'the torrent to wait for a choice' | Out-Null
     Qa $dir @('window') | Out-Null
-    $shown = WaitFor { $s = Qa $dir @('starting', 'status'); if ($s -match 'starting: shown True, items 1 \[.*Choice') { $s } } 10000 'the notifier with the choice'
+    $shown = WaitFor { $s = Qa $dir @('starting', 'status'); $script:WaitSaw = $s -replace '^.*?starting: ', 'starting: '; if ($s -match 'starting: shown True, items 1 \[.*Choice') { $s } } 10000 'the notifier with the choice'
     Qa $dir @('starting', 'chevron', 'fedora') | Out-Null
     $open = Qa $dir @('starting', 'status')
     if ($open -notmatch '\| picked ') { Fail "the choice block did not open its checklist: $open" }
@@ -3220,7 +3228,15 @@ $checks.chooser = {
   $p = Start-App $dir -QaControl -extra @($fixture.debian)
   try {
     WaitFor { List $dir | Where-Object { $_ -match 'Debian' } } 10000 'the torrent' | Out-Null
-    $count = WaitFor { $s = Qa $dir @('starting', 'status'); if ($s -match 'starting: shown True, items 1 \[.*Countdown') { $s } } 10000 'the notifier with the countdown'
+    try {
+      $count = WaitFor { $s = Qa $dir @('starting', 'status'); $script:WaitSaw = $s -replace '^.*?starting: ', 'starting: '; if ($s -match 'starting: shown True, items 1 \[.*Countdown') { $s } } 10000 'the notifier with the countdown'
+    } catch {
+      # What put it away, if something did: the row (a countdown a dismissal stopped says so) and the notifier's lines.
+      $why = "$_"
+      $row = (List $dir | Where-Object { $_ -match 'Debian' }) -join ' '
+      $lines = (Log $dir | Where-Object { $_ -like '*starting notifier*' }) -join ' | '
+      Fail "$why; the row: $row; app.log: $(if ($lines) { $lines } else { '(no notifier lines)' })"
+    }
     Qa $dir @('starting', 'shift', 'on') | Out-Null
     $shift = Qa $dir @('starting', 'status')
     if ($shift -notmatch 'cancel caption: Keep') { Fail "Shift does not show Cancel's caption: $shift" }

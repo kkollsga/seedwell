@@ -2849,11 +2849,13 @@ async fn a_big_document_saved_by_replace_reaches_the_other_device_as_one_edit() 
     let (a, b, fa, fb, id) = pair().await;
     let doc = b.h.od_item_at(&id, "big.bin").unwrap().unwrap();
     let watch = Watch::new(fa.path().join("big.bin"));
-    b.h.od_delete(&id, "big.bin").await.unwrap();
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    // The saved file is made before the delete: made between the two (48 MB, generated and written in a debug build
+    // on a loaded machine), it took longer than the replace window, and the delete went on its own.
     let src = fb.path().join("saved.bin");
     let big: Vec<u8> = (0..48_000_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
     std::fs::write(&src, &big).unwrap();
+    b.h.od_delete(&id, "big.bin").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(600)).await;
     assert_eq!(b.h.od_write(&id, "big.bin", &src, None).await.unwrap(), "big.bin");
     assert_eq!(b.h.od_item_at(&id, "big.bin").unwrap().unwrap().id, doc.id, "the same item");
     until(60, "A has the saved version", || std::fs::metadata(fa.path().join("big.bin")).is_ok_and(|m| m.len() == big.len() as u64)).await;

@@ -1511,6 +1511,10 @@ impl IndexStore for RedbStore {
         self.apply_with(ops, d)
     }
 
+    fn apply_eventual(&mut self, ops: Vec<Op>) -> io::Result<()> {
+        self.apply_with(ops, Durability::Eventual)
+    }
+
     fn flush(&mut self) -> io::Result<()> {
         self.flush_shared()
     }

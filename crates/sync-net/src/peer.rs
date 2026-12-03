@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use tokio::io::{ReadHalf, WriteHalf};
+use tokio::io::ReadHalf;
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio_rustls::TlsStream;
 use seedwell_sync::folder::RemoteIndex;
@@ -30,14 +30,16 @@ use crate::chat::{CheckedChat, check_chat_join, own_chat_join, start_chat_link};
 use crate::shared::{Ctx, FolderShared, HubMsg, PeerHandle, Space, SpaceKind, lock};
 
 type Rd = Reader<ReadHalf<TlsStream<BoxIo>>>;
-type Wr = Writer<WriteHalf<TlsStream<BoxIo>>>;
 
 /// How long the Hello and Join may take.
 const SETUP_TIMEOUT: Duration = Duration::from_secs(20);
 /// A quiet connection sends a Ping this often (and one with nothing at all for 3× this is dead).
 const PING_EVERY: Duration = Duration::from_secs(90);
+/// A frame that has not finished writing in this time ends the session: the peer pings (its reader is content) but
+/// takes nothing, and every write would wait for it forever ([`write_loop`]).
+const WRITE_STALL: Duration = Duration::from_secs(PING_EVERY.as_secs() * 3);
 /// Bytes of file data being read for one peer's requests at a time.
-const SERVE_BUDGET_KIB: usize = 32 * 1024;
+pub(crate) const SERVE_BUDGET_KIB: usize = 32 * 1024;
 /// About this much index per frame.
 const INDEX_BATCH_BYTES: usize = 1 << 20;
 /// Index frames received and waiting to be applied (beyond this the session stops reading).
@@ -244,6 +246,10 @@ pub async fn run(ctx: Arc<Ctx>, conn: Connected, candidates: Vec<FolderId>, on_u
     let group = checked.devices;
 
     let (peer, crx, drx) = PeerHandle::new(est.peer_pk, hello.device_name, hello.client, agreed, remote, local, est.exporter, dialed, via);
+    // (Tests: a peer that reads nothing, the outgoing queue full from the start.)
+    if *ctx.writes_held.borrow() && ctx.writes_filled.load(Ordering::SeqCst) {
+        while peer.control.try_send(Message::Ping) {}
+    }
     *lock(&peer.user_name) = checked.user_name;
     let old = ctx.plays_0_1_11();
     // What the two Joins covered: a folder is linked only if it is in both.
@@ -264,8 +270,10 @@ pub async fn run(ctx: Arc<Ctx>, conn: Connected, candidates: Vec<FolderId>, on_u
     ctx.settle();
     ctx.sessions.fetch_add(1, Ordering::SeqCst);
 
-    let writer_task = tokio::spawn(write_loop(writer, crx, drx, peer.clone()));
-    let serve = Arc::new(Semaphore::new(SERVE_BUDGET_KIB));
+    let stall = WRITE_STALL;
+    let pause = *lock(&ctx.write_pause);
+    let writer_task = tokio::spawn(write_loop(writer, crx, drx, peer.clone(), ctx.writes_held.subscribe(), stall, pause));
+    let serve = Arc::new(Semaphore::new(ctx.serve_budget_kib.load(Ordering::SeqCst).max(1)));
     let mut links = Vec::new();
     for (folder, access, their) in shared {
         // Offered by the peer, but left out of our Join (it closed while that was made): stale, never linked.
@@ -319,19 +327,19 @@ async fn offer_joining(ctx: &Ctx, peer: &PeerHandle, sent: &BTreeSet<FolderId>) 
                 if !join.folders.is_empty() {
                     lock(&peer.joined).insert(f.id);
                     lock(&peer.offered).insert(f.id);
-                    let _ = peer.control.send(Message::Join(join)).await;
+                    peer.control.send_now(Message::Join(join));
                 }
             }
             SpaceKind::Channel if peer.chat() => {
                 let join = own_chat_join(ctx, &[f.id], &peer.exporter, &peer.device_pk);
                 if !join.channels.is_empty() {
-                    let _ = peer.control.send(Message::ChatJoin(join)).await;
+                    peer.control.send_now(Message::ChatJoin(join));
                 }
             }
             SpaceKind::Devices if peer.has(seedwell_sync_proto::msg::FEATURE_DEVICES) && peer.access(&f.id).is_none() => {
                 let join = crate::devices::own_devices_join(ctx, &[f.id], &peer.device_pk, &peer.exporter, false);
                 if !join.groups.is_empty() {
-                    let _ = peer.control.send(Message::DevicesJoin(join)).await;
+                    peer.control.send_now(Message::DevicesJoin(join));
                 }
             }
             SpaceKind::Channel | SpaceKind::Devices => {}
@@ -654,6 +662,9 @@ async fn send_index(f: &Arc<FolderShared>, peer: &Arc<PeerHandle>, their: JoinFo
             if !pause.is_zero() {
                 tokio::time::sleep(pause).await;
             }
+            while sent > 0 && f.announce_hold.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
             // Before every batch: a delete made while this session announces waits for a save too.
             replace_hold(f).await;
             let f2 = f.clone();
@@ -732,36 +743,53 @@ fn split_by_size(entries: Vec<seedwell_sync_proto::model::IndexEntry>) -> Vec<Ve
     out
 }
 
-async fn write_loop(
-    mut w: Wr,
-    mut control: mpsc::Receiver<Message>,
+/// Writes the session's frames, control first, and a Ping when it is quiet. A frame that has not finished writing in
+/// `stall` ends the session: the reader's quiet time does not see a peer that pings but takes nothing.
+async fn write_loop<W: tokio::io::AsyncWrite + Unpin>(
+    mut w: Writer<W>,
+    mut control: mpsc::UnboundedReceiver<crate::shared::Queued>,
     mut data: mpsc::Receiver<Message>,
     peer: Arc<PeerHandle>,
+    mut held: tokio::sync::watch::Receiver<bool>,
+    stall: Duration,
+    pause: Duration,
 ) {
+    // (Tests: nothing is written while held.)
+    let _ = held.wait_for(|h| !h).await;
     let mut ping = tokio::time::interval(PING_EVERY);
     ping.tick().await;
     loop {
-        let msg = tokio::select! {
+        // (A control frame's room, or its count, is freed once it is written.)
+        let next = tokio::select! {
             biased;
-            m = control.recv() => m,
-            m = data.recv() => m,
-            _ = ping.tick() => Some(Message::Ping),
+            q = control.recv() => q.map(|q| (q.msg, Some((q.room, q.now, q.held)))),
+            m = data.recv() => m.map(|m| (m, None)),
+            _ = ping.tick() => Some((Message::Ping, None)),
         };
-        let Some(msg) = msg else { break };
+        let Some((msg, _taken)) = next else { break };
         let close = matches!(msg, Message::Close(_));
         let size = match &msg {
             Message::Response(r) => r.data.len() as u64,
             _ => 0,
         };
-        if w.send(&msg).await.is_err() {
-            break;
+        // (Tests: a slow link.)
+        if !pause.is_zero() {
+            tokio::time::sleep(pause).await;
+        }
+        match tokio::time::timeout(stall, w.send(&msg)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => break,
+            Err(_) => {
+                eprintln!("seedwell sync: the session with {} ({}) ends: a message to it has not gone out in {:?}", peer.name, peer.device, stall);
+                break;
+            }
         }
         peer.tx_bytes.fetch_add(size, Ordering::Relaxed);
         if close {
             break;
         }
     }
-    let _ = w.shutdown().await;
+    let _ = tokio::time::timeout(stall, w.shutdown()).await;
     peer.close();
 }
 
@@ -774,6 +802,10 @@ async fn read_loop(
     mut sent: BTreeSet<FolderId>,
     links: &mut Vec<tokio::task::JoinHandle<()>>,
 ) -> io::Result<()> {
+    // The session's serving budget, all of it free now: no answer asks for more.
+    let budget = serve.available_permits();
+    // The requests that may wait for it at once ([`serve_request`]).
+    let waiting = Arc::new(Semaphore::new(SERVES_WAITING_MAX));
     let mut closed = peer.closed.subscribe();
     let (apply, queue) = mpsc::channel(APPLY_QUEUE);
     let (failed_tx, mut failed) = oneshot::channel();
@@ -808,7 +840,7 @@ async fn read_loop(
             Message::ChatHave(h) if peer.chat() => {
                 let Some(c) = shared_channel(ctx, peer, &h.channel_id) else { continue };
                 let (ctx2, peer2) = (ctx.clone(), peer.clone());
-                tokio::spawn(async move { crate::chat::on_have(&ctx2, &peer2, &c, h).await });
+                tokio::spawn(async move { crate::chat::on_have(&ctx2, &peer2, c, h).await });
             }
             Message::DirectKeys(k) if peer.chat() => crate::direct::on_keys(peer, k.records),
             Message::DirectJoin(j) => crate::direct::on_join(ctx, peer, j),
@@ -835,7 +867,7 @@ async fn read_loop(
                     if !sent.contains(&channel) {
                         let cj = own_chat_join(ctx, &[channel], &est.exporter, &est.peer_pk);
                         sent.extend(cj.channels.iter().map(|c| c.channel_id));
-                        let _ = peer.control.send(Message::ChatJoin(cj)).await;
+                        peer.control.send_now(Message::ChatJoin(cj));
                     }
                     links.push(start_chat_link(ctx, peer, channel, access));
                 }
@@ -854,7 +886,7 @@ async fn read_loop(
                 if !answer.is_empty() {
                     let dj = crate::devices::own_devices_join(ctx, &answer, &est.peer_pk, &est.exporter, false);
                     sent.extend(dj.groups.iter().map(|g| g.channel_id));
-                    let _ = peer.control.send(Message::DevicesJoin(dj)).await;
+                    peer.control.send_now(Message::DevicesJoin(dj));
                 }
                 if let Some((id, access)) = c.shared
                     && peer.access(&id).is_none()
@@ -870,13 +902,13 @@ async fn read_loop(
             }
             Message::Request(req) => {
                 let Some(f) = shared_folder(ctx, peer, &req.folder_id) else {
-                    let _ = peer.data.send(Message::Response(Response { id: req.id, code: ResponseCode::Invalid, data: vec![] })).await;
+                    answer_aside(peer.clone(), Message::Response(Response { id: req.id, code: ResponseCode::Invalid, data: vec![] }));
                     continue;
                 };
-                let kib = (req.len as usize).div_ceil(1024).clamp(1, SERVE_BUDGET_KIB) as u32;
-                let permit = serve.clone().acquire_many_owned(kib).await.map_err(io::Error::other)?;
+                let kib = (req.len as usize).div_ceil(1024).clamp(1, budget) as u32;
+                let busy = Message::Response(Response { id: req.id, code: ResponseCode::Busy, data: vec![] });
                 let (peer2, ctx2) = (peer.clone(), ctx.clone());
-                tokio::spawn(async move {
+                serve_request(ctx, serve, &waiting, kib, f, peer.clone(), busy, move |f, permit| async move {
                     let id = req.id;
                     let f2 = f.clone();
                     let wait = *lock(&ctx2.serve_wait);
@@ -907,14 +939,19 @@ async fn read_loop(
                 // serving budget and the upload limit, as a chunk is.
                 let Some(f) = shared_folder(ctx, peer, &req.folder_id) else {
                     let refused = seedwell_sync_proto::msg::StreamData { id: req.id, code: ResponseCode::Invalid, data: vec![], chunks: vec![], sig: None };
-                    let _ = peer.data.send(Message::StreamData(refused)).await;
+                    answer_aside(peer.clone(), Message::StreamData(refused));
                     continue;
                 };
-                let kib = (req.len as usize).div_ceil(1024).clamp(1, SERVE_BUDGET_KIB) as u32;
-                let permit = serve.clone().acquire_many_owned(kib).await.map_err(io::Error::other)?;
+                let kib = (req.len as usize).div_ceil(1024).clamp(1, budget) as u32;
+                let busy = Message::StreamData(seedwell_sync_proto::msg::StreamData { id: req.id, code: ResponseCode::Busy, data: vec![], chunks: vec![], sig: None });
                 let (peer2, ctx2) = (peer.clone(), ctx.clone());
-                tokio::spawn(async move {
+                serve_request(ctx, serve, &waiting, kib, f, peer.clone(), busy, move |f, permit| async move {
                     let id = req.id;
+                    // (Tests: a slow first download. Here, where a stop cuts it short, not on the blocking thread.)
+                    let wait = *lock(&ctx2.stream_wait);
+                    if !wait.is_zero() {
+                        tokio::time::sleep(wait).await;
+                    }
                     let (f2, ctx3, from) = (f.clone(), ctx2.clone(), peer2.device.short());
                     let d = tokio::task::spawn_blocking(move || serve_stream(&f2, &ctx3, from, &req)).await.unwrap_or(seedwell_sync_proto::msg::StreamData {
                         id,
@@ -1057,7 +1094,7 @@ async fn read_loop(
                         if !sent.contains(&folder) {
                             let join = own_join(ctx, &[folder], &est.exporter, &peer.device_pk, peer.lan).await;
                             sent.extend(join.folders.iter().map(|f| f.folder_id));
-                            let _ = peer.control.send(Message::Join(join)).await;
+                            peer.control.send_now(Message::Join(join));
                         }
                         links.push(start_link(ctx, peer, folder, access, their));
                         continue;
@@ -1075,7 +1112,7 @@ async fn read_loop(
                             continue;
                         }
                         let reason = "the peer opened a folder again: starting the session anew".to_string();
-                        let _ = peer.control.send(Message::Close(Close { reason })).await;
+                        peer.control.send_now(Message::Close(Close { reason }));
                         continue;
                     }
                     // Answered, and the answer noted (the peer's reply to it is no reopening). A new build answers
@@ -1089,7 +1126,7 @@ async fn read_loop(
                         if join.folders.iter().any(|f| f.folder_id == folder) {
                             lock(&peer.joined).insert(folder);
                             lock(&peer.answered).insert(folder);
-                            let _ = peer.control.send(Message::Join(join)).await;
+                            peer.control.send_now(Message::Join(join));
                         }
                     }
                     // Linked only if it went out in our Join on this session; else (it closed meanwhile) stale.
@@ -1132,6 +1169,121 @@ async fn read_loop(
     }
 }
 
+/// Answers one of the peer's requests for folder `f` on a task of its own, given up when the folder stops (the
+/// service quitting, the folder removed, moved or switched): what it waits for (the upload limit, a slow peer taking
+/// the answer, a test's pause) never keeps the folder, and its index, open past its stop. Kept, a quit waited its
+/// 10 s for the folder to close, and a service started again found the index still in use. Cut short, the peer is
+/// answered `busy` at once (`busy`, the answer to its request): it asks another device or again later, and does not
+/// wait for its request's time to run out (60 s) and count it failed. Never waited for: a slow peer holds nothing up.
+fn spawn_serving(ctx: &Arc<Ctx>, f: &FolderShared, peer: Arc<PeerHandle>, busy: Message, serve: impl std::future::Future<Output = ()> + Send + 'static) {
+    let mut stopped = f.stopped.subscribe();
+    let ctx = ctx.clone();
+    ctx.serves_running.fetch_add(1, Ordering::SeqCst);
+    tokio::spawn(async move {
+        let mut serve = Box::pin(serve);
+        tokio::select! {
+            () = &mut serve => {}
+            _ = stopped.wait_for(|s| *s) => {
+                answer_aside(peer, busy);
+                // Counted while it still holds the folder: whoever sees the folder closed sees this too.
+                ctx.serves_cut.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        drop(serve);
+        ctx.serves_running.fetch_sub(1, Ordering::SeqCst);
+    });
+}
+
+/// The longest a short answer waits for room on the session's data channel ([`answer_aside`]).
+const BUSY_SEND: Duration = Duration::from_secs(5);
+
+/// Gives a request a short answer (`busy`: the folder stopped before or while it was served, or no room to wait for
+/// the budget; `invalid`: not a folder shared here) off the caller's way: on a task of its own that holds only the
+/// session, waiting at most [`BUSY_SEND`] for room on the data channel. The reader never waits for that room (the
+/// writer may wait for a peer that waits the same way). A request is cut short most likely while its answer waited for
+/// that room, and an answer dropped when the channel was full left the peer waiting for its request's time to run out
+/// (60 s) and showing an issue. At most [`ASIDES_MAX`](crate::shared::ASIDES_MAX) of a session wait so: past them (a peer that floods requests it
+/// may not make, its channel full) the answer is dropped.
+fn answer_aside(peer: Arc<PeerHandle>, answer: Message) {
+    let answer = match peer.data.try_send(answer) {
+        Err(tokio::sync::mpsc::error::TrySendError::Full(a)) => a,
+        _ => return,
+    };
+    let Ok(slot) = peer.asides.clone().try_acquire_owned() else { return };
+    tokio::spawn(async move {
+        let _ = tokio::time::timeout(BUSY_SEND, peer.data.send(answer)).await;
+        drop(slot);
+    });
+}
+
+/// The most requests of one session that wait for its serving budget at once ([`serve_request`]); one more is answered
+/// busy (the peer asks again later, or another device).
+const SERVES_WAITING_MAX: usize = 1024;
+
+/// Serves a request of `kib` KiB about folder `f` off the reader: a task of its own waits for the serving budget
+/// ([`serving_budget`], holding no folder), then serves it with `work` ([`spawn_serving`]). The reader never waits
+/// for the budget: it is held by answers that wait for room on the data channel, whose writer waits for the peer to
+/// read, and two devices that serve each other over a slow link, each reader waiting for its budget, never read again.
+/// `waiting` bounds the requests waiting so (the peer decides how many it sends); past it, and when the folder stops
+/// first, the request is answered `busy`. When the session ends first it is dropped: nothing is read for a peer gone.
+#[allow(clippy::too_many_arguments)]
+fn serve_request<Fut>(
+    ctx: &Arc<Ctx>,
+    serve: &Arc<Semaphore>,
+    waiting: &Arc<Semaphore>,
+    kib: u32,
+    f: Arc<FolderShared>,
+    peer: Arc<PeerHandle>,
+    busy: Message,
+    work: impl FnOnce(Arc<FolderShared>, tokio::sync::OwnedSemaphorePermit) -> Fut + Send + 'static,
+) where
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let Ok(slot) = waiting.clone().try_acquire_owned() else {
+        answer_aside(peer, busy);
+        return;
+    };
+    let (ctx, serve) = (ctx.clone(), serve.clone());
+    let mut closed = peer.closed.subscribe();
+    tokio::spawn(async move {
+        let got = tokio::select! {
+            got = serving_budget(&ctx, &serve, kib, f) => got,
+            _ = closed.wait_for(|c| *c) => return,
+        };
+        drop(slot);
+        if peer.is_closed() {
+            return;
+        }
+        match got {
+            Ok(Some((f, permit))) => spawn_serving(&ctx, &f.clone(), peer, busy, work(f, permit)),
+            _ => answer_aside(peer, busy),
+        }
+    });
+}
+
+/// The serving budget for an answer of `kib` KiB about folder `f`, waited for (another folder's answers may fill it
+/// behind the upload limit) without holding the folder: a stop meanwhile is never kept waiting by this session. `None`
+/// when the folder stopped (or is gone) before the budget was there: the request is answered busy.
+async fn serving_budget(ctx: &Ctx, serve: &Arc<Semaphore>, kib: u32, f: Arc<FolderShared>) -> io::Result<Option<(Arc<FolderShared>, tokio::sync::OwnedSemaphorePermit)>> {
+    /// Counted in [`Ctx::budget_waits`] while it waits (tests wait on it).
+    struct Waiting<'a>(&'a std::sync::atomic::AtomicUsize);
+    impl Drop for Waiting<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    let mut stopped = f.stopped.subscribe();
+    let weak = Arc::downgrade(&f);
+    drop(f);
+    ctx.budget_waits.fetch_add(1, Ordering::SeqCst);
+    let _waiting = Waiting(&ctx.budget_waits);
+    let permit = tokio::select! {
+        p = serve.clone().acquire_many_owned(kib) => p.map_err(io::Error::other)?,
+        _ = stopped.wait_for(|s| *s) => return Ok(None),
+    };
+    Ok(weak.upgrade().filter(|f| !*f.stopped.borrow()).map(|f| (f, permit)))
+}
+
 /// What the peer sent that changes a membership, a folder's core or a channel's messages.
 enum Apply {
     Members(Arc<Space>, Vec<seedwell_sync_proto::members::Statement>),
@@ -1158,13 +1310,136 @@ async fn to_apply(apply: &mpsc::Sender<Apply>, peer: &PeerHandle, a: Apply) -> R
     sent.map_err(|_| ())
 }
 
+/// Index frames of one folder applied under one hold of its core, at most (those waiting in the queue when the first
+/// one's turn comes): about 0.1 s of the core for full frames. Between frames applied one by one a pull round took the
+/// core each time (the applier's next frame comes after a hop to another thread), and a round that reads every need of
+/// a big folder holds it for most of a second. Each frame is its own transaction, as before.
+const APPLY_GROUP: usize = APPLY_QUEUE;
+
+/// When the folder's pulls hear of a peer's index ([`apply_loop`]). Changes wake them at once. A full send (a device's
+/// first sync with the peer, or the peer's index reset) comes in batches, and a full pull pass reads every need the
+/// folder has: woken after every batch, the passes over a growing list cost the square of its length (100 000 files:
+/// 100 passes, most of the 44 s the list took). So during a full send a pass is asked for when what arrived since the
+/// last one at least equals what arrived before it (the first batch, then each time the list doubled: the passes cost
+/// about twice one pass over the whole list), and at its end, always: pulling starts with the first batch and never
+/// waits for the whole list, and nothing of the list is left unpulled. A full send cut off (the session ended) asks
+/// for a pass over what it brought since the last one (on drop). A pass cut short for a batch
+/// ([`crate::shared::IndexTurn::cut_short`]) is owed one: at once after a change, and in a full send after
+/// [`OWED_AFTER`] more frames (or with its next pass, if that comes first): while a list streams in, a batch nearly
+/// always waits, so a pass is nearly always cut, and one owed until the list next doubled would leave the pull
+/// standing for half the list (the pass after a cut goes to its end: `IndexTurn::begin_full_pass`). The end's pass
+/// runs at once; the others are paced by the runtime ([`crate::shared::PullKind::Index`]). It holds each folder only
+/// weakly, and forgets one that stopped or went stale on the session: a folder moved, removed or switched in the middle
+/// of a full send closes at once (its later frames are dropped, so its end never comes here).
+struct ListWakes<F: Wake> {
+    /// Per folder: the full send in progress.
+    full: std::collections::HashMap<FolderId, Listing<F>>,
+}
+
+/// Frames of a full send after which a pass cut short is paid ([`ListWakes`]).
+const OWED_AFTER: u32 = APPLY_GROUP as u32;
+
+/// A full send in progress, for [`ListWakes`].
+struct Listing<F> {
+    folder: F,
+    /// Entries stored of it.
+    got: u64,
+    /// Of them, when a pass was last asked for.
+    woke: u64,
+    /// A pass cut short is owed: frames applied since.
+    owed: Option<u32>,
+}
+
+/// What [`ListWakes`] wakes: a folder's pulls.
+trait Wake: Clone {
+    fn wake(&self);
+    /// The folder stopped (or is gone): nothing to wake any more.
+    fn gone(&self) -> bool;
+}
+
+impl Wake for std::sync::Weak<FolderShared> {
+    fn wake(&self) {
+        if let Some(f) = self.upgrade() {
+            f.remote_changed.index_changed();
+        }
+    }
+
+    fn gone(&self) -> bool {
+        self.upgrade().is_none_or(|f| *f.stopped.borrow())
+    }
+}
+
+impl<F: Wake> Default for ListWakes<F> {
+    fn default() -> Self {
+        ListWakes { full: Default::default() }
+    }
+}
+
+impl<F: Wake> ListWakes<F> {
+    /// A frame of `folder` was applied (`full`, `done`: the frame's; `stored`: the entries it stored; `cut`: a pass was
+    /// cut short for it). True when the folder's pulls are to be woken now.
+    fn applied(&mut self, id: FolderId, folder: &F, full: bool, done: bool, stored: usize, cut: bool) -> bool {
+        if !full || done {
+            let owed = self.full.remove(&id).is_some_and(|l| l.owes());
+            return stored > 0 || done || cut || owed;
+        }
+        let l = self.full.entry(id).or_insert_with(|| Listing { folder: folder.clone(), got: 0, woke: 0, owed: None });
+        l.got += stored as u64;
+        l.owed = match (l.owed, cut) {
+            (Some(n), _) => Some(n + 1),
+            (None, true) => Some(0),
+            (None, false) => None,
+        };
+        if (l.got > 0 && l.got >= 2 * l.woke) || l.owed.is_some_and(|n| n >= OWED_AFTER) {
+            l.woke = l.got;
+            l.owed = None;
+            return true;
+        }
+        false
+    }
+
+    /// Forgets the full sends of folders that stopped, or that `stale` says the session no longer shares.
+    fn forget_stopped(&mut self, stale: impl Fn(&FolderId) -> bool) {
+        self.full.retain(|id, l| !l.folder.gone() && !stale(id));
+    }
+}
+
+impl<F> Listing<F> {
+    /// A pass is owed: one was cut short, or entries came that no pass saw.
+    fn owes(&self) -> bool {
+        self.owed.is_some() || self.got > self.woke
+    }
+}
+
+impl<F: Wake> Drop for ListWakes<F> {
+    fn drop(&mut self) {
+        for l in self.full.values() {
+            if l.owes() {
+                l.folder.wake();
+            }
+        }
+    }
+}
+
 /// Applies the peer's membership and index in the order they came, off the read loop: applying waits for the
 /// folder's core, which a pull may hold while it waits for this very peer's answers. The first that fails
-/// ends the session with its reason.
+/// ends the session with its reason. Index frames of a folder that wait together are applied under one hold of the
+/// core, before the next pull round ([`crate::shared::IndexTurn`]), in the order they came, each its own transaction.
 async fn apply_loop(ctx: Arc<Ctx>, peer: Arc<PeerHandle>, mut queue: mpsc::Receiver<Apply>, failed: oneshot::Sender<io::Error>) {
     let who: ShortId = peer.device.short();
-    while let Some(a) = queue.recv().await {
-        let a = match a {
+    let mut wakes = ListWakes::<std::sync::Weak<FolderShared>>::default();
+    // A frame taken from the queue while gathering a group that is not of it: next.
+    let mut next: Option<Apply> = None;
+    loop {
+        wakes.forget_stopped(|id| peer.is_stale(id));
+        let a = match next.take() {
+            Some(a) => a,
+            None => match queue.recv().await {
+                Some(a) => a,
+                None => return,
+            },
+        };
+        let (f, first) = match a {
             Apply::Members(f, statements) => {
                 // Statements a member cannot have made are skipped, not fatal (an older view of the folder).
                 if crate::roles::add(&f, statements) {
@@ -1177,7 +1452,7 @@ async fn apply_loop(ctx: Arc<Ctx>, peer: Arc<PeerHandle>, mut queue: mpsc::Recei
                 continue;
             }
             Apply::Chat(c, msgs) => {
-                crate::chat::on_messages(&ctx, peer.device, &c, msgs).await;
+                crate::chat::on_messages(&ctx, peer.device, Some(&peer), &c, msgs).await;
                 continue;
             }
             Apply::Direct(msgs) => {
@@ -1187,35 +1462,70 @@ async fn apply_loop(ctx: Arc<Ctx>, peer: Arc<PeerHandle>, mut queue: mpsc::Recei
             // A session that ended takes nothing more of its peer's index: the next one says what we hold, and the
             // peer sends from there (a late batch of this one would land after that one's).
             Apply::Index(..) if peer.is_closed() => continue,
-            a => a,
+            Apply::Index(f, ri) => (f, ri),
         };
+        // The frames of the same folder right behind it, in their order; anything else ends the group and goes next.
+        let mut group = vec![first];
+        while group.len() < APPLY_GROUP {
+            match queue.try_recv() {
+                Ok(Apply::Index(g, ri)) if Arc::ptr_eq(&g, &f) => group.push(ri),
+                Ok(other) => {
+                    next = Some(other);
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
         let session = peer.clone();
-        let res = tokio::task::spawn_blocking(move || match a {
-            Apply::Members(..) | Apply::OwnerKey(..) | Apply::Chat(..) | Apply::Direct(..) => Ok::<(), String>(()),
-            Apply::Index(f, ri) => {
-                let done = ri.done;
-                let mut core = lock(&f.core);
+        let f2 = f.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            let f = f2;
+            let asked = f.index_turn.ask();
+            let mut core = lock(&f.core);
+            drop(asked);
+            // (Under the core: a pass cut short notes it before it lets the core go.)
+            let cut = f.index_turn.take_cut();
+            let mut applied = Vec::with_capacity(group.len());
+            for ri in group {
                 // Checked again under the core's lock: the session may have ended while this waited for it (a new
                 // one's batches may be in already), or the folder gone stale on it.
                 if session.is_closed() || session.is_stale(&f.id) {
-                    return Ok(());
+                    break;
                 }
-                let stored = core.apply_remote(who, ri).map_err(|e| e.to_string())?;
-                drop(core);
-                if stored > 0 || done {
-                    f.remote_changed.notify_one();
+                let (full, done) = (ri.full, ri.done);
+                match core.apply_remote(who, ri) {
+                    Ok(stored) => applied.push((full, done, stored)),
+                    Err(e) => return (applied, cut, Some(e.to_string())),
                 }
-                Ok(())
             }
+            (applied, cut, None)
         })
         .await;
-        let e = match res {
-            Ok(Ok(())) => continue,
-            Ok(Err(why)) => bad(why),
-            Err(e) => io::Error::other(e),
+        let (applied, mut cut, why) = match res {
+            Ok(x) => x,
+            Err(e) => {
+                let _ = failed.send(io::Error::other(e));
+                return;
+            }
         };
-        let _ = failed.send(e);
-        return;
+        // (A cut nothing was applied for, the session ended meanwhile: the pass it cut is asked for again at once.)
+        let mut wake = cut && applied.is_empty();
+        let mut ended = false;
+        for (full, done, stored) in applied {
+            wake |= wakes.applied(f.id, &Arc::downgrade(&f), full, done, stored, std::mem::take(&mut cut));
+            ended |= full && done;
+        }
+        // The end of a full send: what it listed is all known now, its pass runs at once. Any other pass may wait for
+        // its turn: see `PullKind::Index`.
+        if wake && ended {
+            f.remote_changed.notify_one();
+        } else if wake {
+            f.remote_changed.index_changed();
+        }
+        if let Some(why) = why {
+            let _ = failed.send(bad(why));
+            return;
+        }
     }
 }
 
@@ -1294,13 +1604,13 @@ pub(crate) async fn reconcile(ctx: &Arc<Ctx>, peer: &Arc<PeerHandle>) {
             if join.folders.iter().any(|x| x.folder_id == f.id) {
                 lock(&peer.joined).insert(f.id);
                 lock(&peer.offered).insert(f.id);
-                let _ = peer.control.send(Message::Join(join)).await;
+                peer.control.send_now(Message::Join(join));
             }
         }
     }
     if restart {
         let reason = "a folder opened while the session was set up: starting it anew".to_string();
-        let _ = peer.control.send(Message::Close(Close { reason })).await;
+        peer.control.send_now(Message::Close(Close { reason }));
     }
 }
 
@@ -1357,10 +1667,6 @@ pub(crate) fn serve_stream(f: &FolderShared, ctx: &Ctx, from: seedwell_sync_prot
     }
     if req.len == 0 || req.len > seedwell_sync_proto::msg::STREAM_PIECE {
         return fail(ResponseCode::Invalid);
-    }
-    let wait = *lock(&ctx.stream_wait);
-    if !wait.is_zero() {
-        std::thread::sleep(wait);
     }
     let key = (req.path.clone(), from);
     let fs = f.fs();
@@ -1426,5 +1732,167 @@ pub(crate) fn serve_stream(f: &FolderShared, ctx: &Ctx, from: seedwell_sync_prot
             drop_read();
             fail(ResponseCode::Generic)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    /// Counts the wakes [`ListWakes`] gives on drop.
+    #[derive(Clone, Default)]
+    struct Count(Arc<AtomicUsize>);
+
+    impl Wake for Count {
+        fn wake(&self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn gone(&self) -> bool {
+            false
+        }
+    }
+
+    /// The failure: a peer that keeps its session up (it pings, so our reader is content) but reads nothing leaves
+    /// our writer waiting in a write forever, and the session never ends: whatever is sent at once piles up behind it
+    /// and every new session with that device is refused as "already connected". A frame that has not finished
+    /// writing within the writer's stall time must end the session.
+    #[tokio::test]
+    async fn a_session_whose_peer_reads_nothing_ends_when_a_write_stalls() {
+        let addr: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let agreed = seedwell_sync_proto::msg::Agreed { protocol: seedwell_sync_proto::msg::PROTOCOL, features: 0 };
+        let (peer, crx, drx) = PeerHandle::new([7; 32], "X".into(), "Seedwell".into(), agreed, addr, addr, [0; 32], true, crate::session::Via::Tcp);
+        // The peer's end: kept open, never read.
+        let (ours, _theirs) = tokio::io::duplex(1024);
+        let (_r, w) = tokio::io::split(ours);
+        let (_held, held) = tokio::sync::watch::channel(false);
+        assert!(peer.data.try_send(Message::Response(Response { id: 1, code: ResponseCode::Generic, data: vec![7; 64 << 10] })).is_ok());
+        let writer = tokio::spawn(write_loop(Writer::new(w), crx, drx, peer.clone(), held, Duration::from_millis(200), Duration::ZERO));
+        tokio::time::timeout(Duration::from_secs(10), writer).await.expect("the writer gave up").unwrap();
+        assert!(peer.is_closed(), "the session ended");
+    }
+
+    /// The failure: a peer that floods requests it may not make (a folder not shared with it) while its data channel
+    /// is full gets a task per short answer, without end. At most [`ASIDES_MAX`] such answers may wait.
+    #[tokio::test]
+    async fn short_answers_waiting_for_room_are_bounded() {
+        let addr: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let agreed = seedwell_sync_proto::msg::Agreed { protocol: seedwell_sync_proto::msg::PROTOCOL, features: 0 };
+        let (peer, _crx, mut drx) = PeerHandle::new([7; 32], "X".into(), "Seedwell".into(), agreed, addr, addr, [0; 32], true, crate::session::Via::Tcp);
+        let filler = || Message::Response(Response { id: 0, code: ResponseCode::Generic, data: vec![] });
+        while peer.data.try_send(filler()).is_ok() {}
+        let asked = crate::shared::ASIDES_MAX as u32 + 500;
+        for id in 1..=asked {
+            answer_aside(peer.clone(), Message::Response(Response { id, code: ResponseCode::Invalid, data: vec![] }));
+        }
+        let mut answered = 0;
+        while let Ok(Some(m)) = tokio::time::timeout(Duration::from_secs(2), drx.recv()).await {
+            if matches!(m, Message::Response(r) if r.id > 0) {
+                answered += 1;
+            }
+        }
+        assert!(answered <= crate::shared::ASIDES_MAX, "{answered} short answers waited");
+        assert!(answered > 0);
+    }
+
+    /// The failure: a request cut short (its folder stopped) is answered `busy` with a send that gives up when the
+    /// session's data channel is full, which is most likely just then (the answer it was cut from waited for room): the
+    /// peer gets no answer, waits for its request's time to run out (60 s) and shows an issue. With the channel full,
+    /// the `busy` answer still goes out once there is room.
+    #[tokio::test]
+    async fn a_busy_answer_waits_for_room_on_a_full_data_channel() {
+        let addr: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let agreed = seedwell_sync_proto::msg::Agreed { protocol: seedwell_sync_proto::msg::PROTOCOL, features: 0 };
+        let (peer, _crx, mut drx) = PeerHandle::new([7; 32], "X".into(), "Seedwell".into(), agreed, addr, addr, [0; 32], true, crate::session::Via::Tcp);
+        let filler = || Message::Response(Response { id: 0, code: ResponseCode::Generic, data: vec![] });
+        while peer.data.try_send(filler()).is_ok() {}
+        answer_aside(peer.clone(), Message::Response(Response { id: 42, code: ResponseCode::Busy, data: vec![] }));
+        let got = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            loop {
+                match drx.recv().await {
+                    Some(Message::Response(r)) if r.id == 42 => return r.code,
+                    Some(_) => {}
+                    None => panic!("the channel closed"),
+                }
+            }
+        })
+        .await
+        .expect("the busy answer came once there was room");
+        assert_eq!(got, ResponseCode::Busy);
+    }
+
+    /// The failures: a full send wakes the pulls after every batch (each pass reads every need: passes over a list of
+    /// 100 000 files, 100 of them, held its batches up for most of a minute), or its end wakes none (the last of the
+    /// list is never pulled until something else changes). A full send of a hundred batches wakes them a handful of
+    /// times, the first batch among them (pulling starts with it), and always at its end.
+    #[test]
+    fn a_full_send_wakes_the_pulls_as_the_list_doubles_and_at_its_end() {
+        let (id, f) = (FolderId([1; 32]), Count::default());
+        let mut w = ListWakes::<Count>::default();
+        let woken: Vec<usize> = (0..100).filter(|_| w.applied(id, &f, true, false, MAX_INDEX_ENTRIES, false)).collect();
+        assert_eq!(woken.first(), Some(&0), "the first batch wakes them: {woken:?}");
+        assert!(woken.len() <= 8, "a pass each time the list doubled, not one a batch: {woken:?}");
+        assert!(w.applied(id, &f, true, true, 0, false), "the end of the send wakes them");
+        // Changes after it, each at once; one that stored nothing, none.
+        assert!(w.applied(id, &f, false, false, 1, false));
+        assert!(!w.applied(id, &f, false, false, 0, false));
+        drop(w);
+        assert_eq!(f.0.load(Ordering::SeqCst), 0, "nothing owed when the session ends");
+    }
+
+    /// The failure: a pull pass cut short for a batch waiting for the core (the rest of its work left for a later pass)
+    /// gets none: what it did not reach waits for the next change or the retry timer. The pass is owed: at once after a
+    /// change (even one that stored nothing), with the next pass of a full send, or when the session ends.
+    #[test]
+    fn a_pass_cut_short_for_a_batch_is_owed_another() {
+        let (id, f) = (FolderId([2; 32]), Count::default());
+        let mut w = ListWakes::<Count>::default();
+        assert!(w.applied(id, &f, false, false, 0, true), "after a change: at once");
+        assert!(w.applied(id, &f, true, false, 10, false));
+        assert!(!w.applied(id, &f, true, false, 1, true), "in a full send: owed, not at once");
+        assert!(w.applied(id, &f, true, true, 0, false), "its end pays it");
+        assert!(w.applied(id, &f, true, false, 10, false));
+        assert!(!w.applied(id, &f, true, false, 1, true));
+        drop(w);
+        assert_eq!(f.0.load(Ordering::SeqCst), 1, "the session ended owing a pass: woken");
+    }
+
+    /// The failure: while a list streams in, a batch nearly always waits for the core, so every pass it asks for is cut
+    /// short after a few hundred steps, and the pass owed for it waits until the list next doubled: for a list of a
+    /// million entries over a slow link, no pass between the half and the end, and no file queued meanwhile. A list of
+    /// a thousand batches each of whose passes is cut wakes the pulls again within a few frames, all the way through.
+    #[test]
+    fn a_list_whose_every_pass_is_cut_still_wakes_the_pulls_every_few_frames() {
+        let (id, f) = (FolderId([5; 32]), Count::default());
+        let mut w = ListWakes::<Count>::default();
+        let (mut last, mut cut, mut gaps) = (0usize, false, Vec::new());
+        for k in 0..1000 {
+            // The pass the last wake asked for was cut by this very batch.
+            if w.applied(id, &f, true, false, MAX_INDEX_ENTRIES, std::mem::take(&mut cut)) {
+                gaps.push(k - last);
+                (last, cut) = (k, true);
+            }
+        }
+        assert!(gaps.iter().all(|g| *g <= OWED_AFTER as usize + 1), "a pass every few frames: {gaps:?}");
+        assert!(last >= 1000 - OWED_AFTER as usize - 1, "up to the end of the list: last at {last}");
+    }
+
+    /// The failure: a session ends in the middle of a full send (the peer went away) and what came of the list since
+    /// the last pass is never pulled, though another device may hold those files. The pulls are woken when the
+    /// applier goes; for a send whose every entry a pass saw already, not.
+    #[test]
+    fn a_full_send_cut_off_wakes_the_pulls_for_what_it_brought() {
+        let (id, f) = (FolderId([3; 32]), Count::default());
+        let mut w = ListWakes::<Count>::default();
+        assert!(w.applied(id, &f, true, false, 1000, false));
+        assert!(!w.applied(id, &f, true, false, 500, false));
+        drop(w);
+        assert_eq!(f.0.load(Ordering::SeqCst), 1, "what came since the last pass is pulled");
+        let (id, f) = (FolderId([4; 32]), Count::default());
+        let mut w = ListWakes::<Count>::default();
+        assert!(w.applied(id, &f, true, false, 1000, false));
+        drop(w);
+        assert_eq!(f.0.load(Ordering::SeqCst), 0, "a pass saw all of it already");
     }
 }

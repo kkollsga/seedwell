@@ -528,6 +528,60 @@ fn ignored_files_that_are_not_deletable_keep_the_folder_and_say_so_once() {
     assert_eq!(b.core.store().need_totals().unwrap(), (0, 0));
 }
 
+/// The failure: a step a scan let go of to try again (it was unsupported) is tried by a round that then ends early (a
+/// peer's batch waits), and still counts as unsupported: what it needs is left out of the counts, though it now waits
+/// for something else (a file of this device's own in the way). A round that ended early takes off what it tried.
+#[test]
+fn a_round_ended_early_counts_again_what_it_tried_again() {
+    let mut a = dev(1, true, &[]);
+    write_all(&a.fs, ".seedwellignore", DELETABLE_RULES).unwrap();
+    for d in ["deep", "deep/er", "deep/er/tool", "x", "keep"] {
+        a.fs.create_dir(d).unwrap();
+    }
+    write_all(&a.fs, "deep/er/tool/index.js", b"js").unwrap();
+    let n = seedwell_sync::pull::END_EARLY_EVERY + 50;
+    for i in 0..n {
+        write_all(&a.fs, &format!("x/f{i:03}"), format!("{i}").as_bytes()).unwrap();
+    }
+    // (Files that stay: deleting the others is no mass delete, which A would hold for its user.)
+    for i in 0..3 * n {
+        write_all(&a.fs, &format!("keep/f{i:04}"), format!("{i}").as_bytes()).unwrap();
+    }
+    a.core.scan("").unwrap();
+    let mut b = dev(2, true, &[]);
+    send(&a, &mut b);
+    pull(&mut b, &[&a]);
+    // Modules (ignored, not deletable) keep the folder on B when A deletes it: unsupported, not waited for.
+    b.fs.create_dir("deep/er/tool/node_modules").unwrap();
+    write_all(&b.fs, "deep/er/tool/node_modules/m.js", b"module").unwrap();
+    b.core.scan("").unwrap();
+    a.fs.remove_file("deep/er/tool/index.js").unwrap();
+    a.fs.remove_dir("deep/er/tool").unwrap();
+    a.core.scan("").unwrap();
+    send(&a, &mut b);
+    let (r, _) = pull(&mut b, &[&a]);
+    assert_eq!(r.unsupported.iter().map(|u| u.path.as_str()).collect::<Vec<_>>(), ["deep/er/tool"]);
+    assert_eq!(b.core.need_totals().unwrap(), (0, 0));
+    // The modules go (the scan there lets the step be tried again), and a file of B's own takes their place, unscanned.
+    b.fs.remove_file("deep/er/tool/node_modules/m.js").unwrap();
+    b.fs.remove_dir("deep/er/tool/node_modules").unwrap();
+    b.core.scan("deep/er/tool/node_modules").unwrap();
+    assert!(b.core.take_retry_due());
+    write_all(&b.fs, "deep/er/tool/mine.txt", b"B's own").unwrap();
+    // A deletes many files: the round goes deepest first, the folder's step before theirs, and ends early after it.
+    for i in 0..n {
+        a.fs.remove_file(&format!("x/f{i:03}")).unwrap();
+    }
+    a.core.scan("").unwrap();
+    send(&a, &mut b);
+    b.core.set_round_end(Some(Arc::new(|| true)));
+    let source = Disks { disks: vec![&a.fs], asked: Default::default() };
+    let r = b.core.pull(&source, &|_| "other".to_string(), 64 << 20).unwrap();
+    assert!(r.ended_early && !r.unsupported.iter().any(|u| u.path == "deep/er/tool"), "{r:?}");
+    let (counted, all) = (b.core.need_totals().unwrap().0, b.core.store().need_totals().unwrap().0);
+    assert_eq!(counted, all, "nothing it needs is left out of the counts");
+}
+
 /// The first line that matches decides, also below a deletable folder: a plain `*.pyc` before `(?d)__pycache__/`
 /// keeps a `.pyc` in it, so the folder stays.
 #[test]

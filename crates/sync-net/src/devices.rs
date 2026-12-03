@@ -320,7 +320,7 @@ pub(crate) fn sibling_proof(ctx: &Ctx, f: &Space, peer_pk: &[u8; 32]) -> Option<
 }
 
 /// The start of a *Read only* run of 0.1.19 for folder `f` in group `g` (the devices-group flag that lowered roles,
-/// [`FOLLOW_READ_ONLY`]): the earliest Follow with the flag of the folder's owners and admins since the last one
+/// [`seedwell_sync_proto::members::FOLLOW_READ_ONLY`]): the earliest Follow with the flag of the folder's owners and admins since the last one
 /// without, while the latest has it. Only the one-time migration reads it ([`SyncHandle::migrate_read_only`]).
 fn legacy_run_start(g: &Space, f: &Space) -> Option<Follow> {
     let list = trusted_follows(g, f);
@@ -1242,7 +1242,8 @@ impl SyncHandle {
     }
 
     /// A folder or channel that is on all the user's devices is taken off this one (removed, or left): it does not come
-    /// back by itself ("Not on This Mac"). Nothing for one that does not follow.
+    /// back by itself ("Not on This Mac"). Nothing for one that does not follow. Called before it goes, so a round of
+    /// [`Self::devices_sync`] that finds it gone finds it noted.
     pub(crate) fn skip_if_followed(&self, id: &FolderId) {
         if !self.is_followed(id) {
             return;
@@ -1260,6 +1261,11 @@ impl SyncHandle {
         if changed {
             let _ = self.save_config();
         }
+    }
+
+    /// The user took folder or channel `id` off this device while it is on all their devices ([`Self::skip_if_followed`]).
+    fn taken_off(&self, id: &FolderId) -> bool {
+        lock(&self.inner.cfg).my_devices.as_ref().is_some_and(|e| e.skip.contains(&id.to_string()))
     }
 
     /// Brings what follows in line with the group: each folder and channel on all the user's devices is here (joined
@@ -1289,8 +1295,17 @@ impl SyncHandle {
             let m = g.membership.read().unwrap_or_else(|e| e.into_inner());
             (group_members(&m, &me), m.follows().cloned().collect::<Vec<_>>())
         };
-        let (skip, gone): (BTreeSet<String>, BTreeSet<String>) =
-            self.group_entry().map(|e| (e.skip.into_iter().collect(), e.removed.into_iter().collect())).unwrap_or_default();
+        // (What the user took off this device is read as each follow is decided, not here: one taken off while this
+        // round runs would come back.)
+        let gone: BTreeSet<String> = self.group_entry().map(|e| e.removed.into_iter().collect()).unwrap_or_default();
+        // (Tests: the round waits here, the group read, before it acts on what follows.)
+        if ctx.hold_round.load(Ordering::SeqCst) {
+            ctx.rounds_waiting.fetch_add(1, Ordering::SeqCst);
+            while ctx.hold_round.load(Ordering::SeqCst) {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            ctx.rounds_waiting.fetch_sub(1, Ordering::SeqCst);
+        }
         // Once per folder: what 0.1.19's Read only lowered is given back, before this round's admissions.
         for f in ctx.registry.spaces().into_iter().filter(|s| s.kind == SpaceKind::Folder) {
             self.migrate_read_only(&f, &siblings).await;
@@ -1356,7 +1371,9 @@ impl SyncHandle {
                         };
                     }
                 }
-                None if !fl.on || skip.contains(&id.to_string()) || self.configured(&id).is_some() => {}
+                // Taken off this device: read now, after `here`. A removal notes it before the folder goes
+                // ([`Self::skip_if_followed`]), so one gone by now is noted by now.
+                None if !fl.on || self.taken_off(&id) || self.configured(&id).is_some() => {}
                 None if lock(&self.inner.cfg).channels.iter().any(|c| c.id == id.to_string()) => {}
                 None => {
                     if let Err(e) = self.join_following(&fl).await {
@@ -1739,7 +1756,7 @@ impl SyncHandle {
         took
     }
 
-    /// **Tests:** this device's folder `id` holds back from writing ([`held_read_only`]).
+    /// **Tests:** this device's folder `id` holds back from writing ([`crate::roles::held_read_only`]).
     pub fn test_held_read_only(&self, id: &FolderId) -> bool {
         self.inner.ctx.registry.user_space(id).is_some_and(|f| f.held_read_only.load(Ordering::SeqCst))
     }
@@ -1798,6 +1815,20 @@ impl SyncHandle {
     /// from are ready, before they are in use ([`Self::test_switches_waiting`]).
     pub fn test_hold_switch(&self, on: bool) {
         self.inner.ctx.hold_switch.store(on, Ordering::SeqCst);
+    }
+
+    /// **Tests:** while `on`, a round of this device's devices group (bringing what follows in line) waits once it has
+    /// read the group, before it acts on what follows ([`Self::test_rounds_waiting`]); `on` starts one.
+    pub fn test_hold_round(&self, on: bool) {
+        self.inner.ctx.hold_round.store(on, Ordering::SeqCst);
+        if on {
+            self.inner.ctx.devices_wake.notify_one();
+        }
+    }
+
+    /// **Tests:** rounds waiting in [`Self::test_hold_round`]'s wait now.
+    pub fn test_rounds_waiting(&self) -> usize {
+        self.inner.ctx.rounds_waiting.load(Ordering::SeqCst)
     }
 
     /// **Tests:** switches waiting in [`Self::test_hold_switch`]'s wait now.

@@ -74,7 +74,7 @@ pub(crate) struct Dev {
 }
 
 /// Serves chunks straight from other devices' disks (what a peer would answer to a Request).
-struct Disks<'a>(Vec<&'a MemFs>);
+pub(crate) struct Disks<'a>(pub(crate) Vec<&'a MemFs>);
 
 impl ChunkSource for Disks<'_> {
     fn fetch(&self, reqs: &[ChunkRequest]) -> Vec<Result<Vec<u8>, FetchError>> {

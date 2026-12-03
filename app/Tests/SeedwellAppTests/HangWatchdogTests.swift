@@ -22,6 +22,21 @@ private final class Seen: @unchecked Sendable {
 
     /// The test's own "last UI action" (UIAction is the app's, which other suites mark meanwhile).
     private var marked = ""
+    /// How long the last hold really held the queue, from when it was queued, in ms (`held`: a sleep may wake late on a
+    /// busy machine).
+    private var heldFor: UInt64 = 0
+
+    func heldMs(_ ms: UInt64) {
+        lock.lock()
+        heldFor = ms
+        lock.unlock()
+    }
+
+    var lastHoldMs: UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return heldFor
+    }
 
     func mark(_ action: String) {
         lock.lock()
@@ -39,9 +54,12 @@ private final class Seen: @unchecked Sendable {
 /// A stand-in for the main thread: the watchdog watches this queue, and a test holds it as long work would hold the
 /// main thread (the real one stays free for the other suites, whose timing a held main thread would upset).
 private func held(_ q: DispatchQueue, seconds: Double, marking action: String, in last: Seen) {
+    // (Counted from when it is queued: a ping queued after it waits from then, also while the queue is slow to start it.)
+    let queued = Date()
     q.async {
         last.mark(action)
         Thread.sleep(forTimeInterval: seconds)
+        last.heldMs(UInt64(Date().timeIntervalSince(queued) * 1000))
     }
 }
 
@@ -185,14 +203,22 @@ struct HangWatchdogTests {
         try await Task.sleep(for: .milliseconds(150))
         #expect(seen.all.isEmpty, "a free queue answers in time")
         held(q, seconds: 0.4, marking: "test: hold the queue", in: seen)
-        try await Task.sleep(for: .milliseconds(700))
+        // Until the hold is over and its stall reported (a busy machine runs both late), at most 10 s.
+        let deadline = Date().addingTimeInterval(10)
+        while (seen.lastHoldMs == 0 || seen.all.isEmpty) && Date() < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
         let s = seen.all
         #expect(s.count == 1, "\(s)")
         // A stall is measured from the ping that waited for it. The watch thread sleeps between pings, and the system
         // may wake a background thread's timer late (it coalesces them: under load the ping went out 150 ms into the
-        // hold, and 252 ms of the 400 were measured), so the length is between the report limit and the hold.
+        // hold, and 252 ms of the 400 were measured), so the length is between the report limit and the hold. The
+        // hold as it really was: its sleep wakes late on a busy machine too (a 400 ms hold measured 616 ms at a load
+        // average of 67). A stall measured from anything earlier than its ping is longer than that.
         let ms = s.first?.ms ?? 0
-        #expect(ms >= 150 && ms <= 600 && s.first?.action == "test: hold the queue", "\(s)")
+        let hold = seen.lastHoldMs
+        #expect(hold >= 400, "the hold ran")
+        #expect(ms >= 150 && ms <= hold + 100 && s.first?.action == "test: hold the queue", "\(s), the hold took \(hold) ms")
     }
 
     /// A snapshot render or QA run: a stall that reaches the limit is told at once, from the watch thread, while the

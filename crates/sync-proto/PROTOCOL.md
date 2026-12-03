@@ -95,8 +95,11 @@ removal request and its answer, 35 and 36) and changed no existing encoding.
    with nothing to share sends a Close instead (with an invitation's refusal, `link: <reason>`).
 3. Then, per shared folder: Members (the statements), the Index (full or the changes since what the peer
    holds), and from then on index updates, Requests and Responses, Progress and Addresses, both ways. Per shared
-   channel: Members, ChatHave, the ChatMessages the other lacks, and new messages as they come. A quiet
-   session sends a Ping every 90 s; one silent for three times that is dead.
+   channel: Members, ChatHave, the ChatMessages the other lacks, and new messages as they come; no ChatMessages
+   of a channel goes before its Members (a receiver drops a message whose author it does not know as a member,
+   and sends that session a new ChatHave once its membership grows; Seedwell 0.1.24 and earlier do not ask again). A
+   quiet session sends a Ping every 90 s; one silent for three times that is dead, and so is one whose peer takes
+   nothing (a frame not written in that time).
 4. Either side ends it with a Close (a reason for the other side's log or, for a joining device, its UI).
 
 ## Messages

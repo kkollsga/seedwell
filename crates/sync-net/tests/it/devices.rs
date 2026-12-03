@@ -312,6 +312,33 @@ async fn a_folder_taken_off_one_device_stays_off_and_unfollowing_deletes_nothing
     shutdown(&[&a, &b]).await;
 }
 
+/// The failure: a round of the user's devices that read "not on this Mac" before the user took a folder off, and reached
+/// that folder after it was gone, joined it again (it came back on the device it was taken off; seen once under load
+/// in `a_folder_taken_off_one_device_stays_off_and_unfollowing_deletes_nothing`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_folder_taken_off_during_a_round_of_the_devices_stays_off() {
+    let (a, b) = (Dev::new("Owner Mac").await, Dev::new("MacBook").await);
+    let work = tempfile::tempdir().unwrap();
+    let f = folder(&a, work.path(), "Dev").await;
+    pair(&a, &b).await;
+    a.h.set_follow(&f, true).await.unwrap();
+    until(40, "B has it", || read(&b.sync_dir().join("Dev/seed.txt")).is_some()).await;
+
+    // A round on B has read the group and waits; the user takes the folder off B meanwhile.
+    b.h.test_hold_round(true);
+    until(20, "a round waits", || b.h.test_rounds_waiting() == 1).await;
+    b.h.remove_folder(&f).await.unwrap();
+    assert!(!has_folder(&b, &f));
+    b.h.test_hold_round(false);
+
+    // A later round (rounds run one at a time) brings the next folder: the held one is over by then.
+    let other = folder(&a, work.path(), "Other").await;
+    a.h.set_follow(&other, true).await.unwrap();
+    until(40, "the next one came", || has_folder(&b, &other)).await;
+    assert!(!has_folder(&b, &f), "the one taken off stays off");
+    shutdown(&[&a, &b]).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn devices_that_removed_each_other_start_over_and_pair_again() {
     let (a, b) = (Dev::new("Anna's Mac").await, Dev::new("MacBook").await);

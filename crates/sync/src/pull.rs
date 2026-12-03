@@ -169,6 +169,11 @@ pub struct PullReport {
     /// Paths whose delete this device holds for its user ([`Puller::held`]) and that another device deleted too: that
     /// delete is taken, so they are held no more.
     pub released: Vec<String>,
+    /// The round ended before its last step ([`Puller::end_early`]): what it did is recorded, the rest is a later
+    /// round's.
+    pub ended_early: bool,
+    /// The steps of [`Puller::retrying`] it took (tried again; unsupported again, they are in `unsupported`).
+    pub tried_again: Vec<String>,
 }
 
 /// A step this system cannot do, at the version it was tried at.
@@ -210,6 +215,8 @@ pub struct Puller<'a> {
     /// Steps found unsupported before, by path: skipped (and reported again) while the wanted version
     /// is the same one.
     pub unsupported: &'a BTreeMap<String, Unsupported>,
+    /// Steps found unsupported before that a scan let go of, to try again ([`PullReport::tried_again`]).
+    pub retrying: &'a BTreeMap<String, Unsupported>,
     /// This device joins with write access but is not admitted yet ([`crate::folder::FolderCore::set_awaiting_write`]):
     /// its own changes (invalid records) become its versions once it may sign, so a step over one waits instead of
     /// keeping it as a read-only device's conflict copy.
@@ -241,6 +248,10 @@ pub struct Puller<'a> {
     /// left alone as held ones are, so a pull before the decision neither brings them back nor asks for a scan of each
     /// (which would decide over it alone).
     pub gone: &'a BTreeSet<String>,
+    /// Asked after every [`END_EARLY_EVERY`] steps a round ran: true ends the round there, all it did recorded, the
+    /// rest a later round's ([`PullReport::ended_early`], [`crate::folder::FolderCore::set_round_end`]). `None`: a round
+    /// goes to its end.
+    pub end_early: Option<&'a (dyn Fn() -> bool + Send + Sync)>,
     /// Records waiting for their directories to be durable (start with `Default::default()`).
     pub(crate) round: RefCell<Round>,
 }
@@ -305,6 +316,8 @@ enum Leftover {
 /// as the version it was built from (`scan.rs`), at the cost of reading it again. That reading is what bounds a batch
 /// ([`COMMIT_BYTES`] too), not durability.
 pub const COMMIT_EVERY: usize = 1024;
+/// A round asks [`Puller::end_early`] after every this many steps it ran (steps left alone are not counted).
+pub const END_EARLY_EVERY: usize = 256;
 /// Bytes of placed files whose records may wait: what a crash before the commit makes the next scan read again.
 pub const COMMIT_BYTES: u64 = 1 << 30;
 
@@ -474,10 +487,16 @@ impl Puller<'_> {
             after = Some(last);
         }
         // Every need is read: whatever jobs ended so far, this round looks at their paths (a placing round asks no more).
-        if let Some(s) = self.streams {
-            crate::lazy::lock(s).ended.clear();
+        // Their marks go once it is over: all of them when it went to its end; when it ended early, only those of the
+        // steps it took (each as it takes it, `round_over`), the rest left for a placing round (`ready`).
+        let ended = self.streams.map(|s| crate::lazy::lock(s).ended.clone()).unwrap_or_default();
+        let report = self.round_over(store, needs, true)?;
+        if !report.ended_early
+            && let Some(s) = self.streams
+        {
+            crate::lazy::lock(s).ended.retain(|p| !ended.contains(p));
         }
-        self.round_over(store, needs, true)
+        Ok(report)
     }
 
     /// A placing round: the steps a full round ([`Self::pull`]) would run, with every check it makes, over `paths`
@@ -546,14 +565,27 @@ impl Puller<'_> {
         }
         let waits_for_rules = rules.is_some() && !self.came_in_part(crate::ignore::FILE);
         let before = report.done;
+        // Steps run so far, and when `end_early` was last asked. Only those count: a step left alone (a download that
+        // runs now, an unsupported name, a held delete) costs nothing, and rounds that ended early one after the other
+        // would otherwise spend their turn on the same steps left alone, noting nothing.
+        let (mut ran, mut asked) = (0usize, 0usize);
         for (i, step) in steps.into_iter().enumerate() {
+            // Someone waits for the folder's core (a peer's index batch): the round ends here, what it did recorded below.
+            if ran >= asked + END_EARLY_EVERY {
+                asked = ran;
+                if self.end_early.is_some_and(|f| f()) {
+                    report.ended_early = true;
+                    break;
+                }
+            }
             if i == 1 && rules.is_some() && (report.done > before || waits_for_rules && self.coming(crate::ignore::FILE)) {
                 break;
             }
             let path = target(&step);
-            if !all {
-                // Its step is taken now (whatever comes of it): a later placing round needs it no more for its job's end.
-                self.looked_at(&path);
+            // Its step is taken now (whatever comes of it): a later placing round needs it no more for its job's end.
+            self.looked_at(&path);
+            if self.retrying.contains_key(&path) {
+                report.tried_again.push(path.clone());
             }
             let other = match &step {
                 Step::Rename { from, .. } => Some(from.as_str()),
@@ -619,6 +651,7 @@ impl Puller<'_> {
                 report.waiting += 1;
                 continue;
             }
+            ran += 1;
             match self.run(store, &needs, &step, &mut report) {
                 Ok(()) => report.done += 1,
                 Err(Skip::Rescan) => report.rescan.push(path),

@@ -117,12 +117,54 @@ struct Calls {
     /// builds). None there means it waited for something else, or was not run (a busy machine).
     waits: BTreeMap<&'static str, String>,
     rounds: u32,
+    /// How late this process's timers fired while the calls ran ([`Lateness`]).
+    late: Lateness,
+}
+
+/// How late this process runs a thread, measured all the while the calls run: a thread that waits 40 ms again and
+/// again, and the latest it woke. A call starved by a busy machine (a load average of 125: calls that waited for
+/// nothing took 415 ms) is that late at the same time; measured only after the calls, the machine had calmed down.
+struct Lateness {
+    max_us: Arc<std::sync::atomic::AtomicU64>,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Lateness {
+    fn start() -> Self {
+        let (max_us, stop) = (Arc::new(std::sync::atomic::AtomicU64::new(0)), Arc::new(AtomicBool::new(false)));
+        let (m, st) = (max_us.clone(), stop.clone());
+        let thread = std::thread::spawn(move || {
+            let (lock, cv) = (std::sync::Mutex::new(()), std::sync::Condvar::new());
+            let wait = Duration::from_millis(40);
+            while !st.load(Ordering::Relaxed) {
+                let at = Instant::now();
+                drop(cv.wait_timeout(lock.lock().unwrap(), wait).unwrap());
+                m.fetch_max(at.elapsed().saturating_sub(wait).as_micros() as u64, Ordering::Relaxed);
+            }
+        });
+        Lateness { max_us, stop, thread: Some(thread) }
+    }
+
+    /// The latest a timer fired so far.
+    fn max(&self) -> Duration {
+        Duration::from_micros(self.max_us.load(Ordering::Relaxed))
+    }
+}
+
+impl Drop for Lateness {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
 }
 
 impl Calls {
     fn new(core: &Arc<Core>) -> Self {
         let library = Library::new(core.clone(), Vec::new(), Arc::new(Clock));
-        Calls { core: core.clone(), library, favorites: FavoriteEditor::new(core.clone()), slowest: BTreeMap::new(), waits: BTreeMap::new(), rounds: 0 }
+        Calls { core: core.clone(), library, favorites: FavoriteEditor::new(core.clone()), slowest: BTreeMap::new(), waits: BTreeMap::new(), rounds: 0, late: Lateness::start() }
     }
 
     fn time<T>(&mut self, name: &'static str, f: impl FnOnce(&Core) -> T) -> T {
@@ -281,12 +323,13 @@ impl Calls {
         }
     }
 
-    /// No call waited: none took longer than [`BOUND`] plus how late this machine runs a thread now (a starved test
-    /// thread ran the pure `chat_page_model` in 252 ms while timers fired 150 ms late, at utility priority with the
-    /// Mac swapping), and never more than a little under [`SLOW_SAVE`], so a call that waited for a save still fails.
+    /// No call waited: none took longer than [`BOUND`] plus how late this machine ran a thread while the calls ran
+    /// ([`Lateness`]: a starved test thread ran the pure `chat_page_model` in 252 ms while timers fired 150 ms late, at
+    /// utility priority with the Mac swapping), and never more than a little under [`SLOW_SAVE`], so a call that
+    /// waited for a save (or a held core, a scan, a busy engine: longer still) fails whatever the machine.
     fn assert_quick(&self, what: &str) {
         assert!(self.rounds >= 5, "{what}: only {} rounds", self.rounds);
-        let late = timer_lateness();
+        let late = timer_lateness().max(self.late.max());
         let bound = (BOUND + late).min(SLOW_SAVE - Duration::from_millis(50));
         let slow: Vec<_> = self.slowest.iter().filter(|(_, d)| **d > bound).collect();
         assert!(

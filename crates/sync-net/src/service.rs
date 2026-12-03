@@ -575,12 +575,17 @@ impl SyncHandle {
             fetch_wait: Mutex::new(Duration::ZERO),
             stream_wait: Mutex::new(Duration::ZERO),
             serve_wait: Mutex::new(Duration::ZERO),
+            serves_running: std::sync::atomic::AtomicUsize::new(0),
+            serves_cut: std::sync::atomic::AtomicUsize::new(0),
+            budget_waits: std::sync::atomic::AtomicUsize::new(0),
             serve_hold: Mutex::new(None),
+            serve_budget_kib: std::sync::atomic::AtomicUsize::new(crate::peer::SERVE_BUDGET_KIB),
             scan_hold: Mutex::new(Duration::ZERO),
             job_hold: Mutex::new(Duration::ZERO),
             jobs_held: std::sync::atomic::AtomicUsize::new(0),
             fetch_read_gap: AtomicBool::new(false),
             place_wait: Mutex::new(Duration::ZERO),
+            place_gate: AtomicBool::new(false),
             silent_ondemand: AtomicBool::new(false),
             folder_gen: std::sync::atomic::AtomicU64::new(0),
             file_hooks: crate::files::Hooks::default(),
@@ -589,12 +594,27 @@ impl SyncHandle {
             setup_wait: Mutex::new(Duration::ZERO),
             setups_waiting: std::sync::atomic::AtomicUsize::new(0),
             yes_to_holds: AtomicBool::new(false),
+            chat_link_mode: std::sync::atomic::AtomicU8::new(0),
+            chat_haves: tokio::sync::watch::Sender::new((0, 0)),
+            writes_held: tokio::sync::watch::Sender::new(false),
+            writes_filled: AtomicBool::new(true),
+            chat_answers: AtomicU64::new(0),
+            write_pause: Mutex::new(Duration::ZERO),
+            relay_ids_max: std::sync::atomic::AtomicUsize::new(crate::chat::RELAY_IDS_MAX),
+            relay_dropped: AtomicU64::new(0),
+            chat_before_recheck: Mutex::new(None),
+            hub_told: Mutex::new(BTreeMap::new()),
+            hub_counting: AtomicBool::new(false),
+            chat_dropped_cannot_post: std::sync::atomic::AtomicU64::new(0),
+            chat_asked_again: std::sync::atomic::AtomicU64::new(0),
             pairing: Mutex::new(Vec::new()),
             devices_wake: Notify::new(),
             devices_lock: tokio::sync::Mutex::new(()),
             hold_key_changes: AtomicBool::new(false),
             hold_switch: AtomicBool::new(false),
             switches_waiting: std::sync::atomic::AtomicUsize::new(0),
+            hold_round: AtomicBool::new(false),
+            rounds_waiting: std::sync::atomic::AtomicUsize::new(0),
             settling: Mutex::new(std::time::Instant::now() + FETCH_GRACE),
             fetch_grace: Mutex::new(FETCH_GRACE),
             fetch_stall: Mutex::new(FETCH_STALL),
@@ -987,6 +1007,8 @@ impl SyncHandle {
         let index = self.index_path(&id);
         let ctx = self.inner.ctx.clone();
         let entry = e.clone();
+        let index_turn = crate::shared::IndexTurn::default();
+        let round_end = index_turn.round_end();
         let core = tokio::task::spawn_blocking(move || -> Result<(FolderCore, RedbReader, seedwell_sync::ignore::Current, seedwell_sync::ondemand::Replacing), SyncError> {
             let fs = StdFs::new(root.clone());
             let (case_insensitive, exec_bits) = match fs.lstat(STATE_DIR) {
@@ -1033,6 +1055,8 @@ impl SyncHandle {
             core.set_list_first(entry.on_demand_others);
             // Peers' chunks come with the core let go (the folder's streamer runs the fetches).
             core.set_fetch_apart(true);
+            // A pull round ends early (within a few hundred steps) for a peer's index batch waiting for the core.
+            core.set_round_end(Some(round_end));
             if entry.mode_switched {
                 // Switched: to full, what is still online only is fetched now; to on demand, what is here is
                 // announced again as an on-demand device's.
@@ -1080,6 +1104,9 @@ impl SyncHandle {
             list_first: AtomicBool::new(e.on_demand_others),
             pulls_begun: std::sync::atomic::AtomicU64::new(0),
             pulls_over: std::sync::atomic::AtomicU64::new(0),
+            loop_turns: std::sync::atomic::AtomicU64::new(0),
+            retry_step_ms: std::sync::atomic::AtomicU64::new(0),
+            pulls_fresh: std::sync::atomic::AtomicU64::new(0),
             pins: Mutex::new(e.pins.iter().cloned().collect()),
             items: Mutex::new(items),
             freeing: Mutex::new(BTreeMap::new()),
@@ -1090,6 +1117,7 @@ impl SyncHandle {
             index: reader,
             local_seq: seq_tx,
             remote_changed: crate::shared::PullWake::default(),
+            index_turn,
             live: Mutex::new(Live { deletes, ..Live::default() }),
             listed,
             rescan: Notify::new(),
@@ -1100,6 +1128,7 @@ impl SyncHandle {
             eta: Mutex::new(Default::default()),
             fetches: Mutex::new(Default::default()),
             announce_pause: Mutex::new(Duration::ZERO),
+            announce_hold: AtomicBool::new(false),
             write_wait: Mutex::new(Duration::ZERO),
             streams: Mutex::new(HashMap::new()),
             streamer: Mutex::new(Default::default()),
@@ -1142,7 +1171,8 @@ impl SyncHandle {
 
     /// Offers a newly opened folder to every connected device: each is already a member of some folder
     /// with us, and a device that does not hold this folder's key learns only its id. Those that hold it
-    /// answer with their own Join, and the folder starts syncing over the existing session.
+    /// answer with their own Join, and the folder starts syncing over the existing session. Sent at once: one session
+    /// whose peer takes nothing never holds up opening a folder.
     async fn offer_folder(&self, folder: FolderId) {
         // Devices not connected now (one that dialled while it was closed found nothing to share) are dialled.
         self.inner.wake_dialer.notify_one();
@@ -1151,7 +1181,7 @@ impl SyncHandle {
             // says what we hold, so the peer sends again everything since (nothing of it was taken meanwhile).
             if p.is_stale(&folder) && !self.plays_0_1_11() {
                 let reason = "a folder was opened again here: starting the session anew".to_string();
-                let _ = p.control.send(Message::Close(seedwell_sync_proto::msg::Close { reason })).await;
+                p.control.send_now(Message::Close(seedwell_sync_proto::msg::Close { reason }));
                 self.inner.wake_dialer.notify_one();
                 continue;
             }
@@ -1163,7 +1193,7 @@ impl SyncHandle {
             if !join.folders.is_empty() {
                 lock(&p.joined).insert(folder);
                 lock(&p.offered).insert(folder);
-                let _ = p.control.send(Message::Join(join)).await;
+                p.control.send_now(Message::Join(join));
             }
         }
     }
@@ -2870,7 +2900,7 @@ impl SyncHandle {
 
     /// Devices of the folder are connected, none has sent its list of the folder yet (its first index), and this device
     /// lists nothing of its own: whom it waits for, in words ("Waiting for Mac mini to list Movies"), so a folder that shows nothing yet says why
-    /// (SPEC §7G.5). The index is read on a blocking thread, waited for until `until` at most ([`ListedLook`]): the
+    /// (SPEC §7G.5). The index is read on a blocking thread, waited for until `until` at most ([`crate::shared::ListedLook`]): the
     /// caller (the app's UI thread, `sync list`) never reads the index file, which can wait for the disk.
     fn unlisted(&self, f: &Arc<FolderShared>, until: Instant) -> Option<String> {
         let listed = crate::shared::ListedLook::get(f, &self.inner.rt, until)?;
@@ -3571,6 +3601,15 @@ impl SyncHandle {
         }
     }
 
+    /// **Tests only:** while `held`, folder `id`'s index sessions announce no batch after the first of a send (so a full
+    /// send stays half in, and its end does not come, for as long as the test says).
+    #[doc(hidden)]
+    pub fn test_announce_hold(&self, id: &FolderId, held: bool) {
+        if let Some(f) = self.inner.ctx.registry.folder(id) {
+            f.announce_hold.store(held, Ordering::SeqCst);
+        }
+    }
+
     /// **Tests only:** each host's write to folder `id` (`od_write`) holds the folder's core this much longer once the
     /// content is in place, before it is read in: a big file whose hashing takes longer than the save-by-replace window.
     #[doc(hidden)]
@@ -3634,6 +3673,24 @@ impl SyncHandle {
         self.inner.ctx.registry.folder(id).map_or(0, |f| seedwell_sync::lazy::lock(&f.jobs).local_steps())
     }
 
+    /// **Tests only:** how many pulls of folder `id` that a change asked for are over so far, and the step of the pull's
+    /// retry as the last pull ended (`None`: no retry).
+    #[doc(hidden)]
+    pub fn test_pull_retry(&self, id: &FolderId) -> (u64, Option<Duration>) {
+        self.inner.ctx.registry.folder(id).map_or((0, None), |f| {
+            // (Read in this order: the step is stored before the pull counts as over.)
+            let over = f.pulls_fresh.load(Ordering::SeqCst);
+            let step = f.retry_step_ms.load(Ordering::SeqCst);
+            (over, (step > 0).then(|| Duration::from_millis(step)))
+        })
+    }
+
+    /// **Tests only:** how many times folder `id`'s loop woke so far.
+    #[doc(hidden)]
+    pub fn test_loop_turns(&self, id: &FolderId) -> u64 {
+        self.inner.ctx.registry.folder(id).map_or(0, |f| f.loop_turns.load(Ordering::SeqCst))
+    }
+
     /// **Tests only:** how many jobs are in [`Self::test_job_hold`]'s pause now.
     #[doc(hidden)]
     pub fn test_jobs_held(&self) -> usize {
@@ -3656,6 +3713,36 @@ impl SyncHandle {
         *lock(&self.inner.ctx.serve_wait) = wait;
     }
 
+    /// **Tests only:** how many answers to peers' requests were given up because their folder stopped meanwhile.
+    #[doc(hidden)]
+    pub fn test_serves_cut(&self) -> usize {
+        self.inner.ctx.serves_cut.load(Ordering::SeqCst)
+    }
+
+    /// **Tests only:** how many of this device's requests of chunks and stream pieces its peers have not answered yet.
+    #[doc(hidden)]
+    pub fn test_requests_pending(&self) -> usize {
+        self.inner.ctx.registry.peers().iter().map(|p| p.requests_pending()).sum()
+    }
+
+    /// **Tests only:** each session started from now on has answers of at most `kib` KiB on their way at once.
+    #[doc(hidden)]
+    pub fn test_serve_budget(&self, kib: usize) {
+        self.inner.ctx.serve_budget_kib.store(kib, Ordering::SeqCst);
+    }
+
+    /// **Tests only:** how many peers' requests wait for their session's serving budget now.
+    #[doc(hidden)]
+    pub fn test_budget_waits(&self) -> usize {
+        self.inner.ctx.budget_waits.load(Ordering::SeqCst)
+    }
+
+    /// **Tests only:** how many answers to peers' requests are on their way now.
+    #[doc(hidden)]
+    pub fn test_serves_waiting(&self) -> usize {
+        self.inner.ctx.serves_running.load(Ordering::SeqCst)
+    }
+
     /// **Tests only:** the chunks this device is asked for of the paths that start with `prefix` are not answered until
     /// it is taken away (`None`): a device that stopped sending some files of a batch and goes on sending the others.
     #[doc(hidden)]
@@ -3671,8 +3758,9 @@ impl SyncHandle {
     }
 
     /// **Tests only:** a fetch's read of where it stands ([`Self::od_fetch_wait`]), having read a file's record (not
-    /// here, asked for), waits until that record is committed as here (at most 30 s) before it reads what the file
-    /// needs: as a thread that lost the CPU between the two reads while the pull round committed the file.
+    /// here, asked for), waits until that record is committed as here and the round that placed it has let go of its
+    /// download (at most 30 s) before it reads what the file needs and what the jobs hold of it: as a thread that lost
+    /// the CPU between those reads while the pull round placed the file.
     #[doc(hidden)]
     pub fn test_fetch_read_gap(&self, on: bool) {
         self.inner.ctx.fetch_read_gap.store(on, Ordering::SeqCst);
@@ -3687,6 +3775,13 @@ impl SyncHandle {
         for f in self.inner.ctx.registry.folders() {
             seedwell_sync::lazy::lock(&f.jobs).test_place_pause = wait;
         }
+    }
+
+    /// **Tests only:** while `held`, no pull round that has a finished download to place starts: the download waits for
+    /// its record as long as the test says, not for a fixed time that a slow machine can outlast.
+    #[doc(hidden)]
+    pub fn test_place_gate(&self, held: bool) {
+        self.inner.ctx.place_gate.store(held, Ordering::SeqCst);
     }
 
     /// **Tests only:** the speed limits apply to LAN sessions too, as [`crate::limit::QA_LIMIT_LAN`] makes them in an
@@ -3781,6 +3876,101 @@ impl SyncHandle {
     #[doc(hidden)]
     pub fn test_setup_wait(&self, wait: Duration) {
         *lock(&self.inner.ctx.setup_wait) = wait;
+    }
+
+    /// **Tests only:** a channel link's task runs only once the answer to the peer's ChatHave went or waits (as a busy
+    /// runtime may run the task late).
+    #[doc(hidden)]
+    pub fn test_chat_link_late(&self, on: bool) {
+        self.inner.ctx.chat_link_mode.store(if on { crate::chat::LINK_LATE } else { 0 }, Ordering::SeqCst);
+    }
+
+    /// **Tests only:** this device sends a channel's messages over a new link in the order of Seedwell 0.1.24 and
+    /// earlier: the answer to the peer's ChatHave first, the membership after it.
+    #[doc(hidden)]
+    pub fn test_chat_old_order(&self, on: bool) {
+        self.inner.ctx.chat_link_mode.store(if on { crate::chat::LINK_OLD_ORDER } else { 0 }, Ordering::SeqCst);
+    }
+
+    /// **Tests only:** channel messages this device dropped because their author may not post here: not a member (not
+    /// yet, as a message that came before the membership that admits its author, or not any more), or at Read only.
+    #[doc(hidden)]
+    pub fn test_chat_dropped_cannot_post(&self) -> u64 {
+        self.inner.ctx.chat_dropped_cannot_post.load(Ordering::Relaxed)
+    }
+
+    /// **Tests only:** the times this device asked a session again for a channel's messages, having dropped some of an
+    /// author it did not know.
+    #[doc(hidden)]
+    pub fn test_chat_asked_again(&self) -> u64 {
+        self.inner.ctx.chat_asked_again.load(Ordering::Relaxed)
+    }
+
+    /// **Tests only:** from now on the hub loop counts the new sessions it handles ([`Self::test_hub_told`]; nothing is
+    /// counted before: it would keep every device ever met).
+    #[doc(hidden)]
+    pub fn test_count_hub(&self) {
+        self.inner.ctx.hub_counting.store(true, Ordering::SeqCst);
+    }
+
+    /// **Tests only:** how many of `device`'s new sessions the hub loop (one for every session's news) has handled since
+    /// [`Self::test_count_hub`].
+    #[doc(hidden)]
+    pub fn test_hub_told(&self, device: &DeviceId) -> u64 {
+        lock(&self.inner.ctx.hub_told).get(device).copied().unwrap_or(0)
+    }
+
+    /// **Tests only:** `hook` runs once, in the next batch of channel messages with some whose author may not post,
+    /// after they are noted for asking again and before they are looked at again.
+    #[doc(hidden)]
+    pub fn test_chat_before_recheck(&self, hook: Box<dyn FnOnce() + Send>) {
+        *lock(&self.inner.ctx.chat_before_recheck) = Some(hook);
+    }
+
+    /// **Tests only:** the most message ids that may wait in a session's relay queue.
+    #[doc(hidden)]
+    pub fn test_relay_ids_max(&self, n: usize) {
+        self.inner.ctx.relay_ids_max.store(n, Ordering::Relaxed);
+    }
+
+    /// **Tests only:** the times a session's relay backlog was dropped (to go again from its oldest message).
+    #[doc(hidden)]
+    pub fn test_relay_dropped(&self) -> u64 {
+        self.inner.ctx.relay_dropped.load(Ordering::Relaxed)
+    }
+
+    /// **Tests only:** the answers to peers' ChatHaves this device made so far.
+    #[doc(hidden)]
+    pub fn test_chat_answers(&self) -> u64 {
+        self.inner.ctx.chat_answers.load(Ordering::Relaxed)
+    }
+
+    /// **Tests only:** the session with `device` queued channel `id`'s first membership (its messages may follow).
+    #[doc(hidden)]
+    pub fn test_chat_linked(&self, device: &DeviceId, id: &FolderId) -> bool {
+        self.inner.ctx.registry.peer(device).is_some_and(|p| p.members_went(id))
+    }
+
+    /// **Tests only:** each frame a session started after this writes waits `pause` first (a slow link).
+    #[doc(hidden)]
+    pub fn test_write_pause(&self, pause: Duration) {
+        *lock(&self.inner.ctx.write_pause) = pause;
+    }
+
+    /// **Tests only:** sessions write nothing while held, and a session's outgoing queue is full when its channels
+    /// link (a peer that reads nothing, its socket full).
+    #[doc(hidden)]
+    pub fn test_hold_writes(&self, held: bool) {
+        self.inner.ctx.writes_filled.store(true, Ordering::SeqCst);
+        self.inner.ctx.writes_held.send_replace(held);
+    }
+
+    /// **Tests only:** as [`Self::test_hold_writes`], without filling the outgoing queue of a session that starts:
+    /// what is queued there waits, and nothing else.
+    #[doc(hidden)]
+    pub fn test_hold_writes_unfilled(&self, held: bool) {
+        self.inner.ctx.writes_filled.store(false, Ordering::SeqCst);
+        self.inner.ctx.writes_held.send_replace(held);
     }
 
     /// **Tests only:** how many answering sessions wait in [`Self::test_setup_wait`]'s wait now.
@@ -4541,7 +4731,7 @@ async fn finish_or_done(from: &Path, to: &Path, copied: bool, renamed: bool, mad
     finish_move_off(from, to, copied, renamed, made_to, manifest).await
 }
 
-/// [`finish_move`] off the async workers (it may delete a tree).
+/// [`finish_move_kept`] off the async workers (it may delete a tree).
 async fn finish_move_off(from: &Path, to: &Path, copied: bool, renamed: bool, made_to: bool, manifest: PathBuf) -> io::Result<Option<Option<PathBuf>>> {
     let (from, to) = (from.to_path_buf(), to.to_path_buf());
     tokio::task::spawn_blocking(move || finish_move_kept(&from, &to, copied, renamed, made_to, Some(&manifest))).await.map_err(io::Error::other)?
@@ -4559,7 +4749,7 @@ pub(crate) fn finish_move(from: &Path, to: &Path, copied: bool, renamed: bool, m
     finish_move_kept(from, to, copied, renamed, made_to, None)
 }
 
-/// [`finish_move`]; with the `manifest` the copy kept of the source, an original is deleted only while it is exactly
+/// `finish_move` (the test build's shorthand without a manifest); with the `manifest` the copy kept of the source, an original is deleted only while it is exactly
 /// that (each entry's name, kind, size, times, mode and inode, on its own volume); without one (a journal from before
 /// manifests), only while it is as the copy holds it.
 pub(crate) fn finish_move_kept(
@@ -5071,6 +5261,8 @@ async fn accept_loop(h: SyncHandle, listener: TcpListener) {
     }
 }
 
+/// Handles every session's news, one message after another. It never waits for room in a session's queue: a peer that
+/// takes nothing would hold up the news of every other session.
 async fn hub_loop(h: SyncHandle, mut rx: mpsc::UnboundedReceiver<HubMsg>) {
     while let Some(msg) = rx.recv().await {
         match msg {
@@ -5085,7 +5277,11 @@ async fn hub_loop(h: SyncHandle, mut rx: mpsc::UnboundedReceiver<HubMsg>) {
                     let fellow = |pk: &[u8; 32]| shared.iter().any(|f| f.role_of(pk).is_some());
                     let mut records = vec![h.own_record(p.local)];
                     records.extend(lock(&h.inner.book).records.values().filter(|r| DeviceId::of_public_key(&r.device_pk) != d && fellow(&r.device_pk)).take(64).cloned());
-                    let _ = p.control.send(Message::Addresses(Addresses { records })).await;
+                    // (At once: the one loop of every session's news never waits for one session's room.)
+                    p.control.send_now(Message::Addresses(Addresses { records }));
+                    if h.inner.ctx.hub_counting.load(Ordering::SeqCst) {
+                        *lock(&h.inner.ctx.hub_told).entry(d).or_default() += 1;
+                    }
                 }
             }
             HubMsg::PeerDown(d) => {
@@ -5124,6 +5320,8 @@ async fn hub_loop(h: SyncHandle, mut rx: mpsc::UnboundedReceiver<HubMsg>) {
                     }
                 }
             }
+            // (Handled without waiting: what it sends goes from tasks of its own, `relay::send_soon`, `relay::forward`,
+            // `punch::on_rendezvous`.)
             HubMsg::Relay(from, msg) => crate::relay::on_message(&h, from, *msg).await,
         }
     }
@@ -5642,6 +5840,12 @@ mod tests {
     /// left IPv6 only (a Mac is dual-stack by default; the platform tests simulate the Windows default); and when the
     /// uTP socket cannot send to an IPv4 peer, a hole-punch answer or a uTP dial (EINVAL for a plain IPv4 destination
     /// on an IPv6 socket, on the Mac since the sync port moved to `[::]`).
+    ///
+    /// The port is one below every system's ephemeral range (49152 and up on the Mac and Windows, 32768 on Linux). The
+    /// services of the other tests run meanwhile get theirs there, and one that starts again takes its saved port
+    /// back on 127.0.0.1 with `SO_REUSEADDR`, which a socket on `[::]` with the same port does not stop: until its
+    /// uTP twin finds the port taken, the dial to 127.0.0.1 here reached that service's listener, and this test's
+    /// accept timed out (it failed once in a full `tools/check.sh` run).
     #[tokio::test]
     async fn the_sync_port_on_any_ipv6_address_takes_ipv4_and_ipv6_over_tcp_and_utp() {
         if !seedwell_platform::net::dual_stack_available() {
@@ -5649,7 +5853,17 @@ mod tests {
             return;
         }
         let any6 = IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED);
-        let (ip, l, utp, foreign) = bind_port(any6, 0, true).await.unwrap();
+        let first = 20_000 + (std::process::id() % 97) as u16;
+        let mut bound = None;
+        for want in (first..32_000).step_by(97) {
+            let b = bind_port(any6, want, true).await.unwrap();
+            // (Taken: it moved to an ephemeral port, as a service does. The next.)
+            if b.1.local_addr().unwrap().port() == want && b.2.is_some() {
+                bound = Some(b);
+                break;
+            }
+        }
+        let (ip, l, utp, foreign) = bound.expect("a free port below the ephemeral ranges");
         assert_eq!(ip, any6);
         assert!(!socket2::SockRef::from(&l).only_v6().unwrap(), "the sync port is IPv6 only");
         let port = l.local_addr().unwrap().port();

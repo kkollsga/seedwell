@@ -231,6 +231,13 @@ pub trait IndexStore: Send {
     fn chunk_sources(&self, hash: &[u8; 32], limit: usize) -> io::Result<Vec<(String, u64)>>;
     /// Applies the ops in one transaction (all or nothing).
     fn apply(&mut self, ops: Vec<Op>) -> io::Result<()>;
+    /// Applies the ops in one transaction (all or nothing), as [`Self::apply`], made durable by the next durable
+    /// apply or [`Self::flush`] where the store can wait for that: a crash before then rolls them back, each batch
+    /// whole. For batches whose loss is asked for again (a peer's full send in progress, whose state says none of its
+    /// index is held until its end). The default applies durably.
+    fn apply_eventual(&mut self, ops: Vec<Op>) -> io::Result<()> {
+        self.apply(ops)
+    }
     /// Makes every applied change durable. A store whose applies are durable already does nothing
     /// (the default); [`RedbStore`](crate::store_redb::RedbStore) with eventual durability commits.
     fn flush(&mut self) -> io::Result<()> {
