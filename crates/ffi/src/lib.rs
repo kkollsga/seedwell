@@ -642,15 +642,22 @@ impl Core {
     /// `"*"` = the Default rule, `type.<category>` = a content type of Folders by content, `""` = the rule that was
     /// appended last and has no id yet) ("affects 44 torrents"), the first 50 of them by name with what else decides
     /// for them, and how many would change their goal, priority or limit.
+    ///
+    /// Promise: cheap enough for a host's UI thread, and the Mac app still calls it off that thread (Windows calls it
+    /// on it). It reads `rules.toml` once and `trackers.toml` once (not once per step: a file that was just written
+    /// is not kept by the settings cache for 2 s, and a disk read is what can stall, 462 ms on a Windows runner that
+    /// had just written them), the library through the bounded read (`UI_WAIT`, the last read when the engine is
+    /// busy), and does one pass over the torrents with each name and term keyed once. It waits for no lock of folder sync.
     pub fn rule_preview(&self, doc: RulesDoc, rule_id: String) -> RulePreview {
         let before = self.settings.load_rules_set();
-        let after = self.settings.build_rules(&doc);
+        let after = self.settings.build_rules_on(before.clone(), &doc);
         let profiles = self.settings.load_profiles_set();
         rule_run::preview(&before, &after, &profiles, &self.backend.torrent_attrs(), &rule_id, goal_change_note)
     }
 
     /// How many torrents each entry of Settings › Rules governs, for its list: every rule, the Default rule (`*`),
     /// every content group and every content type (`type.tv`), in one call (the host's list asks for them all at once).
+    /// Same promise as [`rule_preview`](Self::rule_preview): one read of each settings file, one pass over the torrents.
     pub fn rule_counts(&self, doc: RulesDoc) -> Vec<settings_rules::RuleCount> {
         let set = self.settings.build_rules(&doc);
         rule_run::counts(&set, &self.settings.load_profiles_set(), &self.backend.torrent_attrs())

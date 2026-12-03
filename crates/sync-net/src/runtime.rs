@@ -643,7 +643,10 @@ async fn run_batch(
         let mut fetched = 0;
         // How far each file is, and when all of one is here (finished from then on, while its last flush runs: a
         // fetch waiting on it says coming), straight to the jobs' state.
-        let ends = seedwell_sync::lazy::run_jobs(&*fs, &source, &index, batch, &stop, PULL_WINDOW, &mut fetched, &*jobs);
+        // (A job out of the lanes, the ignore file's, says how far it is, but its local part is no lane's progress.)
+        let out_of_lane = OutOfLane(&jobs);
+        let report: &dyn seedwell_sync::lazy::Report = if in_lane { &*jobs } else { &out_of_lane };
+        let ends = seedwell_sync::lazy::run_jobs(&*fs, &source, &index, batch, &stop, PULL_WINDOW, &mut fetched, report);
         if !pause.is_zero() {
             tests.jobs_held.fetch_add(1, Ordering::SeqCst);
             std::thread::sleep(pause);
@@ -688,6 +691,20 @@ async fn run_batch(
         sh.remote_changed.jobs_settled();
     }
     true
+}
+
+/// What a job run out of the folder's lanes (the ignore file's) says: how far it is and when it is whole, as a lane's
+/// jobs do; not the end of its local part ([`seedwell_sync::lazy::Streams::local_steps`] counts the builds' lane's
+/// only: a fetch waiting in that lane gets further by them, not by a job that runs beside it).
+struct OutOfLane<'a>(&'a std::sync::Mutex<seedwell_sync::lazy::Streams>);
+
+impl seedwell_sync::lazy::Report for OutOfLane<'_> {
+    fn whole(&self, path: &str) {
+        seedwell_sync::lazy::Report::whole(self.0, path);
+    }
+    fn here(&self, path: &str, version: &seedwell_sync_proto::model::Version, bytes: u64) {
+        seedwell_sync::lazy::Report::here(self.0, path, version, bytes);
+    }
 }
 
 /// This device's status in each pass folder (SPEC §7G.10), `.status-<this device>`: `receiving` while something

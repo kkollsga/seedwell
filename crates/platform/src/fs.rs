@@ -1168,7 +1168,11 @@ mod tests {
     /// The failure (Windows): the copy opens its source without `FILE_SHARE_WRITE`, as `CopyFileExW` does, and another
     /// program's save meanwhile fails with "being used by another process"; or the copy shares everything, and a
     /// program that saves sharing only writing (PowerShell's `Set-Content`) is refused all the same, because the copy
-    /// reads. Unix has no such locks.
+    /// reads; or (Windows CI, 2026-12-03) the copy's read met the writer's open, opened again without the atomic oplock
+    /// flag the moment the writer closed, and the writer's next open, landing before the oplock was granted, met a plain
+    /// read handle. While the writer shares only writing, no read may hold the file without its oplock even for a
+    /// moment (the writer's own open is the only other handle, and it cannot be open beside ours): that is counted, so
+    /// the gap fails the test even when the writer missed it. Unix has no such locks. NTFS (the temp folder).
     #[cfg(windows)]
     #[test]
     fn a_writer_is_never_refused_while_copying() {
@@ -1196,24 +1200,44 @@ mod tests {
                 }
                 (opened, refused)
             });
+            let unlocked = yielding::test_unlocked_opens();
+            let (mut copied, mut busy) = (0, Vec::new());
             for _ in 0..20 {
                 // A write moves the times, and a writer that shares nothing holds the file for a moment: a copy may
                 // give up for now, but never locks the writer out.
                 match copy_shared(&from, &to) {
-                    Ok(n) => assert_eq!(n, data.len() as u64),
-                    Err(e) => assert!(is_busy(&e), "{e}"),
+                    Ok(n) => {
+                        assert_eq!(n, data.len() as u64);
+                        copied += 1;
+                    }
+                    Err(e) => {
+                        assert!(is_busy(&e), "{e}");
+                        busy.push(e.to_string());
+                    }
                 }
             }
+            let unlocked = yielding::test_unlocked_opens() - unlocked;
             stop.store(true, Ordering::Relaxed);
             let (opened, refused) = writer.join().unwrap();
             assert!(opened > 0);
-            assert!(refused.is_empty(), "share mode {share}: the writer was refused {} times ({opened} opens): {:?}", refused.len(), refused.first());
+            let seen = format!(
+                "share mode {share}: the writer was refused {} times ({opened} opens), first {:?}; copies: {copied} made, {} busy \
+                 (first {:?}); reads that held the file without an oplock: {unlocked}",
+                refused.len(),
+                refused.first(),
+                busy.len(),
+                busy.first(),
+            );
+            assert!(refused.is_empty(), "{seen}");
+            // The writer's handle cannot be open beside a read here, so every read had its oplock.
+            assert!(share != 2 || unlocked == 0, "{seen}");
         }
     }
 
     /// A read that gives way reads as any other while no one opens the file: fails when a read at an offset, past the
     /// end (0 bytes, not Windows' error) or the size comes back wrong, also while another program has the file open to
-    /// write (Windows grants no oplock then), and when a missing file is not "not found".
+    /// write (Windows grants no oplock then), when a missing file is not "not found", and when closing a read that holds
+    /// its oplock hangs (the close, not a cancel, is what ends the oplock request on Windows).
     #[test]
     fn a_yielding_read_reads_like_any_other() {
         let t = tempfile::tempdir().unwrap();
@@ -1234,6 +1258,10 @@ mod tests {
             assert!(all == data, "read {} bytes, not the file's {}", all.len(), data.len());
             assert_eq!(f.read_at(&mut buf, data.len() as u64 + 10).unwrap(), 0);
             assert!(!f.gave_way_already());
+            // Windows: the close ends the oplock request (it is not cancelled first), and the drop waits for that.
+            let closing = std::time::Instant::now();
+            drop(f);
+            assert!(closing.elapsed() < std::time::Duration::from_secs(5), "closing the read waited {:?} for its oplock request", closing.elapsed());
         };
         check();
         let held = std::fs::OpenOptions::new().write(true).open(&p).unwrap();

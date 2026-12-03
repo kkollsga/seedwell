@@ -85,6 +85,38 @@ struct FetchState {
     holders: std::collections::BTreeSet<ShortId>,
     /// Files no device can give right now.
     unavailable: Vec<String>,
+    /// What its files wait on.
+    waits: Waits,
+    /// Where its files not here are, for a give-up to say.
+    places: Places,
+    /// The pass owed to its request when read: how many pull passes had begun when the core took it, and how many were
+    /// over then.
+    pass: Option<(u64, u64)>,
+}
+
+/// The kinds of place a file a fetch waits for can be in ([`Places`]).
+const PLACES: [&str; 7] = [
+    "coming in the builds' batch",
+    "coming in the streams' batch",
+    "whole in a running batch",
+    "whole, to place",
+    "queued in the builds' lane",
+    "queued in the streams' lane",
+    "in no lane",
+];
+
+/// Where the files a fetch waits for are, by kind ([`PLACES`]): how many, and the first few.
+#[derive(Default)]
+struct Places([(u64, Vec<String>); PLACES.len()]);
+
+impl Places {
+    fn add(&mut self, kind: usize, path: &str) {
+        let (n, first) = &mut self.0[kind];
+        *n += 1;
+        if first.len() < 3 {
+            first.push(path.to_string());
+        }
+    }
 }
 
 /// What the files a fetch waits for wait on ([`SyncHandle::fetch_state`]), by where each is now. Lanes: `[builds, streams]`.
@@ -347,8 +379,10 @@ impl SyncHandle {
     ///   minutes, past [`FETCH_STALL`]). A file that waits on a device (its bytes asked in a running batch, or out of
     ///   every lane and owed no pass, as a job cut off and waiting for the pull's retry) keeps the second rule off,
     ///   so a file to place or a batch ending elsewhere never covers it; a batch ending counts only in a lane the
-    ///   fetch's files wait in, and its queue moves on once it ended. A pass owed to a request is one pass, and passes
-    ///   always come (the request wakes one, a file still needed sets the retry). A lane whose batch is stuck on a
+    ///   fetch's files wait in, and its queue moves on once it ended. A pass owed to a request is one pass, no longer
+    ///   owed once a file of the fetch is seen in a lane (its jobs are queued: one cut off later waits on the devices),
+    ///   and passes always come (the request wakes one, a file still needed sets the retry). Local parts count only
+    ///   the builds' lane's (not the ignore file's job, which runs beside the lanes). A lane whose batch is stuck on a
     ///   device that sends nothing moves neither mark nor ending, so a file queued behind it gives up too; that batch
     ///   itself ends within the requests' timeout.
     ///
@@ -412,14 +446,19 @@ impl SyncHandle {
             });
             match tokio::time::timeout_at(end.into(), made).await {
                 Ok(r) => match r.map_err(io::Error::other)?.inspect_err(|_| {
-                    lock(&f.fetches).request_failed.remove(path);
+                    let mut x = lock(&f.fetches);
+                    x.request_failed.remove(path);
+                    Self::fetch_left(&mut x, path, ask);
                 })? {
                     Some(Requested::Here) => {
                         Self::fetch_over(&f, path);
                         return Ok(FetchWait::Here(Fetched { path: abs(&f.root, path), unavailable: Vec::new() }));
                     }
                     Some(Requested::Fetching(_)) => {}
-                    None => return Err(invalid(format!("{path}: the fetch was cancelled"))),
+                    None => {
+                        Self::fetch_left(&mut lock(&f.fetches), path, ask);
+                        return Err(invalid(format!("{path}: the fetch was cancelled")));
+                    }
                 },
                 // The core is busy (a pull round): the request goes in when it is free.
                 Err(_) => return Ok(FetchWait::Coming { from: Vec::new(), unavailable: Vec::new() }),
@@ -442,6 +481,7 @@ impl SyncHandle {
                 let mut x = lock(&f.fetches);
                 let pending = x.requesting.contains_key(path);
                 if !pending && let Some(e) = x.request_failed.remove(path) {
+                    Self::fetch_left(&mut x, path, ask);
                     return Err(e);
                 }
                 pending
@@ -458,19 +498,30 @@ impl SyncHandle {
                 self.inner.ctx.registry.peers().into_iter().filter(|p| st.holders.contains(&p.device.short()) && p.access(&f.id).is_some()).collect();
             let data: u64 = asked.iter().map(|p| p.rx_bytes.load(std::sync::atomic::Ordering::Relaxed)).sum();
             let now = Instant::now();
-            let stalled = {
+            let mark = (data, st.here_count, st.queue_mark);
+            let (stalled, watched) = {
                 let stall = *lock(&self.inner.ctx.fetch_stall);
-                let mark = (data, st.here_count, st.queue_mark);
                 let mut w = lock(&f.fetches);
-                let e = w.watch.entry(path.to_string()).or_insert(FetchWatch { mark, since: now, seen: now });
+                let e = w.watch.entry(path.to_string()).or_insert(FetchWatch { mark, since: now, seen: now, restarted: "the wait began" });
                 // Nobody waited on it for a while (a fetch let go of, a host that came back later): counted anew. And all
                 // of it is here, waiting for its record: nothing more is to come from the devices, so none is stalling;
                 // nor while this device holds it up (a file of it to place, a batch ending ahead of it in its lane).
-                if now.duration_since(e.seen) > FETCH_FORGOTTEN || e.mark != mark || st.recording || st.held_here {
-                    *e = FetchWatch { mark, since: now, seen: now };
+                let restarted = if now.duration_since(e.seen) > FETCH_FORGOTTEN {
+                    Some("nobody waited on it for a while")
+                } else if e.mark != mark {
+                    Some("it got further")
+                } else if st.recording {
+                    Some("all of it was here, to record")
+                } else if st.held_here {
+                    Some("this device held it up")
+                } else {
+                    None
+                };
+                if let Some(restarted) = restarted {
+                    *e = FetchWatch { mark, since: now, seen: now, restarted };
                 }
                 e.seen = now;
-                !asked.is_empty() && now.duration_since(e.since) >= stall
+                (!asked.is_empty() && now.duration_since(e.since) >= stall, *e)
             };
             let settling = now < *lock(&self.inner.ctx.settling);
             // All of it is here and waits for the round that records it (a round late under load, a slow flush): coming,
@@ -485,6 +536,10 @@ impl SyncHandle {
                 None
             };
             if let Some(why) = why {
+                // Where its files were, so a give-up that should not have come explains itself (stderr: a test's output,
+                // the app's log).
+                let names: Vec<&str> = asked.iter().map(|p| p.name.as_str()).collect();
+                eprintln!("seedwell sync: {path}: the fetch gave up ({why}): {}", Self::fetch_explained(&f, &st, &watched, now, mark, &names));
                 // Taken back, so nothing is fetched for nobody; off the answer's way (the folder's core may be busy), and
                 // not if the path was asked for again meanwhile.
                 let (h, f2, p) = (self.clone(), f.clone(), path.to_string());
@@ -494,8 +549,9 @@ impl SyncHandle {
                         .with_core(&f2, move |c| {
                             // Held while it is taken back: a fetch asked meanwhile sees it either standing (and this
                             // leaves it) or gone (and makes it again), never standing and then gone.
-                            let x = lock(&f3.fetches);
+                            let mut x = lock(&f3.fetches);
                             if x.asks.get(&p) == Some(&ask) {
+                                Self::fetch_left(&mut x, &p, ask);
                                 c.cancel_request(&p)?;
                             }
                             Ok(())
@@ -580,6 +636,16 @@ impl SyncHandle {
         Ok(abs(&f.root, path))
     }
 
+    /// The fetch of `path` that ask number `ask` made ended without its content (given up, cancelled, failed): what was
+    /// noted of it goes, unless the path was asked for again since (that fetch goes on with it).
+    fn fetch_left(x: &mut crate::shared::Fetches, path: &str, ask: u64) {
+        if x.asks.get(path) == Some(&ask) {
+            x.asks.remove(path);
+            x.watch.remove(path);
+            x.passes.remove(path);
+        }
+    }
+
     /// The fetch of `path` is over (here, or not to be waited for).
     fn fetch_over(f: &FolderShared, path: &str) {
         let mut x = lock(&f.fetches);
@@ -650,13 +716,17 @@ impl SyncHandle {
                 if done[i] {
                     finished += 1;
                     w.to_place |= lane.is_none();
+                    st.places.add(if lane.is_some() { 2 } else { 3 }, p);
                 } else if let Some(k) = lane {
                     // (Its bytes are asked now, also if a later job of it waits its turn too.)
                     in_batch[k] = true;
+                    st.places.add(k, p);
                 } else if let Some(k) = (0..2).find(|&k| queued[k][i]) {
                     w.queued[k] = true;
+                    st.places.add(4 + k, p);
                 } else {
                     outside = true;
+                    st.places.add(6, p);
                 }
             }
             after = Some(last);
@@ -675,15 +745,59 @@ impl SyncHandle {
             }
         }
         // In no lane: this device's wait while the pass that queues its job may still come; else the devices'.
-        if outside {
-            let made = lock(&f.fetches).passes.get(path).copied();
-            w.pass_pending = made.is_some_and(|s| f.pulls_over.load(std::sync::atomic::Ordering::SeqCst) <= s);
+        // The pass is owed until one begun after the request is over, or a file of the fetch is seen in a lane (a pass
+        // queued its jobs: one cut off later waits on the devices and the pull's retry, not on a pass owed).
+        {
+            let mut x = lock(&f.fetches);
+            if let Some(&s) = x.passes.get(path) {
+                let in_lane = w.queued.iter().chain(&in_batch).any(|b| *b);
+                let over = f.pulls_over.load(std::sync::atomic::Ordering::SeqCst);
+                st.pass = Some((s, over));
+                if in_lane || over > s {
+                    x.passes.remove(path);
+                } else {
+                    w.pass_pending = outside;
+                }
+            }
         }
         w.on_devices = in_batch.iter().any(|b| *b) || (outside && !w.pass_pending);
         // (Not in a paused folder: no round places anything there until it goes on.)
         st.recording = left > 0 && finished == left && !w.paused;
         st.held_here = !st.here && w.held_here();
+        st.waits = w;
         Ok(st)
+    }
+
+    /// A fetch's state in words, for a give-up to say: where its files not here are (with the jobs' state of those to
+    /// place or in no lane), what they wait on, the pass owed to its request, and how far it got and since when.
+    fn fetch_explained(f: &FolderShared, st: &FetchState, watched: &FetchWatch, now: Instant, mark: (u64, u64, (u64, u64, u64)), from: &[&str]) -> String {
+        let mut places = Vec::new();
+        {
+            let jobs = seedwell_sync::lazy::lock(&f.jobs);
+            for (k, (n, first)) in st.places.0.iter().enumerate() {
+                if *n == 0 {
+                    continue;
+                }
+                let first: Vec<String> = first.iter().map(|p| if k >= 3 { format!("{p}: {}", jobs.describe(p)) } else { p.clone() }).collect();
+                let more = if *n > first.len() as u64 { ", …" } else { "" };
+                places.push(format!("{n} {} ({}{more})", PLACES[k], first.join("; ")));
+            }
+        }
+        let places = if places.is_empty() { "no file of it waits".to_string() } else { places.join(" | ") };
+        let pass = match st.pass {
+            Some((begun, over)) => format!("owed until a pass begun after the {begun}th is over ({over} over)"),
+            None => "none owed".to_string(),
+        };
+        format!(
+            "{places}; waits on {:?}; pass {pass}; recording {}, held here {}; {} here; nothing new for {:?} (counted from when {}); \
+             mark {mark:?}; from {from:?}",
+            st.waits,
+            st.recording,
+            st.held_here,
+            st.here_count,
+            now.duration_since(watched.since),
+            watched.restarted,
+        )
     }
 
     /// How far the fetch of the file at `path` is (its partial copy in the cache). Never goes back while it comes: once

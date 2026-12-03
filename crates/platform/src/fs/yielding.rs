@@ -32,7 +32,10 @@ pub struct YieldingFile {
 /// reading needs (writing with no sharing, or sharing only writing) succeeds, after a wait of a moment (the read
 /// under way, if any, and closing the handle). This read then gives way: [`YieldingFile::read_at`] and
 /// [`YieldingFile::size`] fail with [`io::ErrorKind::ResourceBusy`] from then on, so the caller treats the file as busy
-/// and reads it again later. A write by another handle while it is read ends the read the same way. Where the system
+/// and reads it again later. A write by another handle while it is read ends the read the same way. A file another
+/// program holds now so that this read cannot open it fails as [`std::fs::File::open`] does ("being used by another
+/// process", [`super::is_busy`]). The handle has its oplock from the moment it opens (`FILE_FLAG_OPEN_REQUIRING_OPLOCK`)
+/// until it closes (never let go of first), so no open meets it without one. Where the system
 /// grants no oplock, or fails the request later without a break (a disk without oplocks such as FAT or some network
 /// shares, a filter that refuses it, other handles that an oplock would conflict with), it reads as
 /// [`std::fs::File::open`] does: sharing read, write and delete, and standing in the way of a program that shares
@@ -110,6 +113,25 @@ pub fn test_while_reading(path: &Path, hook: Option<Box<dyn FnMut() + Send>>) {
     READ_HOOKED.store(!hooks.is_empty(), std::sync::atomic::Ordering::SeqCst);
 }
 
+#[cfg(windows)]
+thread_local! {
+    static UNLOCKED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// An [`open_yielding`] open held the file without its oplock for a while (opened without the atomic flag, or no oplock
+/// granted): a program that shares less was refused if it opened then.
+#[cfg(windows)]
+fn note_unlocked() {
+    UNLOCKED.with(|n| n.set(n.get() + 1));
+}
+
+/// **Tests:** how many [`open_yielding`] opens made on this thread held the file without an oplock for a while (Windows;
+/// nothing locks a file elsewhere). On NTFS none should, unless another handle writes the file meanwhile.
+#[cfg(all(test, windows))]
+pub(super) fn test_unlocked_opens() -> u64 {
+    UNLOCKED.with(std::cell::Cell::get)
+}
+
 fn test_hook_fire(path: &Path) {
     if !READ_HOOKED.load(std::sync::atomic::Ordering::Relaxed) {
         return;
@@ -135,19 +157,22 @@ mod win {
     use std::ffi::c_void;
     use std::fs::File;
     use std::io;
+    use std::mem::ManuallyDrop;
     use std::os::windows::fs::OpenOptionsExt as _;
     use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
     use std::path::Path;
     use std::sync::{Mutex, MutexGuard, PoisonError};
 
-    use windows_sys::Win32::Foundation::{ERROR_HANDLE_EOF, ERROR_IO_PENDING, GetLastError, HANDLE, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OVERLAPPED, ReadFile};
+    use windows_sys::Win32::Foundation::{
+        ERROR_CANNOT_BREAK_OPLOCK, ERROR_HANDLE_EOF, ERROR_IO_PENDING, GetLastError, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OVERLAPPED, READ_CONTROL, ReadFile};
     use windows_sys::Win32::System::IO::{CancelIoEx, DeviceIoControl, GetOverlappedResult, OVERLAPPED, OVERLAPPED_0, OVERLAPPED_0_0};
     use windows_sys::Win32::System::Ioctl::{
         FSCTL_REQUEST_OPLOCK, OPLOCK_LEVEL_CACHE_HANDLE, OPLOCK_LEVEL_CACHE_READ, REQUEST_OPLOCK_CURRENT_VERSION, REQUEST_OPLOCK_INPUT_BUFFER,
         REQUEST_OPLOCK_INPUT_FLAG_REQUEST, REQUEST_OPLOCK_OUTPUT_BUFFER,
     };
-    use windows_sys::Win32::System::Threading::{CreateEventW, INFINITE, RegisterWaitForSingleObject, UnregisterWaitEx, WT_EXECUTEONLYONCE};
+    use windows_sys::Win32::System::Threading::{CreateEventW, INFINITE, RegisterWaitForSingleObject, UnregisterWaitEx, WT_EXECUTEONLYONCE, WaitForSingleObject};
 
     /// `FILE_FLAG_OPEN_REQUIRING_OPLOCK`: the open and the oplock request are one step, so no open in between meets
     /// the handle without its oplock. (Defined here: windows-sys keeps it in a large feature of its own.)
@@ -167,7 +192,8 @@ mod win {
     }
 
     pub(super) struct Yielding {
-        shared: Box<Shared>,
+        /// Freed by `drop` once the oplock request completed; left behind if the system never says it did.
+        shared: ManuallyDrop<Box<Shared>>,
         /// The thread-pool wait on `broken` (null: no oplock, so nothing to give way to).
         wait: HANDLE,
     }
@@ -233,16 +259,37 @@ mod win {
                 Flags: REQUEST_OPLOCK_INPUT_FLAG_REQUEST,
             };
             let opts = |flags: u32| std::fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_OVERLAPPED | flags).open(path);
+            let cannot_break = |e: &io::Error| e.raw_os_error() == Some(ERROR_CANNOT_BREAK_OPLOCK as i32);
             let file = match opts(OPEN_REQUIRING_OPLOCK) {
                 Ok(f) => f,
-                Err(e) if super::super::is_not_found(&e) => return Err(e),
-                // Another program holds an oplock this open would break (ERROR_CANNOT_BREAK_OPLOCK), or a file system
-                // that knows no such flag: opened as anyone opens it, its oplock asked for after.
-                Err(_) => opts(0)?,
+                // Another program holds an oplock that this open would break (one that caches writes or handles). It
+                // is broken by an open that reads no data, so it stands in no one's way (sharing counts only data and
+                // delete access); that open waits until the program let the oplock go. Then the open is made again.
+                Err(e) if cannot_break(&e) => {
+                    drop(std::fs::OpenOptions::new().access_mode(READ_CONTROL).open(path)?);
+                    match opts(OPEN_REQUIRING_OPLOCK) {
+                        Ok(f) => f,
+                        Err(e) if cannot_break(&e) => {
+                            return Err(io::Error::new(io::ErrorKind::ResourceBusy, format!("{}: {e}", path.display())));
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                // Held now by a program that shares less than this read needs: busy, read it later. Never opened again
+                // without the flag (as before, Windows CI's `a_writer_is_never_refused_while_copying`): that open
+                // succeeds the moment the program closes, and the program's next open, landing before the oplock below
+                // was granted, met a plain read handle and was refused.
+                Err(e) if super::super::is_not_found(&e) || super::super::is_in_use(&e) => return Err(e),
+                // A file system that knows no such flag: opened as anyone opens it, its oplock asked for after.
+                Err(_) => {
+                    let f = opts(0)?;
+                    super::note_unlocked();
+                    f
+                }
             };
             let h = file.as_raw_handle();
             // SAFETY: `h` is open; `ask` is copied at the call (a buffered FSCTL); `reply` and `request` live in the box
-            // until the request completes (the callback, or `drop`'s cancel and wait).
+            // until the request completes (the callback, or `drop`'s close and wait).
             let ok = unsafe {
                 DeviceIoControl(
                     h,
@@ -258,13 +305,14 @@ mod win {
             // SAFETY: plain call, right after the one it asks about.
             let pending = ok == 0 && unsafe { GetLastError() } == ERROR_IO_PENDING;
             *lock(&shared.file) = Some(file);
-            let mut y = Yielding { shared, wait: std::ptr::null_mut() };
+            let mut y = Yielding { shared: ManuallyDrop::new(shared), wait: std::ptr::null_mut() };
             // Granted: the request stays pending until the oplock breaks. Anything else (refused, a file system without
             // oplocks, done at once): no oplock, and the file reads as `File::open`'s would.
             if !pending {
+                super::note_unlocked();
                 return Ok(y);
             }
-            let context: *const Shared = &*y.shared;
+            let context: *const Shared = &**y.shared;
             let mut wait: HANDLE = std::ptr::null_mut();
             // SAFETY: `context` stays valid until `drop` has unregistered the wait; `broken` lives as long. A break
             // before this call leaves the event set, and the wait then fires at once.
@@ -274,6 +322,7 @@ mod win {
             if registered == 0 {
                 // No one would close the handle when the oplock breaks: let the oplock go, and read without one.
                 y.cancel(h);
+                super::note_unlocked();
                 return Ok(y);
             }
             y.wait = wait;
@@ -345,11 +394,21 @@ mod win {
                 unsafe { UnregisterWaitEx(self.wait, INVALID_HANDLE_VALUE) };
             }
             let file = lock(&self.shared.file).take();
+            let mut free = true;
             if let Some(f) = file {
-                if !self.wait.is_null() {
-                    self.cancel(f.as_raw_handle());
-                }
                 drop(f);
+                // An oplock still held: closed with it, never cancelled first (an open landing between the cancel and
+                // the close met a plain read handle and was refused). The close breaks it to none and completes the
+                // request (IRP_MJ_CLEANUP), which sets `broken`; the box may go only once the system wrote to it.
+                // SAFETY: `broken` is the request's event, open as long as `shared`.
+                if !self.wait.is_null() && unsafe { WaitForSingleObject(self.shared.broken.as_raw_handle(), 10_000) } != WAIT_OBJECT_0 {
+                    // Never seen: rather than free what the system may still write, the box stays.
+                    free = false;
+                }
+            }
+            if free {
+                // SAFETY: dropped once, here; nothing (no callback, no request) refers to it any more.
+                unsafe { ManuallyDrop::drop(&mut self.shared) };
             }
         }
     }

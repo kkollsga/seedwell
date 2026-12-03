@@ -1020,3 +1020,22 @@ fn a_download_stopped_for_room_reaches_the_listener_and_becomes_a_notice() {
     assert_eq!(notice.route, NoticeRoute::Place { place: LibraryPlace::Downloads });
     core.shutdown(5);
 }
+
+/// The Rules tab's two reads on a host's UI thread (Windows calls them there): **each reads a settings file once**.
+/// A settings file written in the last 2 s is not kept by the cache, so every read of it is a disk read and parse; the
+/// preview read `rules.toml` twice (once for the saved set, again to build the edited one) and a Windows runner's
+/// disk made that call take 462 ms while `rule_counts` took 1-4 ms. Fails when either call reads a file more than once.
+#[test]
+fn the_rules_tab_reads_each_settings_file_once_per_call() {
+    let (core, _work, _g) = real_core();
+    let doc = core.rules_load();
+    let before = core.settings.rules_reads();
+    let _ = core.rule_preview(doc.clone(), "*".into());
+    let after_preview = core.settings.rules_reads();
+    let _ = core.rule_counts(doc);
+    let after_counts = core.settings.rules_reads();
+    let (p, c) = ((after_preview.0 - before.0, after_preview.1 - before.1), (after_counts.0 - after_preview.0, after_counts.1 - after_preview.1));
+    assert!(p.0 <= 1 && p.1 <= 1, "rule_preview read (rules.toml, trackers.toml) {p:?} times");
+    assert!(c.0 <= 1 && c.1 <= 1, "rule_counts read (rules.toml, trackers.toml) {c:?} times");
+    core.shutdown(5);
+}

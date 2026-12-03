@@ -1089,7 +1089,12 @@ impl SettingsStore {
 
     /// Builds the rule set that saving `doc` would produce (ids made, validation not run).
     pub fn build_rules(&self, doc: &RulesDoc) -> RuleSet {
-        let mut set = self.load_rules_set();
+        self.build_rules_on(self.load_rules_set(), doc)
+    }
+
+    /// [`build_rules`](Self::build_rules) on a rule set the caller already read (a call that also needs the saved set
+    /// reads the file once, not twice).
+    pub fn build_rules_on(&self, mut set: RuleSet, doc: &RulesDoc) -> RuleSet {
         // Every id already given, rules' and groups' alike (one space), and the Default rule's: a new id is made apart
         // from all of them.
         let mut taken: Vec<String> = doc.rules.iter().map(|r| r.id.clone()).chain(doc.content.iter().map(|g| g.rule.id.clone())).filter(|id| !id.is_empty()).collect();
@@ -1127,6 +1132,13 @@ impl SettingsStore {
         }
         self.rules.save(&set).map_err(|e| doc_err(&e))?;
         Ok(rules_to_doc(&set))
+    }
+
+    /// How often `rules.toml` and `trackers.toml` were read and parsed so far (tests).
+    #[cfg(test)]
+    pub fn rules_reads(&self) -> (usize, usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        (self.rules.reads.load(Relaxed), self.profiles.reads.load(Relaxed))
     }
 
     pub fn load_profiles_set(&self) -> TrackerProfiles {

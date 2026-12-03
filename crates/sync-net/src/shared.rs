@@ -575,8 +575,10 @@ pub struct FetchWatch {
     /// What counts as getting further: the file data that came from the devices asked, the files here, and how far
     /// the lanes its files are in got ([`crate::service::SyncHandle`]'s fetch state: `queue_mark`).
     pub mark: (u64, u64, (u64, u64, u64)),
-    /// When `mark` last moved (or the wait began).
+    /// When `mark` last moved (or the wait began, or this device last held the fetch up).
     pub since: std::time::Instant,
+    /// Why the count started again then, in words (a fetch that gives up says it).
+    pub restarted: &'static str,
     /// When a caller last looked: a fetch nobody waited on for a while starts its count again.
     pub seen: std::time::Instant,
 }

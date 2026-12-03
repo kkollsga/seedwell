@@ -841,6 +841,44 @@ impl Streams {
             || self.chunks.get(path).is_some_and(|c| c.remaining.is_empty())
     }
 
+    /// What the jobs' state holds of `path`, in words (for a fetch that gives up to say where its files were): its job
+    /// noted, running (how many), whole, prepared, being placed, its chunks (how many still to come), cut off, failed
+    /// (why), ended and not looked at yet, the bytes its temp file holds; "nothing" when none of these.
+    pub fn describe(&self, path: &str) -> String {
+        let mut out: Vec<String> = Vec::new();
+        if self.jobs.contains_key(path) {
+            out.push("noted".into());
+        }
+        if let Some((_, n)) = self.running.get(path) {
+            out.push(format!("running ×{n}"));
+        }
+        if self.whole.contains(path) {
+            out.push("whole".into());
+        }
+        if self.prepared.contains_key(path) {
+            out.push("prepared".into());
+        }
+        if self.placing.contains(path) {
+            out.push("placing".into());
+        }
+        if let Some(c) = self.chunks.get(path) {
+            out.push(format!("chunks ({} to come)", c.remaining.len()));
+        }
+        if self.resume.contains_key(path) {
+            out.push("cut off".into());
+        }
+        if let Some((_, why)) = self.failed.get(path) {
+            out.push(format!("failed ({why})"));
+        }
+        if self.ended.contains(path) {
+            out.push("ended".into());
+        }
+        if let Some((_, b)) = self.here.get(path) {
+            out.push(format!("{b} bytes here"));
+        }
+        if out.is_empty() { "nothing".into() } else { out.join(", ") }
+    }
+
     /// Every byte of the running job for `path` is here ([`run_job`]'s `whole`): finished until its end is handed in
     /// ([`Self::job_ended`], which takes the mark off as it hands the file over, so the path never stops counting).
     pub fn whole(&mut self, path: &str) {

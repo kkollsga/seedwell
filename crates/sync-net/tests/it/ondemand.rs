@@ -3448,3 +3448,21 @@ async fn a_fetch_a_device_stopped_sending_gives_up_while_another_lane_ends_its_b
     a.h.shutdown().await;
     b.h.shutdown().await;
 }
+
+/// The failure: what a folder notes of a fetch (its ask, its watch, a pass owed) stays after the fetch gave up or
+/// failed, one entry per path ever fetched and not got: a leak over a long run of a host asking for many files. A fetch
+/// that gets none of the file gives up, and nothing of it stays noted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fetch_that_gives_up_leaves_nothing_noted() {
+    let (a, b, _fa, _fb, id) = pair().await;
+    b.h.test_fetch_times(Duration::ZERO, Duration::from_millis(500));
+    // The pull holds back longer than the stall: nothing comes.
+    b.h.test_fetch_wait(Duration::from_secs(3));
+    let e = b.h.od_fetch_wait(&id, "big.bin", Duration::from_secs(30)).await.unwrap_err();
+    assert!(not_here_yet(&e), "{e}");
+    b.h.test_fetch_wait(Duration::ZERO);
+    // (Taken back off the answer's way, with the folder's core.)
+    until(10, "nothing of the fetch stays noted", || b.h.test_fetches_noted(&id, "big.bin") == (0, false)).await;
+    a.h.shutdown().await;
+    b.h.shutdown().await;
+}

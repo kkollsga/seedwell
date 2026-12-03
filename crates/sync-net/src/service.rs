@@ -3617,6 +3617,23 @@ impl SyncHandle {
         self.inner.ctx.registry.folder(id).is_some_and(|f| lock(&f.fetcher).is_queued(path) || lock(&f.streamer).is_queued(path))
     }
 
+    /// **Tests only:** what folder `id` notes of its fetches: the paths with an ask, a watch or a pass owed (each goes
+    /// when its fetch is over, however it ended), and whether `path` is owed a pass now.
+    #[doc(hidden)]
+    pub fn test_fetches_noted(&self, id: &FolderId, path: &str) -> (usize, bool) {
+        self.inner.ctx.registry.folder(id).map_or((0, false), |f| {
+            let x = lock(&f.fetches);
+            let paths: std::collections::HashSet<&String> = x.asks.keys().chain(x.watch.keys()).chain(x.passes.keys()).collect();
+            (paths.len(), x.passes.contains_key(path))
+        })
+    }
+
+    /// **Tests only:** how many builds of folder `id`'s builds' lane got through their local part so far.
+    #[doc(hidden)]
+    pub fn test_local_steps(&self, id: &FolderId) -> u64 {
+        self.inner.ctx.registry.folder(id).map_or(0, |f| seedwell_sync::lazy::lock(&f.jobs).local_steps())
+    }
+
     /// **Tests only:** how many jobs are in [`Self::test_job_hold`]'s pause now.
     #[doc(hidden)]
     pub fn test_jobs_held(&self) -> usize {

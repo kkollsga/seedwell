@@ -28,7 +28,15 @@ async fn seeder_of(t: &TestTorrent, rate: Option<u64>) -> Node {
 
 /// The row of a download that waits for room: queued, with the reason as its note, not an error.
 async fn waits_for_room(n: &Node, id: &TorrentId, what: &str) -> TorrentRow {
-    let r = wait_for(what, 20, || async { n.row(id).await.filter(|r| r.state == TorrentState::Queued && r.hold_note.is_some()) }).await;
+    let end = Instant::now() + Duration::from_secs(20);
+    let r = loop {
+        let row = n.row(id).await;
+        if let Some(r) = row.clone().filter(|r| r.state == TorrentState::Queued && r.hold_note.is_some()) {
+            break r;
+        }
+        assert!(Instant::now() < end, "timed out waiting for {what}; its row: {:?}", row.map(|r| (r.state, r.hold_note, r.error)));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
     let note = r.hold_note.clone().unwrap_or_default();
     assert!(note.starts_with("Not enough space:"), "{note}");
     assert!(r.error.is_none(), "{:?}", r.error);
@@ -38,6 +46,15 @@ async fn waits_for_room(n: &Node, id: &TorrentId, what: &str) -> TorrentRow {
 /// The row of a download that runs and is not held for room.
 async fn runs(n: &Node, id: &TorrentId, what: &str) -> TorrentRow {
     wait_for(what, 20, || async { n.row(id).await.filter(|r| r.state == TorrentState::Downloading && r.hold_note.is_none()) }).await
+}
+
+/// Downloading and getting blocks: more bytes than when this was called. `runs` is not enough where the test needs a
+/// download the session has *admitted*: a row says Downloading while its actor is ready but not yet admitted, and room
+/// that goes then holds it at its start, which is said by its row and not by an event (a Windows CI run lowered the
+/// room at that moment and saw a stop with no `SpaceLow`).
+async fn receives(n: &Node, id: &TorrentId, what: &str) -> TorrentRow {
+    let from = n.row(id).await.map_or(0, |r| r.done_bytes);
+    wait_for(what, 20, || async { n.row(id).await.filter(|r| r.state == TorrentState::Downloading && r.hold_note.is_none() && r.done_bytes > from) }).await
 }
 
 /// Two downloads that each fit alone but not together take turns: the second waits, saying the room is for other
@@ -215,7 +232,7 @@ async fn downloads_that_stop_for_room_are_told_once_per_window_and_not_at_their_
         n.h.add_torrent_file(t.bytes.clone(), AddOptions { peers: vec![seeder.addr()], ..Default::default() }).await.unwrap();
     }
     for t in [&a, &b] {
-        runs(&n, &t.id, "both to run").await;
+        receives(&n, &t.id, "both to run").await;
     }
     assert!(told(&mut ev).is_empty(), "nothing stopped yet");
 
@@ -235,7 +252,7 @@ async fn downloads_that_stop_for_room_are_told_once_per_window_and_not_at_their_
     // Room comes back, the two run again and stop again inside the window: no second notice.
     n.h.update_config(|c| c.smart_add.free_space_override = Some(R + 100_000_000));
     for t in [&a, &b] {
-        runs(&n, &t.id, "running again").await;
+        receives(&n, &t.id, "running again").await;
     }
     n.h.update_config(|c| c.smart_add.free_space_override = Some(R));
     for t in [&a, &b] {
@@ -248,7 +265,7 @@ async fn downloads_that_stop_for_room_are_told_once_per_window_and_not_at_their_
     // Past the window, running again and stopped again: told again.
     n.h.update_config(|c| c.smart_add.free_space_override = Some(R + 100_000_000));
     for t in [&a, &b] {
-        runs(&n, &t.id, "running again after the window").await;
+        receives(&n, &t.id, "running again after the window").await;
     }
     tokio::time::sleep(window.saturating_sub(first.elapsed())).await;
     n.h.update_config(|c| c.smart_add.free_space_override = Some(R));
