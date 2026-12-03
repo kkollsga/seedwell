@@ -575,6 +575,7 @@ impl SyncHandle {
             fetch_wait: Mutex::new(Duration::ZERO),
             stream_wait: Mutex::new(Duration::ZERO),
             serve_wait: Mutex::new(Duration::ZERO),
+            serve_hold: Mutex::new(None),
             scan_hold: Mutex::new(Duration::ZERO),
             job_hold: Mutex::new(Duration::ZERO),
             jobs_held: std::sync::atomic::AtomicUsize::new(0),
@@ -1077,6 +1078,8 @@ impl SyncHandle {
             place: Mutex::new(e.path.clone()),
             on_demand: e.on_demand,
             list_first: AtomicBool::new(e.on_demand_others),
+            pulls_begun: std::sync::atomic::AtomicU64::new(0),
+            pulls_over: std::sync::atomic::AtomicU64::new(0),
             pins: Mutex::new(e.pins.iter().cloned().collect()),
             items: Mutex::new(items),
             freeing: Mutex::new(BTreeMap::new()),
@@ -3608,6 +3611,12 @@ impl SyncHandle {
         *lock(&self.inner.ctx.job_hold) = hold;
     }
 
+    /// **Tests only:** the job of `path` in folder `id` waits its turn in one of the folder's lanes now.
+    #[doc(hidden)]
+    pub fn test_lane_queued(&self, id: &FolderId, path: &str) -> bool {
+        self.inner.ctx.registry.folder(id).is_some_and(|f| lock(&f.fetcher).is_queued(path) || lock(&f.streamer).is_queued(path))
+    }
+
     /// **Tests only:** how many jobs are in [`Self::test_job_hold`]'s pause now.
     #[doc(hidden)]
     pub fn test_jobs_held(&self) -> usize {
@@ -3628,6 +3637,13 @@ impl SyncHandle {
     #[doc(hidden)]
     pub fn test_serve_wait(&self, wait: Duration) {
         *lock(&self.inner.ctx.serve_wait) = wait;
+    }
+
+    /// **Tests only:** the chunks this device is asked for of the paths that start with `prefix` are not answered until
+    /// it is taken away (`None`): a device that stopped sending some files of a batch and goes on sending the others.
+    #[doc(hidden)]
+    pub fn test_serve_hold(&self, prefix: Option<&str>) {
+        *lock(&self.inner.ctx.serve_hold) = prefix.map(str::to_string);
     }
 
     /// **Tests only:** each piece of an unhashed file this device serves (SPEC §7G.11) is read after a pause this long:

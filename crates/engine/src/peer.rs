@@ -302,9 +302,11 @@ pub(crate) struct ServeStats {
 }
 
 impl ServeStats {
+    /// A request counted after its answer (a decline counted already): released, so a reader that loads
+    /// [`Self::requests`] first, with `Acquire`, sees every decline of the requests it counts.
     fn request(&self) {
-        self.requests.fetch_add(1, Ordering::Relaxed);
         self.last_request_ms.store(crate::util::unix_ms(), Ordering::Relaxed);
+        self.requests.fetch_add(1, Ordering::Release);
     }
 
     fn reject(&self, n: usize) {
@@ -1165,7 +1167,13 @@ impl Peer {
     }
 
     fn on_request(&mut self, r: BlockRequest) -> Result<(), Close> {
+        let answered = self.answer_request(r);
+        // Counted once its answer is decided: whoever sees the request counted sees its decline too.
         self.shared.serving.request();
+        answered
+    }
+
+    fn answer_request(&mut self, r: BlockRequest) -> Result<(), Close> {
         let Some(d) = self.ctx.disk.get() else {
             self.shared.serving.reject(1);
             return Ok(());

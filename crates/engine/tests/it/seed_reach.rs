@@ -191,7 +191,8 @@ fn request(piece: u32, begin: u32, len: u32) -> Vec<u8> {
 
 /// "A leecher interested and unchoked, and nothing sent for 16 hours" could not be settled from our side:
 /// `debug peers` showed only our own requests to the peer. It now counts what the peer asked of us, what
-/// we served, what we declined, and when it last asked.
+/// we served, what we declined, and when it last asked. Also fails when a snapshot can see a request counted
+/// and not its decline (it was counted before its answer: `tools/check.sh` met (1 received, 0 declined) once).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn debug_peers_counts_the_requests_a_peer_sent_and_what_became_of_them() {
     const BLOCK: u32 = 16 * 1024;

@@ -19,12 +19,21 @@ use super::{DirEntry, FileHandle, Fs, Listing, Meta, components};
 #[derive(Clone, Debug)]
 pub struct StdFs {
     root: PathBuf,
+    giving_way: bool,
 }
 
 impl StdFs {
     /// The folder at `root` (it is not created or checked here).
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        StdFs { root: root.into() }
+        StdFs { root: root.into(), giving_way: false }
+    }
+
+    /// The folder at `root`, where other programs write (a user's files, such as the placeholders of a folder kept in
+    /// place): [`Fs::open_read`] opens as [`seedwell_platform::fs::open_yielding`] does, so a program that opens a file
+    /// being read, sharing less than reading needs (PowerShell's `Set-Content`), is never refused (Windows); the read
+    /// then fails with `ResourceBusy`, and the caller reads the file again later.
+    pub fn giving_way(root: impl Into<PathBuf>) -> Self {
+        StdFs { root: root.into(), giving_way: true }
     }
 
     /// The folder root.
@@ -106,6 +115,41 @@ fn system_time(ns: i64) -> SystemTime {
     if ns >= 0 { UNIX_EPOCH + d } else { UNIX_EPOCH - d }
 }
 
+/// A file of a [`StdFs::giving_way`] folder, opened to read it.
+struct YieldingHandle(seedwell_platform::fs::YieldingFile);
+
+impl FileHandle for YieldingHandle {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        let mut done = 0;
+        while done < buf.len() {
+            match self.0.read_at(&mut buf[done..], offset + done as u64) {
+                Ok(0) => break,
+                Ok(n) => done += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(done)
+    }
+
+    fn write_at(&self, _offset: u64, _buf: &[u8]) -> io::Result<()> {
+        Err(io::Error::new(io::ErrorKind::PermissionDenied, "opened to read only"))
+    }
+
+    fn set_len(&self, _len: u64) -> io::Result<()> {
+        Err(io::Error::new(io::ErrorKind::PermissionDenied, "opened to read only"))
+    }
+
+    fn len(&self) -> io::Result<u64> {
+        self.0.size()
+    }
+
+    // Nothing written: nothing to flush.
+    fn sync_all(&self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 struct StdHandle(File);
 
 impl FileHandle for StdHandle {
@@ -171,7 +215,11 @@ impl Fs for StdFs {
     }
 
     fn open_read(&self, rel: &str) -> io::Result<Box<dyn FileHandle>> {
-        Ok(Box::new(StdHandle(File::open(self.join_checked(rel)?)?)))
+        let p = self.join_checked(rel)?;
+        if self.giving_way {
+            return Ok(Box::new(YieldingHandle(seedwell_platform::fs::open_yielding(&p)?)));
+        }
+        Ok(Box::new(StdHandle(File::open(p)?)))
     }
 
     fn open_rw(&self, rel: &str) -> io::Result<Box<dyn FileHandle>> {

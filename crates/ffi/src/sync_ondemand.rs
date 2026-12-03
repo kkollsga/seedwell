@@ -1133,6 +1133,12 @@ impl Core {
     /// Files: after the last transfer of a fetch). The core checks the placeholder holds exactly that content, then
     /// drops its own copy: the item comes back `in_place`. Refused (`OnDemand { Changed }`) when a newer version arrived
     /// meanwhile or the placeholder holds something else (the user writing to it already): ask `sync_local_change`.
+    ///
+    /// The promise: the check never stands in the way of the user's program. It runs the moment the read that filled
+    /// the file returns, which is when a program that read the file saves it; one that opens it sharing no reading
+    /// (PowerShell's `Set-Content`, .NET's `FileShare.None`) would be refused by any reader on Windows ("being used by
+    /// another process"). The core reads the placeholder giving way (`seedwell_platform::fs::open_yielding`): that open
+    /// goes on, and the call fails `Changed` (nothing checked), so the program's close is what the host reports.
     pub fn sync_hydrated(&self, id: String, item: String, content_version: String) -> Result<SyncItem, CoreError> {
         self.backend.sync().od_hydrated(&id, &item, &content_version).map_err(CoreError::from)
     }
@@ -1142,7 +1148,8 @@ impl Core {
     /// free (see [`SyncLocalChange`]). Reads the placeholder when its size, time or file id moved: call it off the UI
     /// thread.
     /// While the host's file is busy (another program holds it, or it changed during every copy) it fails with
-    /// `SyncErrorKind::Busy`, the one error the host tries again; any other fails for good.
+    /// `SyncErrorKind::Busy`, the one error the host tries again; any other fails for good. Its read gives way to a
+    /// program that opens the file meanwhile (as `sync_hydrated`'s does), and the call then fails `Busy` too.
     pub fn sync_local_change(&self, id: String, item: String) -> Result<SyncLocalChange, CoreError> {
         self.backend.sync().od_local_change(&id, &item).map_err(CoreError::from)
     }
@@ -1538,6 +1545,132 @@ mod tests {
         assert_eq!(c.sync_host_anchor(f.id.clone()).unwrap(), None);
         c.sync_set_host_anchor(f.id.clone(), 42).unwrap();
         assert_eq!(c.sync_host_anchor(f.id.clone()).unwrap(), Some(42));
+    }
+
+    /// A real core with on-demand folder `Docs` kept in place, holding `edit.txt` (`text`), fetched and copied into
+    /// its placeholder as the host fills one, before the host says so: the folder, the item, the placeholder and the
+    /// core's copy in its cache.
+    fn filled_in_place(c: &Core, work: &std::path::Path, text: &[u8]) -> (SyncFolder, SyncItem, std::path::PathBuf, std::path::PathBuf) {
+        let docs = work.join("Docs");
+        std::fs::create_dir_all(&docs).unwrap();
+        std::fs::write(docs.join("edit.txt"), text).unwrap();
+        let f = c.sync_add_folder_on_demand(docs.display().to_string()).unwrap();
+        std::fs::create_dir_all(&docs).unwrap();
+        c.sync_set_in_place(f.id.clone(), true).unwrap();
+        let end = Instant::now() + Duration::from_secs(20);
+        let a = loop {
+            if let Some(a) = c.sync_children(f.id.clone(), ROOT_ID.into(), None, 10).ok().and_then(|p| p.items.into_iter().find(|i| i.name == "edit.txt")) {
+                break a;
+            }
+            assert!(Instant::now() < end, "edit.txt is not listed after 20 s");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let cached = std::path::PathBuf::from(c.sync_fetch(f.id.clone(), a.id.clone(), 1000).unwrap().local_path.unwrap());
+        let placeholder = docs.join("edit.txt");
+        std::fs::copy(&cached, &placeholder).unwrap();
+        (f, a, placeholder, cached)
+    }
+
+    /// Runs `program` on `path` (off the reading thread, with a deadline: one that waits for good fails instead of
+    /// hanging the test) the first time the core reads `path` giving way during `call`; `call`'s answer, and what
+    /// `program` returned (`None`: the core did not read it giving way).
+    fn while_the_core_reads<T>(
+        path: &std::path::Path,
+        program: impl Fn(&std::path::Path) -> std::io::Result<()> + Send + Sync + 'static,
+        call: impl FnOnce() -> T,
+    ) -> (T, Option<Result<(), String>>) {
+        let ran = Arc::new(std::sync::Mutex::new(None::<Result<(), String>>));
+        let program = Arc::new(program);
+        let (r, at) = (ran.clone(), path.to_path_buf());
+        seedwell_platform::fs::test_while_reading(
+            path,
+            Some(Box::new(move || {
+                let mut r = r.lock().unwrap();
+                if r.is_some() {
+                    return;
+                }
+                let (tx, rx) = std::sync::mpsc::channel();
+                let (to, program) = (at.clone(), program.clone());
+                std::thread::spawn(move || {
+                    let _ = tx.send(program(&to).map_err(|e| format!("{e} ({:?})", e.raw_os_error())));
+                });
+                *r = Some(rx.recv_timeout(Duration::from_secs(10)).unwrap_or_else(|_| Err("it still waits after 10 s".into())));
+            })),
+        );
+        let out = call();
+        seedwell_platform::fs::test_while_reading(path, None);
+        let ran = ran.lock().unwrap().take();
+        (out, ran)
+    }
+
+    /// The failure (Windows CI, `ondemandchanges`): a read fills a placeholder, the host tells the core
+    /// (`sync_hydrated`, right after the last transfer, as `CloudHost.OnFetch` does), the core reads the placeholder to
+    /// check it, and the user's program opens the file that moment to save it, sharing no reading (PowerShell's
+    /// `Set-Content`): its open failed with "being used by another process". Acted out: the save lands between two of
+    /// the core's reads of the placeholder (a file of several chunks). It must succeed; the call then fails `Changed`
+    /// (it could not check the placeholder), and the save is the user's edit of the fetched version, not a conflict.
+    #[test]
+    fn a_save_the_moment_a_placeholder_is_filled_is_never_refused() {
+        let home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        // SAFETY: set before the core starts any thread; nothing else here reads the environment.
+        unsafe { std::env::set_var("HOME", home.path()) };
+        let c = core(false, &work.path().join("state"));
+        let text: Vec<u8> = (0..3_000_000u32).map(|i| b'a' + (i % 26) as u8).collect();
+        let (f, a, placeholder, _) = filled_in_place(&c, work.path(), &text);
+        // The program's save: write, truncate, sharing only writing (Windows).
+        let save = |to: &std::path::Path| {
+            let mut o = std::fs::OpenOptions::new();
+            o.write(true).truncate(true);
+            #[cfg(windows)]
+            std::os::windows::fs::OpenOptionsExt::share_mode(&mut o, 2);
+            o.open(to).and_then(|mut f| std::io::Write::write_all(&mut f, b"edited at once"))
+        };
+        let (r, saved) = while_the_core_reads(&placeholder, save, || c.sync_hydrated(f.id.clone(), a.id.clone(), a.content_version.clone()));
+        assert_eq!(saved, Some(Ok(())), "the save while the core read the placeholder (None: the core did not read it giving way)");
+        assert!(matches!(r, Err(CoreError::OnDemand { kind: SyncErrorKind::Changed, .. })), "{r:?}");
+        assert_eq!(std::fs::read(&placeholder).unwrap(), b"edited at once");
+        assert_eq!(c.sync_local_change(f.id.clone(), a.id.clone()).unwrap(), SyncLocalChange::Modified { base: Some(a.content_version.clone()) });
+    }
+
+    /// The failure: a fill's check that could not finish with nothing changed (it gave way to a program that only read
+    /// the file sharing nothing, such as the host's own look whether anyone has it open; or the file was saved again
+    /// unchanged meanwhile) left the placeholder unadopted, and the file stayed in the core's cache as well: stored
+    /// twice, for good. The host's next look (`sync_local_change`) finds it unchanged and adopts it.
+    #[test]
+    fn a_placeholder_whose_check_could_not_finish_is_adopted_at_the_next_look() {
+        let home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        // SAFETY: set before the core starts any thread; nothing else here reads the environment.
+        unsafe { std::env::set_var("HOME", home.path()) };
+        let c = core(false, &work.path().join("state"));
+        let text: Vec<u8> = (0..3_000_000u32).map(|i| b'a' + (i % 26) as u8).collect();
+        let (f, a, placeholder, cached) = filled_in_place(&c, work.path(), &text);
+        let same = text.clone();
+        // Windows: a program that reads it sharing nothing (the core's read gives way to it). Elsewhere, where no
+        // read gives way: the same bytes saved again.
+        let program = move |at: &std::path::Path| -> std::io::Result<()> {
+            #[cfg(windows)]
+            {
+                let _ = &same;
+                let mut o = std::fs::OpenOptions::new();
+                o.read(true);
+                std::os::windows::fs::OpenOptionsExt::share_mode(&mut o, 0);
+                o.open(at).map(drop)
+            }
+            #[cfg(not(windows))]
+            {
+                std::fs::write(at, &same)
+            }
+        };
+        let (r, ran) = while_the_core_reads(&placeholder, program, || c.sync_hydrated(f.id.clone(), a.id.clone(), a.content_version.clone()));
+        assert_eq!(ran, Some(Ok(())), "the program while the core read the placeholder");
+        assert!(matches!(r, Err(CoreError::OnDemand { kind: SyncErrorKind::Changed, .. })), "{r:?}");
+        assert!(cached.exists(), "adopted although the check did not finish");
+        assert_eq!(c.sync_local_change(f.id.clone(), a.id.clone()).unwrap(), SyncLocalChange::Unchanged);
+        assert!(!cached.exists(), "stored twice: the core kept its copy of a placeholder that holds the version");
+        assert!(c.sync_item(f.id.clone(), a.id.clone()).unwrap().is_some_and(|i| i.in_place));
+        assert_eq!(std::fs::read(&placeholder).unwrap(), text);
     }
 
     /// Adding a folder of this computer on demand whose switch is refused takes the add back (its files stay where

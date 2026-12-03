@@ -798,7 +798,8 @@ impl Torrent {
                 snubbed: p.snubbed_at.is_some(),
                 upload_only: p.upload_only,
                 has_pex: p.has_pex && self.pex_allowed(),
-                requests_received: p.shared.serving.requests.load(Ordering::Relaxed),
+                // First, and acquired: the declines of the requests counted here are counted below.
+                requests_received: p.shared.serving.requests.load(Ordering::Acquire),
                 blocks_served: p.shared.serving.served.load(Ordering::Relaxed),
                 requests_rejected: p.shared.serving.rejected.load(Ordering::Relaxed),
                 last_request_secs: match p.shared.serving.last_request_ms.load(Ordering::Relaxed) {

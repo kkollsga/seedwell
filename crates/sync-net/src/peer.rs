@@ -883,6 +883,9 @@ async fn read_loop(
                     if !wait.is_zero() {
                         tokio::time::sleep(wait).await;
                     }
+                    while lock(&ctx2.serve_hold).as_deref().is_some_and(|h| req.path.starts_with(h)) {
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    }
                     let resp = tokio::task::spawn_blocking(move || serve_chunk(&f2, &req))
                         .await
                         .unwrap_or(Response { id, code: ResponseCode::Generic, data: vec![] });

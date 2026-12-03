@@ -314,6 +314,13 @@ impl Placed {
         StdFs::new(self.place())
     }
 
+    /// The place for the checks of what a placeholder holds against a version (`od_hydrated`, `od_local_change`),
+    /// which run the moment a user's program may save the file: read giving way to it ([`StdFs::giving_way`]). Its
+    /// reads fail busy when they gave way.
+    pub(crate) fn checking_fs(&self) -> StdFs {
+        StdFs::giving_way(self.place())
+    }
+
     /// The placeholder of `p` (noted `n`): where it is and how it is, when it holds content (a file, hydrated). Looked
     /// for at its path, then where the note says it was; found at its path, the note follows. An error when the place
     /// itself is not there (its disk not mounted), so content there is never taken for gone.

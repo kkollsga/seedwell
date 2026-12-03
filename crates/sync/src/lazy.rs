@@ -243,6 +243,9 @@ pub struct Streams {
     /// looked at since ([`Self::ready`]; a placing round takes each off as it takes its step, a full round all of them
     /// once it has read every need).
     pub(crate) ended: BTreeSet<String>,
+    /// Builds whose local part is done so far ([`Report::prepared`]): a batch getting through its files' local parts
+    /// (a virus scanner reading each, seconds for hundreds) gets further before it asks any device.
+    pub(crate) local_steps: u64,
 }
 
 /// What a running job says as it goes ([`run_jobs`]); the app's lanes hand it to the folder's jobs' state
@@ -252,6 +255,9 @@ pub trait Report {
     fn whole(&self, path: &str);
     /// The temp file of `path` holds `bytes` of `version` now ([`Streams::here`]).
     fn here(&self, path: &str, version: &Version, bytes: u64);
+    /// The local part of the build of `path` is done (its temp file checked or cloned, its chunks found here looked
+    /// for: [`Streams::local_steps`]), whatever it found.
+    fn prepared(&self, _path: &str) {}
 }
 
 /// A run nobody follows.
@@ -266,6 +272,9 @@ impl Report for std::sync::Mutex<Streams> {
     }
     fn here(&self, path: &str, version: &Version, bytes: u64) {
         lock(self).here(path, version, bytes);
+    }
+    fn prepared(&self, _path: &str) {
+        lock(self).local_steps += 1;
     }
 }
 
@@ -598,6 +607,7 @@ pub fn build_chunks_many(
                 Ok(Some((missing, inode))) if b.job.holders.is_empty() => (b.inode, b.remaining) = (inode, missing),
                 Ok(Some((missing, inode))) => (b.inode, b.left, b.missing) = (inode, missing.len(), missing),
             }
+            report.prepared(&b.job.path);
             if b.end.is_none() {
                 // What the local part found, of all of it.
                 let to_come: u64 = b.missing.iter().chain(&b.remaining).map(|(_, c)| u64::from(c.len)).sum();
@@ -845,6 +855,17 @@ impl Streams {
         }
         let before = self.here.insert(path.to_string(), (version.clone(), bytes)).map_or(0, |(_, b)| b);
         self.here_total = self.here_total.saturating_sub(before) + bytes;
+    }
+
+    /// Builds whose local part is done so far: one more each time a build of a batch got through it.
+    pub fn local_steps(&self) -> u64 {
+        self.local_steps
+    }
+
+    /// How much of `path`'s download is in its temp file now, as its job last said ([`Self::here`]): what a running
+    /// batch has of each file, which grows while its bytes come.
+    pub fn here_of(&self, path: &str) -> u64 {
+        self.here.get(path).map_or(0, |(_, b)| *b)
     }
 
     /// Nothing of `path` counts as here any more.

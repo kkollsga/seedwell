@@ -303,6 +303,10 @@ async fn a_hosts_change_at_a_held_path_takes_it_out_of_the_hold_or_is_refused() 
     }
     let id: FolderId = d.h.add_folder(place.path().to_path_buf()).await.unwrap().id.parse().unwrap();
     until(30, "scanned", || d.h.od_item_at(&id, "d3/f15").ok().flatten().is_some()).await;
+    // Its watcher running, so the three removes come to the folder as one pass. (While it starts, the folder's own
+    // whole scans every few seconds decide as they go: one between two removes recorded `d0`'s four deletes alone, and
+    // held only the 8 after them; tools/check.sh met it once.)
+    until(60, "the folder's watcher runs", || d.h.test_watching(&id)).await;
     // (At least ten files, more than 60 %: 12 of 16.)
     for dir in ["d0", "d1", "d2"] {
         std::fs::remove_dir_all(place.path().join(dir)).unwrap();

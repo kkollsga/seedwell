@@ -343,6 +343,11 @@ pub struct FolderShared {
     /// (SPEC §7G.11, *Listed first, hashed when first fetched*). Set when it is marked; each scan step hands it to the
     /// core.
     pub list_first: AtomicBool,
+    /// Pull passes begun and over so far (each call of the runtime's pull, however it ended): a request waits for this
+    /// device's own work only until a pass begun after it is over ([`Fetches::passes`]).
+    pub pulls_begun: std::sync::atomic::AtomicU64,
+    /// And over.
+    pub pulls_over: std::sync::atomic::AtomicU64,
     /// On demand: the paths kept on this device (a copy of the core's, for listing items without it).
     pub pins: Mutex<std::collections::BTreeSet<String>>,
     /// On demand: the items a host lists, read from `index` (never waiting for the core).
@@ -474,6 +479,8 @@ pub struct Streamer {
     pub current: Vec<String>,
     /// A task runs the lane.
     pub running: bool,
+    /// Batches taken so far ([`Self::take_batch`]): a lane that took another got further.
+    pub taken: u64,
 }
 
 impl Streamer {
@@ -490,6 +497,11 @@ impl Streamer {
                 None
             }
         }
+    }
+
+    /// The job of `path` waits its turn here.
+    pub fn is_queued(&self, path: &str) -> bool {
+        self.queued.contains_key(path)
     }
 
     /// Jobs waiting their turn.
@@ -521,6 +533,7 @@ impl Streamer {
             let path = self.order.pop_front().expect("a front");
             out.push(self.queued.remove(&path).expect("queued with its path"));
         }
+        self.taken += u64::from(!out.is_empty());
         out
     }
 }
@@ -551,13 +564,17 @@ pub struct Fetches {
     pub requesting: std::collections::HashMap<String, u64>,
     /// Why such a request failed after the fetch that made it had answered: the next wait on it says so.
     pub request_failed: std::collections::HashMap<String, crate::SyncError>,
+    /// The requests a fetch made, by path: how many pull passes had begun when the core took it. Its files that are in
+    /// no lane yet wait for this device (a pass to queue their jobs) until a pass begun after that is over.
+    pub passes: std::collections::HashMap<String, u64>,
 }
 
 /// How far a fetch being waited for got, and since when ([`Fetches::watch`]).
 #[derive(Clone, Copy, Debug)]
 pub struct FetchWatch {
-    /// What counts as getting further: the file data that came from the devices asked, and the files here.
-    pub mark: (u64, u64),
+    /// What counts as getting further: the file data that came from the devices asked, the files here, and how far
+    /// the lanes its files are in got ([`crate::service::SyncHandle`]'s fetch state: `queue_mark`).
+    pub mark: (u64, u64, (u64, u64, u64)),
     /// When `mark` last moved (or the wait began).
     pub since: std::time::Instant,
     /// When a caller last looked: a fetch nobody waited on for a while starts its count again.
@@ -1405,6 +1422,9 @@ pub struct Ctx {
     pub stream_wait: Mutex<std::time::Duration>,
     /// **Tests:** a pause before each chunk this device serves is read (a slow link, a slow device).
     pub serve_wait: Mutex<std::time::Duration>,
+    /// **Tests:** chunks of the paths that start with this are not answered while it stands (a device that stopped
+    /// sending some files of a batch).
+    pub serve_hold: Mutex<Option<String>>,
     /// **Tests:** a pause in each scan step, the folder's core held (a slow disk under a scan).
     pub scan_hold: Mutex<std::time::Duration>,
     /// **Tests:** a pause at the end of each job of a folder's lanes, its index and files held (a slow disk's flush, a

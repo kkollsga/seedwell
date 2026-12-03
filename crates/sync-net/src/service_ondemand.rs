@@ -73,10 +73,47 @@ struct FetchState {
     /// Every file asked for and not here has all its bytes here already, waiting for the pull round that places and
     /// records it (none from the devices that have it is to come any more).
     recording: bool,
+    /// This device, not the devices that have it, holds the whole fetch up now ([`Waits::held_here`]): no stall is
+    /// counted meanwhile.
+    held_here: bool,
+    /// How far the lanes the fetch's files are in got: for a lane its files wait their turn in, the batches it took
+    /// and the bytes of the batch it runs (from whichever devices); for the builds' lane, with a file of it queued or
+    /// running there, the local parts its builds got through ([`seedwell_sync::lazy::Streams::local_steps`]). A lane
+    /// that gets nowhere does not change it.
+    queue_mark: (u64, u64, u64),
     /// The devices that hold what is asked for and is not here.
     holders: std::collections::BTreeSet<ShortId>,
     /// Files no device can give right now.
     unavailable: Vec<String>,
+}
+
+/// What the files a fetch waits for wait on ([`SyncHandle::fetch_state`]), by where each is now. Lanes: `[builds, streams]`.
+#[derive(Clone, Copy, Debug, Default)]
+struct Waits {
+    /// A file not finished waits on the devices: its job runs in a lane's batch (its bytes asked), or it is in no lane
+    /// and no pass this device owes it is pending (a job cut off, waiting for the pull's retry; or the ignore file's).
+    on_devices: bool,
+    /// A file not finished is in no lane, and a pull pass begun after the fetch's request is not over yet: the pass
+    /// that queues its job is this device's work.
+    pass_pending: bool,
+    /// A file has all its bytes here, out of every lane's batch: it waits for the round that places it.
+    to_place: bool,
+    /// Per lane: a file not finished waits its turn there.
+    queued: [bool; 2],
+    /// Per lane: its batch has every byte and is only ending (its flushes).
+    ending: [bool; 2],
+    /// The folder is paused: nothing goes on there, nothing is this device's wait.
+    paused: bool,
+}
+
+impl Waits {
+    /// This device alone holds the fetch up: no file of it waits on the devices, and something it waits for is this
+    /// device's own work going on (a pass that queues its jobs, a file to place, a batch ending in a lane its files
+    /// wait in). A batch ending in a lane none of its files wait in, or a file to place, never hides a file that waits
+    /// on a device.
+    fn held_here(&self) -> bool {
+        !self.paused && !self.on_devices && (self.pass_pending || self.to_place || (0..2).any(|k| self.queued[k] && self.ending[k]))
+    }
 }
 
 /// How far a fetch of one file is.
@@ -294,7 +331,30 @@ impl SyncHandle {
     /// - no connected device has the content and none may be coming up: past [`FETCH_GRACE`] after the service
     ///   started, the network changed or the last session began (sessions come up, link their folders, send their
     ///   index);
-    /// - or the devices asked sent none of it for [`FETCH_STALL`] while it was waited on.
+    /// - or it got no further for [`FETCH_STALL`] while it was waited on. The stall clock starts again whenever
+    ///   - its mark moves: bytes from the connected devices that hold what is left of it; a file of it here; for a lane
+    ///     a file of it waits its turn in, the lane taking another batch or bytes of the batch it runs coming (from
+    ///     whichever devices); for the builds' lane with a file of it queued or running, a build getting through its
+    ///     local part (a virus scanner reading each of hundreds of files);
+    ///   - or this device alone holds it up: no file of it not yet whole runs in a lane's batch, nor is in no lane
+    ///     while no pass is owed to it; and a pull pass begun after its request is not over (its jobs are not queued
+    ///     yet), or a file of it with every byte waits for the round that places it, or a lane a file of it waits its
+    ///     turn in runs a batch that has every byte and is only ending (its flushes: seconds for many small files on a
+    ///     slow disk or under a virus scanner).
+    ///
+    ///   None of these hides a device that stopped sending for ever. Bytes, files here and local parts are each
+    ///   finite work, done once per job, and the pull's retries of a job come further and further apart (up to 5
+    ///   minutes, past [`FETCH_STALL`]). A file that waits on a device (its bytes asked in a running batch, or out of
+    ///   every lane and owed no pass, as a job cut off and waiting for the pull's retry) keeps the second rule off,
+    ///   so a file to place or a batch ending elsewhere never covers it; a batch ending counts only in a lane the
+    ///   fetch's files wait in, and its queue moves on once it ended. A pass owed to a request is one pass, and passes
+    ///   always come (the request wakes one, a file still needed sets the retry). A lane whose batch is stuck on a
+    ///   device that sends nothing moves neither mark nor ending, so a file queued behind it gives up too; that batch
+    ///   itself ends within the requests' timeout.
+    ///
+    /// The hosts rely on it: Windows' Cloud Files cancels a fetch that reports nothing for 60 s, and Explorer shows a
+    /// give-up as an error; a folder of many small files fetched in batches must answer coming while its later batches
+    /// wait their turn.
     ///
     /// Never while all of it is here and waits for the pull round that places and records it (a stream that ended, a
     /// build with no chunk left: [`seedwell_sync::lazy::Streams::finished`]): that answers coming until the record is
@@ -400,12 +460,13 @@ impl SyncHandle {
             let now = Instant::now();
             let stalled = {
                 let stall = *lock(&self.inner.ctx.fetch_stall);
-                let mark = (data, st.here_count);
+                let mark = (data, st.here_count, st.queue_mark);
                 let mut w = lock(&f.fetches);
                 let e = w.watch.entry(path.to_string()).or_insert(FetchWatch { mark, since: now, seen: now });
                 // Nobody waited on it for a while (a fetch let go of, a host that came back later): counted anew. And all
-                // of it is here, waiting for its record: nothing more is to come from the devices, so none is stalling.
-                if now.duration_since(e.seen) > FETCH_FORGOTTEN || e.mark != mark || st.recording {
+                // of it is here, waiting for its record: nothing more is to come from the devices, so none is stalling;
+                // nor while this device holds it up (a file of it to place, a batch ending ahead of it in its lane).
+                if now.duration_since(e.seen) > FETCH_FORGOTTEN || e.mark != mark || st.recording || st.held_here {
                     *e = FetchWatch { mark, since: now, seen: now };
                 }
                 e.seen = now;
@@ -468,7 +529,13 @@ impl SyncHandle {
                 if lock(&f2.fetches).requesting.get(&p) != Some(&ask) {
                     return Ok(None);
                 }
-                c.request(&p).map(Some)
+                let r = c.request(&p)?;
+                if matches!(r, Requested::Fetching(_)) {
+                    // (With the core held: a pass that begins after this count sees the request.)
+                    let begun = f2.pulls_begun.load(std::sync::atomic::Ordering::SeqCst);
+                    lock(&f2.fetches).passes.insert(p.clone(), begun);
+                }
+                Ok(Some(r))
             })
             .await?;
         if matches!(r, Some(Requested::Fetching(_))) {
@@ -518,6 +585,7 @@ impl SyncHandle {
         let mut x = lock(&f.fetches);
         x.watch.remove(path);
         x.asks.remove(path);
+        x.passes.remove(path);
     }
 
     /// Where a fetch of `path` (a file, or every file below a folder) stands: a file no device can give counts as
@@ -527,12 +595,24 @@ impl SyncHandle {
     fn fetch_state(&self, f: &FolderShared, path: &str) -> io::Result<FetchState> {
         let view = f.index.snapshot()?;
         let mut st = FetchState { here: true, ..FetchState::default() };
-        // Files asked for and not here, and how many of those have all their bytes here, waiting for their record.
-        let (mut left, mut finished) = (0u64, 0u64);
+        // The batches the folder's lanes (builds, streams) run now, and how many each took.
+        let lanes: [(Vec<String>, u64); 2] = [&f.fetcher, &f.streamer].map(|l| {
+            let l = lock(l);
+            (l.current.clone(), l.taken)
+        });
+        let running: [std::collections::HashSet<&str>; 2] = [0, 1].map(|k| lanes[k].0.iter().map(String::as_str).collect());
+        let mut w = Waits { paused: f.paused.load(std::sync::atomic::Ordering::Relaxed), ..Waits::default() };
+        // Per lane: a file not finished runs in its batch.
+        let mut in_batch = [false; 2];
+        // Files asked for and not here, how many of those have all their bytes here, and whether one not finished is
+        // in no lane.
+        let (mut left, mut finished, mut outside) = (0u64, 0u64, false);
         let mut after: Option<String> = None;
         loop {
             let page = view.local_paths(path, after.as_deref(), 1000)?;
             let Some(last) = page.last().cloned() else { break };
+            // The page's files asked for and not here.
+            let mut asked: Vec<&String> = Vec::new();
             for p in &page {
                 let Some(r) = view.local(p)?.filter(|r| !r.file.info.deleted) else { continue };
                 if !r.dataless {
@@ -549,17 +629,60 @@ impl SyncHandle {
                 st.here = false;
                 st.wanted |= r.want;
                 if r.want {
-                    left += 1;
-                    finished += u64::from(seedwell_sync::lazy::lock(&f.jobs).finished(p));
+                    asked.push(p);
                     if let Some(n) = view.need(p)? {
                         st.holders.extend(n.holders);
                     }
                 }
             }
+            // Each lock once a page, none held with another: the jobs' state, then each lane's queue.
+            let done: Vec<bool> = {
+                let jobs = seedwell_sync::lazy::lock(&f.jobs);
+                asked.iter().map(|p| jobs.finished(p)).collect()
+            };
+            let queued: [Vec<bool>; 2] = [&f.fetcher, &f.streamer].map(|l| {
+                let l = lock(l);
+                asked.iter().zip(&done).map(|(p, d)| !d && l.is_queued(p)).collect()
+            });
+            for (i, p) in asked.iter().enumerate() {
+                left += 1;
+                let lane = (0..2).find(|&k| running[k].contains(p.as_str()));
+                if done[i] {
+                    finished += 1;
+                    w.to_place |= lane.is_none();
+                } else if let Some(k) = lane {
+                    // (Its bytes are asked now, also if a later job of it waits its turn too.)
+                    in_batch[k] = true;
+                } else if let Some(k) = (0..2).find(|&k| queued[k][i]) {
+                    w.queued[k] = true;
+                } else {
+                    outside = true;
+                }
+            }
             after = Some(last);
         }
+        {
+            let jobs = seedwell_sync::lazy::lock(&f.jobs);
+            for (k, (batch, taken)) in lanes.iter().enumerate() {
+                w.ending[k] = !batch.is_empty() && batch.iter().all(|p| jobs.finished(p));
+                if w.queued[k] {
+                    st.queue_mark.0 += taken;
+                    st.queue_mark.1 += batch.iter().map(|p| jobs.here_of(p)).sum::<u64>();
+                }
+            }
+            if w.queued[0] || in_batch[0] {
+                st.queue_mark.2 = jobs.local_steps();
+            }
+        }
+        // In no lane: this device's wait while the pass that queues its job may still come; else the devices'.
+        if outside {
+            let made = lock(&f.fetches).passes.get(path).copied();
+            w.pass_pending = made.is_some_and(|s| f.pulls_over.load(std::sync::atomic::Ordering::SeqCst) <= s);
+        }
+        w.on_devices = in_batch.iter().any(|b| *b) || (outside && !w.pass_pending);
         // (Not in a paused folder: no round places anything there until it goes on.)
-        st.recording = left > 0 && finished == left && !f.paused.load(std::sync::atomic::Ordering::Relaxed);
+        st.recording = left > 0 && finished == left && !w.paused;
+        st.held_here = !st.here && w.held_here();
         Ok(st)
     }
 
@@ -814,15 +937,24 @@ impl SyncHandle {
                     let tmp_rel = seedwell_sync::pull::temp_path(&copy);
                     let tmp = abs(&root, &tmp_rel);
                     seedwell_platform::fs::copy_shared(&from, &tmp)?;
-                    if host_file_holds(&tmp, &r.file.info)? {
+                    // Seedwell's own copy: whatever fails before it is in place, it is not left in the cache.
+                    let placed_copy = (|| -> Result<bool, HostError> {
+                        if !host_file_holds(&tmp, &r.file.info)? {
+                            return Ok(false);
+                        }
                         let cache = seedwell_sync::fs::StdFs::new(root.clone());
                         cache.set_mtime(&tmp_rel, r.file.info.mtime_ns)?;
                         std::fs::rename(&tmp, abs(&root, &copy))?;
+                        Ok(true)
+                    })();
+                    if !matches!(placed_copy, Ok(true)) {
+                        let _ = std::fs::remove_file(&tmp);
+                    }
+                    if placed_copy? {
                         c.scan(&copy)?;
                         c.host_show(&p)?;
                         return Ok(copy);
                     }
-                    let _ = std::fs::remove_file(&tmp);
                 }
                 make_parents(c, &root, &to)?;
                 let target = abs(&root, &to);
@@ -1499,4 +1631,31 @@ fn hold_askee(f: &FolderShared, d: ShortId, peers: &[Arc<crate::shared::PeerHand
         .iter()
         .find(|p| p.device.short() == d && p.access(&f.id).is_some() && f.writes(&p.device_pk) && p.has(seedwell_sync_proto::msg::FEATURE_HOLDS))
         .cloned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Waits;
+
+    /// The failures of the rule that keeps a fetch from counting a stall while this device holds it up: a file to
+    /// place (whose placing may keep failing) or a batch ending in a lane none of its files wait in covers a file that
+    /// waits on a device that stopped sending, so the fetch never gives up; or this device's own work (a pass that
+    /// queues the jobs, a batch ending ahead of its queued files) counts as the devices' stall.
+    #[test]
+    fn only_this_devices_own_work_holds_a_fetch_up_and_never_a_file_that_waits_on_a_device() {
+        let base = Waits::default();
+        assert!(!base.held_here(), "nothing going on: the devices' wait");
+        // A file to place, or a pass to come, with nothing else left: this device's work.
+        assert!(Waits { to_place: true, ..base }.held_here());
+        assert!(Waits { pass_pending: true, ..base }.held_here());
+        // ... never while a file of it waits on a device (asked in a batch, or cut off and waiting for the retry).
+        assert!(!Waits { to_place: true, on_devices: true, ..base }.held_here(), "a placing that keeps failing hides a silent device");
+        assert!(!Waits { pass_pending: true, on_devices: true, ..base }.held_here());
+        // A batch ending holds up only the files queued behind it, in its own lane.
+        assert!(Waits { queued: [true, false], ending: [true, false], ..base }.held_here());
+        assert!(!Waits { queued: [false, true], ending: [true, false], ..base }.held_here(), "a batch ending in another lane");
+        assert!(!Waits { ending: [true, true], on_devices: true, ..base }.held_here(), "batches ending elsewhere hide a silent device");
+        // A paused folder does nothing: nothing is this device's wait there.
+        assert!(!Waits { to_place: true, paused: true, ..base }.held_here());
+    }
 }

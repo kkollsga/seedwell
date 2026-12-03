@@ -148,7 +148,11 @@ impl SyncHandle {
         // Read first, without the folder's core (a large file takes a while); checked again on it below.
         let (pl2, p2, cv2, f2) = (placed.clone(), p.clone(), cv.clone(), f.clone());
         let checked = tokio::task::spawn_blocking(move || -> io::Result<Option<(Mark, bool)>> {
-            let place = StdFs::new(pl2.place());
+            // Read giving way: the user's program may open the file the moment the read that filled it returns, to
+            // save it, sharing no reading (PowerShell's `Set-Content`; Windows CI's `ondemandchanges`), and must not
+            // be refused. A read that gave way checked nothing: the placeholder is noted as not known to hold this
+            // version, and `od_local_change` reads it again when the host asks.
+            let place = pl2.checking_fs();
             let Some(before) = content_at(&place, &p2)? else { return Ok(None) };
             let rec = f2.index.view().local(&p2)?.filter(|r| seedwell_sync::ondemand::live(r) && !r.dataless && r.file.info.kind == FileKind::File);
             let info = match rec {
@@ -158,7 +162,10 @@ impl SyncHandle {
             let same = match &info {
                 // Unhashed (SPEC §7G.11): no hashes to check by, so against the copy in the cache it was handed from.
                 Some(i) if i.is_unhashed() => crate::placed::same_bytes(&place, &p2, &StdFs::new(f2.root.clone()), &p2).unwrap_or(false),
-                Some(i) => holds_content(&place, &p2, i)?,
+                Some(i) => match holds_content(&place, &p2, i) {
+                    Err(e) if seedwell_platform::fs::is_busy(&e) => false,
+                    r => r?,
+                },
                 None => false,
             };
             // Unchanged while it was read.
@@ -211,12 +218,16 @@ impl SyncHandle {
 
     /// What the placeholder of `path` holds against the core's record (the host asks when a filled placeholder was
     /// written and closed, and before it dehydrates or overwrites one the core did not ask it to): see
-    /// [`LocalChange`]. A placeholder without content has nothing to say ([`LocalChange::Unchanged`]).
+    /// [`LocalChange`]. A placeholder without content has nothing to say ([`LocalChange::Unchanged`]). One that holds
+    /// the version at the name while the core keeps its own copy too (its fill's check in [`Self::od_hydrated`] gave
+    /// way to a program, or failed) is adopted now, as that check would have: the content is stored once.
     pub async fn od_local_change(&self, id: &FolderId, path: &str) -> Result<LocalChange, SyncError> {
         check(path)?;
         let (f, placed) = self.placed_folder(id)?;
         let p = path.to_string();
-        tokio::task::spawn_blocking(move || -> Result<LocalChange, SyncError> {
+        // What it says, and the content version to adopt the placeholder for: one that holds the version at the name
+        // while the cache holds it too (its fill's check gave way to a program, or failed), so it is stored once.
+        let (change, adopt) = tokio::task::spawn_blocking(move || -> Result<(LocalChange, Option<String>), SyncError> {
             let note = placed.note(&p);
             let found = match &note {
                 Some(n) => placed.locate(&p, n)?,
@@ -226,7 +237,7 @@ impl SyncHandle {
                 if note.as_ref().is_some_and(|n| !n.held) {
                     placed.forget(&p)?;
                 }
-                return Ok(LocalChange::Unchanged);
+                return Ok((LocalChange::Unchanged, None));
             };
             let rec = f.index.view().local(&p)?.filter(|r| seedwell_sync::ondemand::live(r) && r.file.info.kind == FileKind::File);
             let here = rec.as_ref().filter(|r| !r.dataless);
@@ -235,12 +246,14 @@ impl SyncHandle {
                 && n.real.is_some_and(|r| r.same(&mark))
             {
                 let current = here.is_some_and(|r| seedwell_sync::ondemand::content_version_of(&r.file.info) == n.content);
-                return Ok(if n.held || current { LocalChange::Unchanged } else { LocalChange::Stale });
+                let adopt = (!n.held && current && at == p).then(|| n.content.clone());
+                return Ok(if n.held || current { (LocalChange::Unchanged, adopt) } else { (LocalChange::Stale, None) });
             }
             // The core reads the version at the name from this placeholder (held): it is that version's only copy here.
             let held = note.as_ref().is_some_and(|n| n.held);
             let core = PlaceFs::new(placed.clone());
-            let place = StdFs::new(placed.place());
+            // Read giving way to the user's programs: a read that gave way fails busy, and the host asks again.
+            let place = placed.checking_fs();
             // Changed since it was filled, or never noted: its content says. An unhashed version (SPEC §7G.11) by the
             // bytes this device has of it: this placeholder as the scan recorded it (an edit made while the host was not
             // looking, recorded before the host reports it) is that version, no change to report.
@@ -248,14 +261,15 @@ impl SyncHandle {
                 && holds_version(&core, r, &place, &at, held)?
             {
                 if r.dataless {
-                    return Ok(LocalChange::Stale);
+                    return Ok((LocalChange::Stale, None));
                 }
+                let adopt = (!held && at == p).then(|| seedwell_sync::ondemand::content_version_of(&r.file.info));
                 if let Some(n) = note {
                     // The same content as recorded: the note follows the file as it is now.
                     let shown = if n.held { r.stamp.as_ref().map_or(n.shown, mark_of_stamp) } else { n.shown };
                     placed.put(&p, Note { real: Some(mark), shown, content: seedwell_sync::ondemand::content_version_of(&r.file.info), ..n })?;
                 }
-                return Ok(LocalChange::Unchanged);
+                return Ok((LocalChange::Unchanged, adopt));
             }
             // The edit started from the version the placeholder held: while held, the version at the name (the core
             // reads it from here, so whatever this device recorded of it since, its scan's record of an edit included,
@@ -293,12 +307,17 @@ impl SyncHandle {
                     None => Note { at: at.clone(), real: Some(mark), shown: mark, exec: false, content, held: false },
                 };
                 placed.put(&p, n)?;
-                return Ok(LocalChange::Stale);
+                return Ok((LocalChange::Stale, None));
             }
-            Ok(LocalChange::Modified { base })
+            Ok((LocalChange::Modified { base }, None))
         })
         .await
-        .map_err(io::Error::other)?
+        .map_err(io::Error::other)??;
+        // Best effort: checked again as a fill is; not adopted now (busy, written meanwhile), the next look tries again.
+        if let Some(cv) = adopt {
+            let _ = self.od_hydrated(id, path, &cv).await;
+        }
+        Ok(change)
     }
 
     /// Before an on-demand folder kept in place stops being so (switched to full, removed, kept in the cache): the

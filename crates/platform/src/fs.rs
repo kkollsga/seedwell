@@ -5,8 +5,10 @@ use std::io;
 use std::path::Path;
 
 mod trash;
+mod yielding;
 
 pub use trash::{OtherVolume, TrashError, TrashPlace, Trashed, move_to_trash, system_trash, trash_check};
+pub use yielding::{YieldingFile, open_yielding, test_while_reading};
 
 /// Read exactly `buf.len()` bytes at `offset`, without using or moving a shared cursor on Unix.
 ///
@@ -320,8 +322,11 @@ pub const COPY_TRIES: u32 = 4;
 ///
 /// - **Never stands in a writer's way.** Windows' own copy (`CopyFileExW`, which `std::fs::copy` is) opens the source
 ///   without `FILE_SHARE_WRITE`, so another program's save during the copy fails with "being used by another process".
-///   Here the source is opened as [`File::open`] opens it, sharing read, write and delete, and streamed to `to`. On Unix
-///   nothing locks a file: `std::fs::copy` stays (on APFS a clone, sharing the blocks; on Linux `copy_file_range`).
+///   Here the source is opened sharing read, write and delete, and streamed to `to`; and as [`open_yielding`] opens
+///   it, so a program that opens it sharing less than reading needs (PowerShell's `Set-Content`, .NET's
+///   `FileShare.None`) is not refused either: the copy gives way and fails with [`io::ErrorKind::ResourceBusy`] for
+///   now, `to` removed. On Unix nothing locks a file: `std::fs::copy` stays (on APFS a clone, sharing the blocks; on
+///   Linux `copy_file_range`).
 /// - **Never hands back a copy that overlapped a write**, which may hold old and new bytes mixed: the source's size,
 ///   modification and change times and file id are read before and after, and a copy during which they moved is made
 ///   again, [`COPY_TRIES`] times in all. Then it fails with [`io::ErrorKind::ResourceBusy`] ("changed while it was
@@ -333,7 +338,16 @@ pub const COPY_TRIES: u32 = 4;
 pub fn copy_shared(from: &Path, to: &Path) -> io::Result<u64> {
     for attempt in 0..COPY_TRIES {
         let before = copy_stamp(from)?;
-        let n = copy_once(from, to)?;
+        let n = match copy_once(from, to) {
+            Ok(n) => n,
+            Err(e) => {
+                // Gave way to another program part way (Windows): no part of a copy is left behind.
+                if e.kind() == io::ErrorKind::ResourceBusy {
+                    let _ = std::fs::remove_file(to);
+                }
+                return Err(e);
+            }
+        };
         test_hook_fire(from, attempt);
         if copy_stamp(from)? == before {
             #[cfg(windows)]
@@ -359,14 +373,21 @@ fn copy_once(from: &Path, to: &Path) -> io::Result<u64> {
     }
     #[cfg(windows)]
     {
-        // `File::open` shares read, write and delete (std's default share mode on Windows).
-        let mut src = File::open(from)?;
-        let modified = src.metadata()?.modified();
-        let dst = File::create(to)?;
-        // `io::copy` reads straight into a `BufWriter`'s buffer: 1 MiB at a time, not 8 KiB.
-        let mut w = io::BufWriter::with_capacity(1 << 20, dst);
-        let n = io::copy(&mut src, &mut w)?;
-        let dst = w.into_inner().map_err(io::IntoInnerError::into_error)?;
+        use std::io::Write as _;
+        // Shares read, write and delete, and gives way to a program that shares less (`open_yielding`).
+        let src = open_yielding(from)?;
+        let modified = std::fs::metadata(from)?.modified();
+        let mut dst = File::create(to)?;
+        let mut buf = vec![0u8; 1 << 20];
+        let mut n = 0u64;
+        loop {
+            let got = src.read_at(&mut buf, n)?;
+            if got == 0 {
+                break;
+            }
+            dst.write_all(&buf[..got])?;
+            n += got as u64;
+        }
         // As `CopyFileExW`: the copy keeps the source's last-write time.
         if let Ok(t) = modified {
             dst.set_modified(t)?;
@@ -1145,42 +1166,118 @@ mod tests {
     }
 
     /// The failure (Windows): the copy opens its source without `FILE_SHARE_WRITE`, as `CopyFileExW` does, and another
-    /// program's save meanwhile fails with "being used by another process". Unix has no such locks.
+    /// program's save meanwhile fails with "being used by another process"; or the copy shares everything, and a
+    /// program that saves sharing only writing (PowerShell's `Set-Content`) is refused all the same, because the copy
+    /// reads. Unix has no such locks.
     #[cfg(windows)]
     #[test]
     fn a_writer_is_never_refused_while_copying() {
+        use std::os::windows::fs::OpenOptionsExt as _;
         use std::sync::atomic::{AtomicBool, Ordering};
         let t = tempfile::tempdir().unwrap();
         let (from, to) = (t.path().join("big.bin"), t.path().join("copy"));
         let data = vec![7u8; 16 << 20];
         std::fs::write(&from, &data).unwrap();
-        let stop = std::sync::Arc::new(AtomicBool::new(false));
-        let (st, f) = (stop.clone(), from.clone());
-        let writer = std::thread::spawn(move || {
-            let (mut opened, mut refused) = (0, Vec::new());
-            while !st.load(Ordering::Relaxed) {
-                match std::fs::OpenOptions::new().write(true).open(&f) {
-                    // The same bytes again: the opens are what is tested.
-                    Ok(file) => {
-                        opened += 1;
-                        write_all_at(&file, &[7u8; 4096], 0).unwrap();
+        // Sharing everything (std's), and sharing only writing (`Set-Content`'s).
+        for share in [7u32, 2] {
+            let stop = std::sync::Arc::new(AtomicBool::new(false));
+            let (st, f) = (stop.clone(), from.clone());
+            let writer = std::thread::spawn(move || {
+                let (mut opened, mut refused) = (0, Vec::new());
+                while !st.load(Ordering::Relaxed) {
+                    match std::fs::OpenOptions::new().write(true).share_mode(share).open(&f) {
+                        // The same bytes again: the opens are what is tested.
+                        Ok(file) => {
+                            opened += 1;
+                            write_all_at(&file, &[7u8; 4096], 0).unwrap();
+                        }
+                        Err(e) => refused.push(e.to_string()),
                     }
-                    Err(e) => refused.push(e.to_string()),
+                }
+                (opened, refused)
+            });
+            for _ in 0..20 {
+                // A write moves the times, and a writer that shares nothing holds the file for a moment: a copy may
+                // give up for now, but never locks the writer out.
+                match copy_shared(&from, &to) {
+                    Ok(n) => assert_eq!(n, data.len() as u64),
+                    Err(e) => assert!(is_busy(&e), "{e}"),
                 }
             }
-            (opened, refused)
-        });
-        for _ in 0..20 {
-            // A write moves the times: a copy may give up for now, but never locks the writer out.
-            match copy_shared(&from, &to) {
-                Ok(n) => assert_eq!(n, data.len() as u64),
-                Err(e) => assert_eq!(e.kind(), io::ErrorKind::ResourceBusy, "{e}"),
-            }
+            stop.store(true, Ordering::Relaxed);
+            let (opened, refused) = writer.join().unwrap();
+            assert!(opened > 0);
+            assert!(refused.is_empty(), "share mode {share}: the writer was refused {} times ({opened} opens): {:?}", refused.len(), refused.first());
         }
-        stop.store(true, Ordering::Relaxed);
-        let (opened, refused) = writer.join().unwrap();
-        assert!(opened > 0);
-        assert!(refused.is_empty(), "the writer was refused {} times ({opened} opens): {:?}", refused.len(), refused.first());
+    }
+
+    /// A read that gives way reads as any other while no one opens the file: fails when a read at an offset, past the
+    /// end (0 bytes, not Windows' error) or the size comes back wrong, also while another program has the file open to
+    /// write (Windows grants no oplock then), and when a missing file is not "not found".
+    #[test]
+    fn a_yielding_read_reads_like_any_other() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("f.bin");
+        let data: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&p, &data).unwrap();
+        let check = || {
+            let f = open_yielding(&p).unwrap();
+            assert_eq!(f.size().unwrap(), data.len() as u64);
+            let (mut buf, mut all) = (vec![0u8; 1 << 20], Vec::new());
+            loop {
+                let n = f.read_at(&mut buf, all.len() as u64).unwrap();
+                if n == 0 {
+                    break;
+                }
+                all.extend_from_slice(&buf[..n]);
+            }
+            assert!(all == data, "read {} bytes, not the file's {}", all.len(), data.len());
+            assert_eq!(f.read_at(&mut buf, data.len() as u64 + 10).unwrap(), 0);
+            assert!(!f.gave_way_already());
+        };
+        check();
+        let held = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
+        check();
+        drop(held);
+        assert!(open_yielding(&t.path().join("missing")).is_err_and(|e| is_not_found(&e)));
+    }
+
+    /// The failure (Windows, CI's `ondemandchanges`): Seedwell read a user's file (a placeholder it had just filled)
+    /// when a program opened it to write sharing only writing, as PowerShell's `Set-Content` does, and the program's
+    /// open failed with "being used by another process" (`File::open` shares everything, but it reads, and the program
+    /// shares no reading). Here the read is open and idle between two reads, as a check between chunks is: the
+    /// program's open must succeed within seconds (it waits only for the handle to close), the read then says busy,
+    /// and the program's bytes are what the file holds. Also for a program that shares nothing at all.
+    #[cfg(windows)]
+    #[test]
+    fn a_program_that_shares_nothing_opens_a_file_being_read() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("edit.txt");
+        for share in [2u32, 0] {
+            std::fs::write(&p, b"edit text").unwrap();
+            let r = open_yielding(&p).unwrap();
+            let mut buf = [0u8; 64];
+            assert_eq!(r.read_at(&mut buf, 0).unwrap(), 9);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let q = p.clone();
+            std::thread::spawn(move || {
+                let wrote = std::fs::OpenOptions::new()
+                    .write(true)
+                    .truncate(true)
+                    .share_mode(share)
+                    .open(&q)
+                    .and_then(|mut f| io::Write::write_all(&mut f, b"edited on B"));
+                let _ = tx.send(wrote.map_err(|e| format!("{e} ({:?})", e.raw_os_error())));
+            });
+            let wrote = rx.recv_timeout(std::time::Duration::from_secs(10)).expect("the program's open still waits after 10 s");
+            assert_eq!(wrote, Ok(()), "share mode {share}: the program's open was refused");
+            assert!(r.gave_way_already());
+            let e = r.read_at(&mut buf, 0).unwrap_err();
+            assert!(is_busy(&e), "{e}");
+            drop(r);
+            assert_eq!(std::fs::read(&p).unwrap(), b"edited on B");
+        }
     }
 
     #[test]

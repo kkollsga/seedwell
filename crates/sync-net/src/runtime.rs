@@ -385,6 +385,15 @@ async fn settle_deletes(f: &Arc<FolderShared>) -> bool {
 /// [`crate::shared::PullWake`]). A full pass takes what was asked for before it began: it covers both. After a rescan
 /// the next pass is a full one (the scan may have changed any need).
 async fn pull(ctx: &Arc<Ctx>, f: &Arc<FolderShared>, retry: &mut Option<(Instant, Duration)>, kind: PullKind) {
+    // Counted however the pass ends (a fetch's wait for one begun after its request ends with it).
+    struct Over<'a>(&'a FolderShared);
+    impl Drop for Over<'_> {
+        fn drop(&mut self) {
+            self.0.pulls_over.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    f.pulls_begun.fetch_add(1, Ordering::SeqCst);
+    let _over = Over(f);
     if f.paused.load(Ordering::Relaxed) || lock(&f.live).state == FolderState::Missing {
         return;
     }
