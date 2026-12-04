@@ -1204,6 +1204,7 @@ mod tests {
     ///   PC: 20 of 20 reads gave way, and the writer was still refused while the scanner held the file);
     /// - the same open, made again at once, is refused while a read of ours stays open across it without giving way
     ///   (waiting for our reads to close first let the scanner finish too, and its refusal was counted as ours).
+    ///
     /// The writer pauses a moment between saves, as a program does, so the copies open the file between them; the test
     /// fails if they never do (nothing would be tested).
     #[cfg(windows)]

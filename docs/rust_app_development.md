@@ -753,7 +753,7 @@ hour. The user: "I got fed up with waiting. Development is so slow." The rules t
 
 1. **While working: the shortest test that can catch the failure.** `tools/check.sh --quick` runs the changed
    crates' tests, clippy over their dependents (compiles them, no tests), the app's tests only if the app or the FFI
-   crate changed, and a **Windows cross-compile check** (`cargo check --target x86_64-pc-windows-gnu`, about 80 s).
+   crate changed, and a **Windows cross-compile and lint** (`cargo clippy --target x86_64-pc-windows-gnu -- -D warnings`, also in a full check).
    Narrow it further with a nextest filter.
 2. **Before a worker hands back: the full local check** for the branch (`check.sh --base master`: every changed crate
    and every crate depending on it, the app and its tests, the timing pass, the portability and FFI scans). About

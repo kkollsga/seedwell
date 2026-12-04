@@ -606,7 +606,7 @@ impl Session {
         };
         let _ = cfg;
         tokio::spawn(torrent::run(init));
-        e.live = Some(Box::new(Live { tx, stats, epoch, stopping: false, after: After::Nothing, ready: false, admitted: false }));
+        e.live = Some(Box::new(Live { tx, stats, epoch, stopping: false, after: After::Nothing, ready: false, admitted: false, held: false }));
         self.sh.diag.promotions.fetch_add(0, std::sync::atomic::Ordering::Relaxed);
         self.stat_baseline(id);
         self.ensure_counters_job();
@@ -1085,4 +1085,56 @@ fn delete_data(
     }
     let _ = std::fs::remove_dir(sdir.join(".custom"));
     let _ = std::fs::remove_dir(&sdir);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::space::{Room, Shortfall};
+
+    /// A session with no listener, tracker or DHT, and `id` in its table as a download that wants to run, with an
+    /// actor (no task behind it) that is stopping: held for room at its start (`held`) or restarting (`after`).
+    fn session_with(id: TorrentId, held: bool, after: After) -> Session {
+        let disk = Arc::new(seedwell_storage::DiskIo::new(seedwell_storage::DiskConfig::default()));
+        let (stx, srx) = tokio::sync::mpsc::channel(64);
+        let (events, _) = tokio::sync::broadcast::channel(64);
+        let store: Arc<dyn crate::persist::Store> = Arc::new(crate::persist::MemStore::new());
+        let sh = Arc::new(crate::shared::Shared::new(crate::config::EngineConfig::default(), disk, store, [7; 20], events, stx));
+        let mut s = Session::new(sh, srx, None, None);
+        let mut cold = ColdTorrent::test_download(id);
+        cold.set(F_QUEUED, held);
+        let (tx, _rx) = crate::chan::channel(8);
+        let live = Live { tx, stats: Arc::new(LiveStats::new(Tier::Hot)), epoch: 1, stopping: true, after, ready: true, admitted: false, held };
+        s.table.insert(id, super::super::Entry { cold, live: Some(Box::new(live)) });
+        // It does not fit: held for room (at its start, or while it was downloading).
+        s.space_held.insert(id, Shortfall { need: 1 << 20, room: Room { free: 0, others: 0 } });
+        s
+    }
+
+    /// A download held for room at its start is queued and its actor stopped; a queue plan before that actor has
+    /// gone keeps it queued. The failure: the plan counted the stopping actor as running, gave the download its slot
+    /// back and cleared the queued flag, and the actor started again without the room, to be held "in upload mode"
+    /// with its row saying Downloading for good (`space::a_magnet_a_resume_and_the_queue_all_wait_for_room`, about
+    /// once in 30 runs).
+    #[tokio::test]
+    async fn a_download_held_at_its_start_stays_queued_while_its_actor_stops() {
+        let id = [1; 20];
+        let mut s = session_with(id, true, After::Nothing);
+        s.plan_queue();
+        assert!(s.table[&id].cold.has(F_QUEUED), "the plan gave the held download its slot back");
+        assert!(!s.actor_need(&id).0, "the held download may run again");
+    }
+
+    /// A download held for room while it was downloading (serving in upload mode) that restarts for a recheck keeps
+    /// its slot through the restart, and starts again once its actor has gone. The failure: every stopping actor of
+    /// a held download counted as gone, so a plan in that window queued it and the restart started nothing; the
+    /// user's recheck waited with no actor until there was room.
+    #[tokio::test]
+    async fn a_held_download_restarting_for_a_recheck_starts_again() {
+        let id = [2; 20];
+        let mut s = session_with(id, false, After::Respawn { force_recheck: true });
+        s.plan_queue();
+        assert!(!s.table[&id].cold.has(F_QUEUED), "the plan queued a download that is restarting");
+        assert_eq!(s.actor_need(&id), (true, true), "the restart would start nothing");
+    }
 }

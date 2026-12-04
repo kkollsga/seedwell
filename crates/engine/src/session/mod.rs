@@ -286,6 +286,9 @@ pub(crate) struct Live {
     pub ready: bool,
     /// The actor has leave to download (the space rule, `space.rs`); every actor starts without.
     pub admitted: bool,
+    /// Stopped because it did not fit when it was ready to start (`space_after_plan`): the download waits for room,
+    /// queued, from the moment that stop begins (`space_waits`).
+    pub held: bool,
 }
 
 pub(crate) struct Entry {

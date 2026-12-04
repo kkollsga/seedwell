@@ -128,6 +128,47 @@ pub(crate) const NONE_U32: u32 = u32::MAX;
 pub(crate) const NONE_CAT: u8 = u8::MAX;
 
 impl ColdTorrent {
+    /// A download with its metadata, nothing done, wanting to run: for the session's unit tests.
+    #[cfg(test)]
+    pub(crate) fn test_download(id: TorrentId) -> Self {
+        Self {
+            id,
+            name: "test".into(),
+            title: None,
+            counters: Arc::new(Counters::default()),
+            total_len: 1 << 20,
+            wanted_len: 1 << 20,
+            session_base: 0,
+            seed_goal: SeedGoal::FOREVER,
+            idle: None,
+            known_seeds: None,
+            file_prios: None,
+            error: None,
+            magnet: None,
+            piece_len: 1 << 14,
+            save_root: 0,
+            stage_root: NONE_U32,
+            added_at: 0,
+            finished_at: 0,
+            queue_pos: 0,
+            tracker_profile: NONE_U32,
+            rule: NONE_U32,
+            up_limit_kib: 0,
+            last_activity: 0,
+            error_since: 0,
+            avg_up: 0,
+            seeded_secs: 0,
+            seed_since: 0,
+            host: 0,
+            want: Want::Active,
+            priority: 1,
+            category: NONE_CAT,
+            flags: F_META,
+            flags2: 0,
+            flags3: 0,
+        }
+    }
+
     pub(crate) fn has(&self, f: u8) -> bool {
         self.flags & f != 0
     }

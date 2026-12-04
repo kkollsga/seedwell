@@ -101,8 +101,10 @@ trip; most can be caught in the first minutes on the Mac.
   Write the promise in the call's doc comment, and also what each host's system does with it (Cloud Files cancels a
   fetch that reports nothing for 60 s; a Finder-started Mac app's standard error goes to /dev/null; a Windows app
   has no console). When a host reports a bug, first write this test and see it fail on the old code.
-- **Compile for Windows on the Mac:** `tools/check.sh --quick` runs `cargo check --target x86_64-pc-windows-gnu`
-  over the affected crates, which catches Windows-only compile errors before a bundle goes to the PC.
+- **Compile and lint for Windows on the Mac:** every `tools/check.sh` runs `cargo clippy --target
+  x86_64-pc-windows-gnu -- -D warnings` over the affected crates, as CI's "Clippy (Windows)" does: code under
+  `cfg(windows)` is neither compiled nor linted by the Mac's own clippy (a Windows-only test's doc comment failed CI
+  on 0.1.25).
 - **A review that builds nothing:** before a worker's branch goes into a bundle, the coordinator has its diff read by
   a reviewer agent (the `code-review` skill, medium) against the call's promise and the platform differences above.
   It takes a few minutes and can run while something else builds.
@@ -133,7 +135,7 @@ trip; most can be caught in the first minutes on the Mac.
   - While iterating, narrow it further: `tools/check.sh --quick -p seedwell-tracker -- -E 'test(/host_recovery/)'`.
   - **While working: `tools/check.sh --quick`.** It runs the tests of the crates that changed only (not of the
     crates that depend on them), clippy over those and their dependents (which compiles them, no tests), the app and
-    Swift tests only when `app/` or `seedwell-ffi` itself changed, and the Windows compile check.
+    Swift tests only when `app/` or `seedwell-ffi` itself changed, and the Windows compile and lint.
   - **A worker hands back once `tools/check.sh --base master` passes:** every crate the branch changed and every
     crate that depends on them, the app and Swift tests when they are affected, the timing pass at utility priority,
     the portability and FFI-name scans. That is what CI would run for that change: crates it cannot reach cannot

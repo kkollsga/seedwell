@@ -432,6 +432,20 @@ impl PeerPool {
         self.seeds.len()
     }
 
+    /// Dial `a` again first: a connection to that peer was closed as a duplicate of another
+    /// (`events::after_duplicate`) and the other is gone too. It goes to the front of the queue, from wherever it
+    /// was; an address whose wait after a failure has not passed yet keeps it (`next` skips it until then), and
+    /// strikes stay as they are.
+    pub(crate) fn redial(&mut self, a: SocketAddr) {
+        let a = crate::net::canonical(a);
+        if !self.known.contains(&a) {
+            self.insert(a, true);
+            return;
+        }
+        self.queue.retain(|q| *q != a);
+        self.queue.push_front(a);
+    }
+
     fn add_front(&mut self, a: SocketAddr) {
         if self.known.contains(&a) {
             self.queue.push_front(a);
@@ -535,6 +549,8 @@ pub(crate) struct PeerEntry {
     pub no_refill_until: Option<Instant>,
     /// A change of our `upload_only` is still to be told to this peer (its command queue was full).
     pub readvertise_owed: bool,
+    /// We closed this connection as a duplicate of another to the same peer (`events::on_connected`).
+    pub dup_closed: bool,
 }
 
 /// Things that exist once the metadata is known.
@@ -579,6 +595,10 @@ pub(crate) struct Torrent {
     pub download_allowed: bool,
     /// A write failed (disk full / read-only / denied): no more requests until the session restarts us.
     pub disk_blocked: bool,
+    /// Peers (by peer id) one of whose connections we closed as a duplicate while another stayed: the addresses to
+    /// dial if the one that stayed ends before the instant, or (`true`) none, because a connection to the peer was
+    /// closed for cause (`events::after_duplicate`). Bounded by `MAX_DUP_LOST` (events.rs).
+    pub dup_lost: HashMap<[u8; 20], (Vec<SocketAddr>, Instant, bool)>,
     pub downloading: bool,
     pub finished_reported: bool,
     pub tier: Tier,
@@ -697,6 +717,7 @@ impl Torrent {
             banned: Banned::default(),
             download_allowed: init.download_allowed,
             disk_blocked: false,
+            dup_lost: HashMap::new(),
             downloading: false,
             finished_reported: false,
             tier: init.tier,
@@ -1023,6 +1044,48 @@ mod pool_tests {
     /// trackers and PEX hand out `a.b.c.d`. Kept in both forms, the pool held one address twice: the
     /// in-use check missed a connected peer (dialled again, a duplicate one side closes) and a seed marked
     /// in one form was dialled in the other while upload-only.
+    /// A redial after a duplicate close (`events::after_duplicate`) puts an address first, but one whose wait after
+    /// a failure has not passed yet keeps it. The failure: the redial cleared the strikes, so a peer that kept
+    /// failing was dialled again at once whenever a connection to it ended near a duplicate.
+    #[test]
+    fn a_redial_keeps_the_wait_of_an_address_that_failed_before() {
+        let failed: SocketAddr = "203.0.113.5:6881".parse().unwrap();
+        let fine: SocketAddr = "203.0.113.6:6881".parse().unwrap();
+        let (none, no_ips) = (HashSet::new(), HashSet::new());
+        let now = Instant::now();
+        let mut pool = PeerPool::new();
+        pool.add(failed);
+        pool.add(fine);
+        assert_eq!(pool.next(now, &none, &no_ips, false), Some(failed));
+        pool.retry_later(failed, std::time::Duration::from_secs(60), now);
+        assert_eq!(pool.next(now, &none, &no_ips, false), Some(fine));
+        pool.redial(failed);
+        assert_eq!(pool.next(now, &none, &no_ips, false), None, "the failed address skipped its wait");
+        pool.redial(fine);
+        assert_eq!(pool.next(now, &none, &no_ips, false), Some(fine), "a redial without strikes is dialled at once");
+    }
+
+    /// A redial puts an address first even when it failed once long ago: strikes are not cleared by a connection
+    /// that worked, so most addresses that ever reached us carry one. The failure: any strike sent the redial to
+    /// the back of the queue, behind up to 512 others, and the peer was in practice not dialled again.
+    #[test]
+    fn a_redial_of_an_address_whose_old_wait_has_passed_is_dialled_first() {
+        let old: SocketAddr = "203.0.113.5:6881".parse().unwrap();
+        let (none, no_ips) = (HashSet::new(), HashSet::new());
+        let now = Instant::now();
+        let mut pool = PeerPool::new();
+        pool.add(old);
+        assert_eq!(pool.next(now, &none, &no_ips, false), Some(old));
+        for n in 1..=3u8 {
+            pool.add(SocketAddr::from(([203, 0, 113, 10 + n], 6881)));
+        }
+        // Back in the queue behind the others, with a wait that has passed by `later`.
+        pool.retry_later(old, std::time::Duration::from_secs(1), now);
+        pool.redial(old);
+        let later = now + std::time::Duration::from_secs(5);
+        assert_eq!(pool.next(later, &none, &no_ips, false), Some(old), "the redial waited behind other addresses");
+    }
+
     #[test]
     fn an_ipv4_mapped_address_is_the_same_candidate_as_its_ipv4_form() {
         let mapped: SocketAddr = "[::ffff:203.0.113.5]:6881".parse().unwrap();

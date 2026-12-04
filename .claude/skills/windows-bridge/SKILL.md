@@ -54,7 +54,7 @@ A bug the PC finds costs a round trip; the Mac catches what it can first (AGENTS
 
 - each new or changed core call a host uses has a test that acts like the host and asserts the promise it relies
   on (timing, progress, giving up), with what each system does with it written in the doc comment;
-- the worker's `tools/check.sh --base master` passed (the full local check; it includes the Windows compile check);
+- the worker's `tools/check.sh --base master` passed (the full local check; it includes the Windows compile and lint);
 - a reviewer agent that builds nothing has read the diff against those promises and the platform differences.
 
 GitHub CI is the last check, not where bugs are found (AGENTS.md, the user's rule of 2026-11-04).

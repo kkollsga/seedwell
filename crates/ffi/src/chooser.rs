@@ -382,6 +382,9 @@ struct Filter {
     on: Vec<u32>,
     /// Folders the user closed while this filter is on; clearing the filter brings the folds back as they were.
     closed: HashSet<usize>,
+    /// The paths the keystroke that made this filter looked in (tests: a narrowing one looks only at the last matches).
+    #[cfg(test)]
+    searched: usize,
 }
 
 impl Filter {
@@ -893,12 +896,21 @@ impl State {
                 self.folded = self.file_nodes.iter().map(|&n| search_fold(self.below_start(n))).collect();
             }
             let narrowing = self.filter.active() && needle.contains(self.filter.needle.as_str());
+            #[cfg(test)]
+            let searched = if narrowing { self.filter.matched.len() } else { self.folded.len() };
             let matched: Vec<usize> = if narrowing {
                 self.filter.matched.iter().copied().filter(|&k| self.folded[k].contains(&needle)).collect()
             } else {
                 (0..self.folded.len()).filter(|&k| self.folded[k].contains(&needle)).collect()
             };
-            self.filter = Filter { text: text.into(), needle, matched, ..Filter::default() };
+            self.filter = Filter {
+                text: text.into(),
+                needle,
+                matched,
+                #[cfg(test)]
+                searched,
+                ..Filter::default()
+            };
             self.count_matches();
         }
         self.relayout();

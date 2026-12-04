@@ -676,9 +676,10 @@ fn archive(n: u32) -> ChoiceInfo {
 
 /// What a host's look costs on 200 000 files is the rows it asks for, never the torrent's size: the page without rows
 /// and a window of 40 rows answer within the 50 ms a keystroke or a scroll may take (with room for a debug build at
-/// low priority), and so do a fold, a tick on a folder and a filter keystroke that narrows the last one. Fails when a
-/// look builds every row again (the old view did, on each tick of the notifier) or a narrowing keystroke searches
-/// every path.
+/// low priority), and so do a fold, a tick on a folder and clearing the filter. Fails when a look builds every row
+/// again (the old view did, on each tick of the notifier) or a filter keystroke that narrows the last one searches
+/// every path. That keystroke is checked by the paths it looks in, not by a clock: it still lays out the tree, and
+/// under a full check's load it took 363 ms once although it looked only among the last matches.
 #[test]
 fn a_look_at_200000_files_costs_the_rows_asked_for() {
     const BOUND: Duration = Duration::from_millis(250);
@@ -699,7 +700,10 @@ fn a_look_at_200000_files_costs_the_rows_asked_for() {
     timed("a folder of 100 files ticked", &|| c.toggle(folder.id.clone()));
     assert_eq!(c.page(false, 0, 0).checked_count, 199_900);
     c.set_filter("page-1".into()); // the first keystroke reads every path once
-    timed("a narrowing keystroke", &|| c.set_filter("page-12".into()));
+    let first = c.lock().filter.matched.len();
+    assert!(first < 100_000, "{first} paths hold page-1");
+    c.set_filter("page-12".into());
+    assert_eq!(c.lock().filter.searched, first, "a narrowing keystroke looked beyond the last matches");
     let v = c.page(false, 0, 40);
     assert_eq!(v.rows.len(), 40);
     assert!(v.row_count > 1000, "{}", v.row_count);
@@ -729,13 +733,16 @@ fn an_episode_with_subtitles_is_counted_and_described_by_its_video() {
 /// thread's look answers within `UI_WAIT` while the engine plans, and the window's load then waits for that read
 /// instead of making a second chooser (two builds of a 200 000-file tree, and the one thrown away freed on the UI
 /// thread, froze the notifier for a third of a second).
+/// The engine's read takes 2 s here, and the look must answer within half of that. A look that waits for the read
+/// fails that bound. A test thread that a busy machine delays for a moment does not: with a 300 ms read and a 250 ms
+/// bound, the test failed once in a full check's utility-priority pass, when the look answered in 483 ms.
 #[test]
 fn a_load_under_way_is_waited_for_and_not_made_twice() {
     let (store, fake) = choices();
-    *fake.load_delay.lock().unwrap() = Some(Duration::from_millis(300));
+    *fake.load_delay.lock().unwrap() = Some(Duration::from_secs(2));
     let t = Instant::now();
     assert!(store.chooser("t1".into(), false).is_none(), "not read yet");
-    assert!(t.elapsed() < Duration::from_millis(250), "the look answered in {:?}", t.elapsed());
+    assert!(t.elapsed() < Duration::from_secs(1), "the look answered in {:?}", t.elapsed());
     let other = store.clone();
     let window = std::thread::spawn(move || other.load_now("t1", false).ok());
     let c = window.join().unwrap().expect("loaded");

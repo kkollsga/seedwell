@@ -26,6 +26,10 @@ const BLOCK: u32 = 16 * 1024;
 struct Leech {
     /// `interested` sent until the first `unchoke`.
     unchoke_after: Duration,
+    /// When the first `unchoke` came.
+    unchoked_at: Instant,
+    /// When the last byte came (or the leecher dropped).
+    ended_at: Instant,
     /// First request until the last byte.
     transfer: Duration,
     bytes: u64,
@@ -50,7 +54,8 @@ async fn read_msg(s: &mut TcpStream, buf: &mut Vec<u8>) -> std::io::Result<Optio
 }
 
 /// Connect, handshake (Fast + extension protocol, like Transmission), wait `quiet`, say
-/// `interested`, wait for the unchoke, then download the whole torrent with a deep pipeline.
+/// `interested`, wait for the unchoke, then download the whole torrent with a deep pipeline, as a real client does
+/// (a choke midway pauses it, the next unchoke or a reject asks again for what was dropped).
 /// With `abort_after`, drop the socket after that many bytes instead (a leecher that crashes).
 async fn leech(addr: std::net::SocketAddr, t: &TestTorrent, peer_tag: u8, quiet: Duration, abort_after: Option<u64>) -> Leech {
     let mut s = TcpStream::connect(addr).await.unwrap();
@@ -116,46 +121,93 @@ async fn leech(addr: std::net::SocketAddr, t: &TestTorrent, peer_tag: u8, quiet:
             b += l;
         }
     }
+    // Like a real client: a choke stops our requests until the next unchoke, which asks again for every block still
+    // out (the seeder may have dropped them); a reject (Fast) asks again for that block. The seeder may choke a peer in
+    // the middle of its download: while seeding, the regular slots go to the peers it uploads to fastest at each
+    // rechoke, and under load the rates jump (a leecher that ignored the choke stalled "at block 2408 of 3072").
+    let index: std::collections::HashMap<(u32, u32), usize> = blocks.iter().enumerate().map(|(i, &(p, b, _))| ((p, b), i)).collect();
     let started = Instant::now();
-    let (mut sent, mut got, mut bytes) = (0usize, 0usize, 0u64);
+    let (mut got, mut bytes, mut out_now) = (0usize, 0u64, 0usize);
+    let (mut done, mut asked_for) = (vec![false; blocks.len()], vec![false; blocks.len()]);
+    let mut to_ask: std::collections::VecDeque<usize> = (0..blocks.len()).collect();
+    let mut choked = false;
     const WINDOW: usize = 200;
     let mut out = Vec::new();
     while got < blocks.len() {
         out.clear();
-        while sent < blocks.len() && sent - got < WINDOW {
-            let (p, b, l) = blocks[sent];
+        while !choked && out_now < WINDOW {
+            let Some(i) = to_ask.pop_front() else { break };
+            if done[i] || asked_for[i] {
+                continue;
+            }
+            let (p, b, l) = blocks[i];
             out.extend(13u32.to_be_bytes());
             out.push(6);
             out.extend(p.to_be_bytes());
             out.extend(b.to_be_bytes());
             out.extend(l.to_be_bytes());
-            sent += 1;
+            asked_for[i] = true;
+            out_now += 1;
         }
         if !out.is_empty() {
             s.write_all(&out).await.unwrap();
         }
-        let msg = tokio::time::timeout(Duration::from_secs(20), read_msg(&mut s, &mut buf))
+        // While choked, the slot comes back once another leecher finishes or at a rechoke.
+        let wait = Duration::from_secs(if choked { 60 } else { 20 });
+        let msg = tokio::time::timeout(wait, read_msg(&mut s, &mut buf))
             .await
-            .unwrap_or_else(|_| panic!("stalled at block {got} of {}", blocks.len()))
+            .unwrap_or_else(|_| panic!("stalled at block {got} of {} (choked: {choked})", blocks.len()))
             .unwrap();
         let Some((id, n)) = msg else { continue };
-        if id != 7 {
-            continue; // have, extended handshake, ...
-        }
-        let p = u32::from_be_bytes(buf[1..5].try_into().unwrap());
-        let b = u32::from_be_bytes(buf[5..9].try_into().unwrap());
-        let data = &buf[9..n];
-        let (ep, eb, el) = blocks[got];
-        assert_eq!((p, b, data.len() as u32), (ep, eb, el), "blocks must come back in request order");
-        let at = (u64::from(p) * piece_len + u64::from(b)) as usize;
-        assert!(data == &stream[at..at + data.len()], "block {p}/{b} differs");
-        bytes += data.len() as u64;
-        got += 1;
-        if abort_after.is_some_and(|a| bytes >= a) {
-            break; // drop: RST/FIN without a word
+        let block_of = |buf: &[u8]| {
+            let p = u32::from_be_bytes(buf[1..5].try_into().unwrap());
+            let b = u32::from_be_bytes(buf[5..9].try_into().unwrap());
+            (p, b, *index.get(&(p, b)).unwrap_or_else(|| panic!("block {p}/{b} was never asked for")))
+        };
+        match id {
+            0 => choked = true,
+            1 if choked => {
+                choked = false;
+                for i in 0..blocks.len() {
+                    if asked_for[i] && !done[i] {
+                        asked_for[i] = false;
+                        to_ask.push_front(i);
+                    }
+                }
+                out_now = 0;
+            }
+            // Reject (Fast): ask again for it.
+            16 => {
+                let (_, _, i) = block_of(&buf);
+                if asked_for[i] && !done[i] {
+                    asked_for[i] = false;
+                    out_now -= 1;
+                    to_ask.push_front(i);
+                }
+            }
+            7 => {
+                let (p, b, i) = block_of(&buf);
+                let data = &buf[9..n];
+                assert_eq!(data.len() as u32, blocks[i].2, "block {p}/{b} has the wrong length");
+                let at = (u64::from(p) * piece_len + u64::from(b)) as usize;
+                assert!(data == &stream[at..at + data.len()], "block {p}/{b} differs");
+                if done[i] {
+                    continue; // asked for twice around a choke
+                }
+                done[i] = true;
+                if asked_for[i] {
+                    out_now -= 1;
+                }
+                got += 1;
+                bytes += data.len() as u64;
+                if abort_after.is_some_and(|a| bytes >= a) {
+                    break; // drop: RST/FIN without a word
+                }
+            }
+            _ => {} // have, extended handshake, ...
         }
     }
-    Leech { unchoke_after, transfer: started.elapsed(), bytes }
+    Leech { unchoke_after, unchoked_at: asked + unchoke_after, ended_at: Instant::now(), transfer: started.elapsed(), bytes }
 }
 
 /// Two leecher processes in a row from one IP: both are unchoked within a second although the
@@ -689,6 +741,271 @@ async fn a_peer_back_after_losing_its_connection_replaces_the_stale_one() {
     assert!(closed.is_ok(), "the stale connection stayed");
 }
 
+/// Both ends dial each other at once (a seed redials a leecher whose download just restarted, as the
+/// leecher dials the seed): of the two connections, the one the greater peer id dialled stays, at both
+/// ends. The failure: each end kept the connection it saw first and closed the other; when the two ends
+/// saw them in opposite order each closed the one the other kept, no connection was left and neither end
+/// dialled again, so a download restarted after a refused write sat at zero for good (about one run in
+/// 20 of `recover::a_refused_write_waits_and_retries_by_itself` under load).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn when_both_ends_dial_at_once_the_greater_peer_ids_connection_stays() {
+    crossed_dials("127.0.0.1:0".parse().unwrap()).await;
+}
+
+/// Both ends dial at once over different addresses of the same machine (IPv4 one way, IPv6 the other, as on a
+/// dual-stack home network, or a LAN address one way and the public one through the router the other): the
+/// greater peer id's connection still stays at both ends. The failure: the rule was kept to a new connection from
+/// the same address as the one we had, so here each end kept the connection it saw first, each closed the one the
+/// other kept, and both redialled at once, to cross the same way again. Skipped where the machine has no IPv6
+/// loopback.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dials_at_once_over_ipv4_and_ipv6_keep_the_greater_peer_ids_connection() {
+    let probe = "[::1]:0".parse().unwrap();
+    if std::net::TcpListener::bind(probe).is_err() {
+        eprintln!("skipped: no IPv6 loopback");
+        return;
+    }
+    crossed_dials(probe).await;
+}
+
+/// The seed is dialled at its IPv4 address and dials back to `listen`, with the same peer id answering both.
+async fn crossed_dials(listen: std::net::SocketAddr) {
+    let seeder = node(|_| {}).await;
+    let t = standard_torrent(300_000, None, false, 74);
+    t.write_to(seeder.dir.path());
+    seeder.h.add_torrent_file(t.bytes.clone(), AddOptions::default()).await.unwrap();
+    wait_done(&seeder, &t.id, 30).await;
+    let ours = seeder.h.peer_id();
+    fn handshake(ih: [u8; 20], id: [u8; 20]) -> Vec<u8> {
+        let mut hs = vec![19u8];
+        hs.extend(b"BitTorrent protocol");
+        hs.extend([0u8; 8]);
+        hs.extend(ih);
+        hs.extend(id);
+        hs
+    }
+    /// The socket is still served: `interested` is answered with an unchoke.
+    async fn served(s: &mut TcpStream) -> bool {
+        if s.write_all(&[0, 0, 0, 1, 2]).await.is_err() {
+            return false;
+        }
+        let mut buf = Vec::new();
+        let unchoked = async {
+            loop {
+                match read_msg(s, &mut buf).await {
+                    Ok(Some((1, _))) => return true,
+                    Ok(_) => {}
+                    Err(_) => return false,
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), unchoked).await.unwrap_or(false)
+    }
+    /// Closed by the seed within 10 s.
+    async fn closed(s: &mut TcpStream) -> bool {
+        let mut buf = Vec::new();
+        let gone = async {
+            while read_msg(s, &mut buf).await.is_ok() {}
+        };
+        tokio::time::timeout(Duration::from_secs(10), gone).await.is_ok()
+    }
+    // A peer id below the seed's, then one above it.
+    assert!([b'!'; 20] < ours && [0xFE; 20] > ours, "the two ids are on both sides of the seed's");
+    for id in [[b'!'; 20], [0xFE; 20]] {
+        // Our dial reaches the seed and stays open, quiet.
+        let mut dialled = TcpStream::connect(seeder.addr()).await.unwrap();
+        dialled.write_all(&handshake(t.id, id)).await.unwrap();
+        let mut theirs = [0u8; 68];
+        dialled.read_exact(&mut theirs).await.unwrap();
+        // The seed dials us too, with the same peer id answering.
+        let l = tokio::net::TcpListener::bind(listen).await.unwrap();
+        seeder.h.add_peers(t.id, vec![l.local_addr().unwrap()]);
+        let (mut accepted, _) = tokio::time::timeout(Duration::from_secs(10), l.accept()).await.expect("the seed never dialled").unwrap();
+        accepted.read_exact(&mut theirs).await.unwrap();
+        accepted.write_all(&handshake(t.id, id)).await.unwrap();
+        if id > ours {
+            assert!(closed(&mut accepted).await, "the seed kept its own dial although our id is greater");
+            assert!(served(&mut dialled).await, "the connection we dialled (greater id) was not kept");
+        } else {
+            assert!(closed(&mut dialled).await, "the seed kept our dial although its id is greater");
+            assert!(served(&mut accepted).await, "the connection the seed dialled (greater id) was not kept");
+        }
+    }
+}
+
+/// Both ends dial at once and the peer follows another rule for which connection stays (Seedwell 0.1.24 and
+/// earlier keep the one they saw first): it closes the connection we kept while we close the other, and no
+/// connection is left. The download dials the peer again within a few seconds, whichever of the two we kept.
+/// The failure: neither end dialled again (the duplicate we closed was not requeued, and the one we kept
+/// carried a strike for a minute, or was the peer's dial), so the download never got its peer back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_download_redials_a_peer_that_closed_the_connection_we_kept() {
+    fn handshake(ih: [u8; 20], id: [u8; 20]) -> Vec<u8> {
+        let mut hs = vec![19u8];
+        hs.extend(b"BitTorrent protocol");
+        hs.extend([0u8; 8]);
+        hs.extend(ih);
+        hs.extend(id);
+        hs
+    }
+    let t = standard_torrent(300_000, None, false, 75);
+    // A peer id below the download's (it keeps its own dial), then one above it (it keeps the peer's).
+    for id in [[b'!'; 20], [0xFE; 20]] {
+        let leech = node(|_| {}).await;
+        let ours = leech.h.peer_id();
+        assert!([b'!'; 20] < ours && [0xFE; 20] > ours, "the two ids are on both sides of the download's");
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let opts = AddOptions { peers: vec![l.local_addr().unwrap()], ..AddOptions::default() };
+        leech.h.add_torrent_file(t.bytes.clone(), opts).await.unwrap();
+        // Its dial reaches the peer, which answers only once its own dial to the download has connected.
+        let (mut theirs, _) = tokio::time::timeout(Duration::from_secs(10), l.accept()).await.expect("never dialled").unwrap();
+        let mut hs = [0u8; 68];
+        theirs.read_exact(&mut hs).await.unwrap();
+        let mut mine = TcpStream::connect(leech.addr()).await.unwrap();
+        mine.write_all(&handshake(t.id, id)).await.unwrap();
+        mine.read_exact(&mut hs).await.unwrap();
+        theirs.write_all(&handshake(t.id, id)).await.unwrap();
+        // The download closes one as a duplicate; the peer, on the other rule, then closes the other one.
+        let (mut kept, mut dropped) = if id > ours { (mine, theirs) } else { (theirs, mine) };
+        let mut buf = Vec::new();
+        let closed = tokio::time::timeout(Duration::from_secs(10), async {
+            while read_msg(&mut dropped, &mut buf).await.is_ok() {}
+        })
+        .await;
+        assert!(closed.is_ok(), "the download kept both connections");
+        kept.shutdown().await.unwrap();
+        drop(kept);
+        // No connection is left: the download dials the peer again.
+        let (mut again, _) = tokio::time::timeout(Duration::from_secs(5), l.accept())
+            .await
+            .expect("the download did not dial the peer again")
+            .unwrap();
+        again.read_exact(&mut hs).await.expect("no handshake on the new connection");
+        assert_eq!(hs[28..48], t.id, "the new connection is for the download");
+    }
+}
+
+/// The same as above, where the connection the download kept is its own dial and the peer's extended handshake
+/// named another listen port (its local port, behind a NAT that maps another one): the download dials again the
+/// address it reached the peer at. The failure: only the named port was dialled again, which does not answer,
+/// and the address that works waited a minute for the strike of its close.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_download_redials_the_address_it_reached_a_peer_at() {
+    fn handshake(ih: [u8; 20], id: [u8; 20]) -> Vec<u8> {
+        let mut hs = vec![19u8];
+        hs.extend(b"BitTorrent protocol");
+        hs.extend([0, 0, 0, 0, 0, 0x10, 0, 0]); // the extension protocol
+        hs.extend(ih);
+        hs.extend(id);
+        hs
+    }
+    let t = standard_torrent(300_000, None, false, 76);
+    let leech = node(|_| {}).await;
+    let id = [b'!'; 20];
+    assert!(id < leech.h.peer_id(), "the download's id is the greater: it keeps its own dial");
+    let unreachable = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port();
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let opts = AddOptions { peers: vec![l.local_addr().unwrap()], ..AddOptions::default() };
+    leech.h.add_torrent_file(t.bytes.clone(), opts).await.unwrap();
+    let (mut theirs, _) = tokio::time::timeout(Duration::from_secs(10), l.accept()).await.expect("never dialled").unwrap();
+    let mut hs = [0u8; 68];
+    theirs.read_exact(&mut hs).await.unwrap();
+    let mut mine = TcpStream::connect(leech.addr()).await.unwrap();
+    mine.write_all(&handshake(t.id, id)).await.unwrap();
+    mine.read_exact(&mut hs).await.unwrap();
+    theirs.write_all(&handshake(t.id, id)).await.unwrap();
+    // On the connection the download keeps, the peer names a listen port that does not answer.
+    let ext = format!("d1:mde1:pi{unreachable}ee");
+    let mut msg = ((ext.len() + 2) as u32).to_be_bytes().to_vec();
+    msg.extend([20, 0]);
+    msg.extend(ext.as_bytes());
+    theirs.write_all(&msg).await.unwrap();
+    // The download closes the peer's dial as a duplicate; the peer, on the other rule, closes the download's.
+    let mut buf = Vec::new();
+    let closed = tokio::time::timeout(Duration::from_secs(10), async {
+        while read_msg(&mut mine, &mut buf).await.is_ok() {}
+    })
+    .await;
+    assert!(closed.is_ok(), "the download kept both connections");
+    theirs.shutdown().await.unwrap();
+    drop(theirs);
+    let (mut again, _) = tokio::time::timeout(Duration::from_secs(5), l.accept())
+        .await
+        .expect("the download did not dial again the address it had reached the peer at")
+        .unwrap();
+    again.read_exact(&mut hs).await.expect("no handshake on the new connection");
+}
+
+/// A crossed dial that comes while a connection to the same peer is already carrying data (the peer dialled
+/// an address of ours it did not know we were using: IPv4 and IPv6, a NAT-mapped port and the local one) does
+/// not cut that connection, even from the greater peer id: the working connection stays and the new one goes.
+/// The failure: the greater-id rule for dials at once applied to any crossed pair, so both ends switched to the
+/// new connection and the transfer was cut, again at each such dial.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_crossed_dial_does_not_cut_a_connection_that_carries_data() {
+    fn handshake(ih: [u8; 20], id: [u8; 20]) -> Vec<u8> {
+        let mut hs = vec![19u8];
+        hs.extend(b"BitTorrent protocol");
+        hs.extend([0u8; 8]);
+        hs.extend(ih);
+        hs.extend(id);
+        hs
+    }
+    /// Ask for the first block and wait for it.
+    async fn block(s: &mut TcpStream) -> bool {
+        let mut req = vec![0, 0, 0, 13, 6];
+        req.extend(0u32.to_be_bytes());
+        req.extend(0u32.to_be_bytes());
+        req.extend(16384u32.to_be_bytes());
+        if s.write_all(&req).await.is_err() {
+            return false;
+        }
+        let mut buf = Vec::new();
+        let got = async {
+            loop {
+                match read_msg(s, &mut buf).await {
+                    Ok(Some((7, _))) => return true,
+                    Ok(_) => {}
+                    Err(_) => return false,
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), got).await.unwrap_or(false)
+    }
+    let seeder = node(|_| {}).await;
+    let t = standard_torrent(300_000, None, false, 77);
+    t.write_to(seeder.dir.path());
+    seeder.h.add_torrent_file(t.bytes.clone(), AddOptions::default()).await.unwrap();
+    wait_done(&seeder, &t.id, 30).await;
+    let id = [0xFE; 20];
+    assert!(id > seeder.h.peer_id(), "the peer's id is the greater");
+    // The seed dials the peer; the peer asks for data on that connection and gets it.
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    seeder.h.add_peers(t.id, vec![l.local_addr().unwrap()]);
+    let (mut working, _) = tokio::time::timeout(Duration::from_secs(10), l.accept()).await.expect("the seed never dialled").unwrap();
+    let mut hs = [0u8; 68];
+    working.read_exact(&mut hs).await.unwrap();
+    working.write_all(&handshake(t.id, id)).await.unwrap();
+    working.write_all(&[0, 0, 0, 1, 2]).await.unwrap(); // interested
+    let mut buf = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !matches!(read_msg(&mut working, &mut buf).await.expect("hung up"), Some((1, _))) {}
+    })
+    .await
+    .expect("not unchoked");
+    assert!(block(&mut working).await, "no data on the first connection");
+    // Then the peer dials the seed too.
+    let mut late = TcpStream::connect(seeder.addr()).await.unwrap();
+    late.write_all(&handshake(t.id, id)).await.unwrap();
+    late.read_exact(&mut hs).await.unwrap();
+    let closed = tokio::time::timeout(Duration::from_secs(10), async {
+        while read_msg(&mut late, &mut buf).await.is_ok() {}
+    })
+    .await;
+    assert!(closed.is_ok(), "the seed kept the late dial");
+    assert!(block(&mut working).await, "the working connection was cut");
+}
+
 /// More interested leechers than upload slots: when the leechers that hold the slots finish, the one
 /// left choked gets a freed slot within about a second, not at the next 10 s rechoke. The slot
 /// allocator gives each of several competing torrents `total / torrents` slots, fewer than its
@@ -730,9 +1047,14 @@ async fn a_leecher_left_choked_gets_the_slot_a_finished_leecher_frees() {
         leech(addr, &t2, b'C', ms(4540), None)
     );
     for (n, l) in [("A1", &a1), ("B1", &b1), ("C1", &c1), ("A2", &a2), ("B2", &b2), ("C2", &c2)] {
-        eprintln!("{n}: unchoke after {:?}", l.unchoke_after);
+        eprintln!("{n}: unchoke after {:?}, done after {:?}", l.unchoke_after, l.ended_at - l.unchoked_at);
     }
-    for l in [&c1, &c2] {
-        assert!(l.unchoke_after < Duration::from_secs(2), "the third leecher waited {:?} for a slot", l.unchoke_after);
+    // Counted from the moment a slot was freed (the first of the other two finished), not from `interested`: how long
+    // the others take to download is the machine's speed (under load C waited 2.5 s, all of it A's and B's download).
+    // The failure is waiting for the next rechoke, 4 s here.
+    for (c, a, b) in [(&c1, &a1, &b1), (&c2, &a2, &b2)] {
+        let freed = a.ended_at.min(b.ended_at);
+        let waited = c.unchoked_at.saturating_duration_since(freed);
+        assert!(waited < Duration::from_millis(1500), "the third leecher got the slot {waited:?} after it was freed");
     }
 }

@@ -142,10 +142,11 @@ if [ ${#args[@]} -gt 0 ]; then
   if [ ${#targs[@]} -gt 0 ]; then
     cargo nextest run "${targs[@]}" --locked --status-level fail --final-status-level slow ${extra[@]+"${extra[@]}"}
   fi
-  # A worker's check also compiles the changed crates for Windows: what only the PC or Windows CI would find.
-  if [ $quick -eq 1 ] && rustup target list --installed 2>/dev/null | grep -qx x86_64-pc-windows-gnu; then
-    cargo check "${args[@]}" --all-targets --locked -q --target x86_64-pc-windows-gnu
-    echo "check: compiles for Windows (x86_64-pc-windows-gnu)"
+  # Every check also lints the changed crates for Windows, as CI's "Clippy (Windows)" does: code under cfg(windows)
+  # is neither compiled nor linted by the Mac's own clippy (a Windows-only test's doc list failed that CI job, 0.1.25).
+  if rustup target list --installed 2>/dev/null | grep -qx x86_64-pc-windows-gnu; then
+    cargo clippy "${args[@]}" --all-targets --locked -q --target x86_64-pc-windows-gnu -- -D warnings
+    echo "check: compiles and lints for Windows (x86_64-pc-windows-gnu)"
   fi
 fi
 # The timing tests again at utility priority: macOS then delays the timers of the test threads as it does on GitHub's

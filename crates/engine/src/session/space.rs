@@ -163,9 +163,13 @@ impl Session {
         v.into_iter().map(|t| t.3).collect()
     }
 
-    /// Held without an actor: it waits for room and takes no slot.
+    /// Held without an actor, or with one stopped because it was held at its start: it waits for room and takes no
+    /// slot. That actor counts as gone from the moment its stop begins (`space_after_plan`): a plan before it has gone
+    /// must not give it its slot back, or it comes back without the room and is held "in upload mode" as if it had
+    /// been downloading, its row saying Downloading for good instead of waiting in the queue. Any other actor on its
+    /// way out (a restart for a recheck, a move, a magnet's metadata) keeps its slot and starts again.
     pub(super) fn space_waits(&self, id: &TorrentId) -> bool {
-        self.space_held.contains_key(id) && self.table.get(id).is_some_and(|e| e.live.is_none())
+        self.space_held.contains_key(id) && self.table.get(id).is_some_and(|e| e.live.as_ref().is_none_or(|l| l.stopping && l.held))
     }
 
     /// Before the queue is planned: forget holds of torrents that no longer want to download, and let the held ones
@@ -229,6 +233,9 @@ impl Session {
                     // Never admitted: it waits without an actor, queued, and its slot goes to the next one.
                     if let Some(e) = self.table.get_mut(&id) {
                         e.cold.set(F_QUEUED, true);
+                        if let Some(l) = e.live.as_mut() {
+                            l.held = true;
+                        }
                     }
                     self.bump_state(id);
                     self.reconcile(id);

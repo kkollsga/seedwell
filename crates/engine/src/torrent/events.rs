@@ -16,6 +16,10 @@ use crate::picker::{PickCtx, Received};
 
 /// Most peers we ever ban per torrent.
 const MAX_BANNED: usize = 1024;
+/// How long after a duplicate's close the end of the connection we kept still leads to a redial.
+const DUP_GRACE: Duration = Duration::from_secs(10);
+/// Peers whose duplicate story is open at once (`Torrent::dup_lost`).
+const MAX_DUP_LOST: usize = 64;
 /// Outgoing attempts a seeding torrent keeps in hand between boosts (its first ones, and what the steady
 /// pace saves up while it has nothing to dial).
 pub(super) const SEED_DIAL_RESERVE: u8 = 4;
@@ -154,6 +158,7 @@ impl Torrent {
                 next_pex: now + Duration::from_secs(2),
                 no_refill_until: None,
                 readvertise_owed: false,
+                dup_closed: false,
             },
         );
         self.addrs_in_use.insert(addr);
@@ -217,6 +222,16 @@ impl Torrent {
                 let _ = p.tx.try_send(PeerCmd::Disconnect);
             }
         }
+    }
+
+    /// Close a connection that duplicates another to the same peer; `on_peer_closed` dials the peer again if
+    /// that leaves us with none (a peer on another rule may close the one we kept).
+    fn close_duplicate(&mut self, key: PeerKey, peer_id: [u8; 20]) {
+        if let Some(p) = self.peers.get_mut(&key) {
+            p.dup_closed = true;
+            p.peer_id = peer_id;
+        }
+        self.disconnect(key);
     }
 
     pub(super) fn disconnect(&self, key: PeerKey) {
@@ -313,22 +328,36 @@ impl Torrent {
             self.disconnect(key);
             return;
         }
-        if let Some((&old, q)) = self.peers.iter().find(|(k, q)| **k != key && q.connected && q.peer_id == peer_id) {
+        // A connection already closed as a duplicate is not one to compare with: it is on its way out.
+        if let Some((&old, q)) =
+            self.peers.iter().find(|(k, q)| **k != key && q.connected && !q.dup_closed && q.peer_id == peer_id)
+        {
             // The same client again. From the same host, over a connection of ours that has carried
             // nothing for a while, it is back after losing it (a router forgot the connection, say): the
-            // old one is dead and only our idle timeout would notice, minutes later. Otherwise (both
-            // ends dialled at once, or somebody else with its id) the first connection stays.
+            // old one is dead and only our idle timeout would notice, minutes later.
+            // Both ends dialled at once (one connection ours and the other theirs, the one we have still new
+            // and with no payload): both ends must keep the same one, or each closes the one the other kept.
+            // As libtorrent does, the one the greater peer id dialled stays. The two may come from different
+            // addresses of the same machine (IPv4 and IPv6, a LAN address and the public one), so the address
+            // is not compared; a host that borrows a peer's id can only replace a connection that is new and
+            // has carried nothing. Only while ours is new: a crossed dial that comes later (from an address
+            // of ours the peer did not know it was using) never cuts a connection that is working; ends that
+            // judge "new" differently at the boundary are caught by the redial (`after_duplicate`).
+            // Otherwise (a later dial on the same side, or a crossed one later) the first stays.
             const STALE_AFTER: Duration = Duration::from_secs(10);
-            let new_ip = self.peers.get(&key).map(|p| p.addr.ip());
-            let stale = new_ip == Some(q.addr.ip())
-                && q.up.per_sec == 0.0
-                && q.down.per_sec == 0.0
-                && Instant::now().saturating_duration_since(q.connected_at) >= STALE_AFTER;
-            if !stale {
-                self.disconnect(key);
+            const CROSSED_YOUNG: Duration = Duration::from_secs(5);
+            let (new_ip, new_in) = self.peers.get(&key).map(|p| (p.addr.ip(), p.incoming)).unzip();
+            let same_host = new_ip == Some(q.addr.ip());
+            let age = Instant::now().saturating_duration_since(q.connected_at);
+            let stale = same_host && q.up.per_sec == 0.0 && q.down.per_sec == 0.0 && age >= STALE_AFTER;
+            let payload = q.shared.up.load(Ordering::Relaxed) + q.shared.down.load(Ordering::Relaxed);
+            let crossed = new_in.is_some_and(|i| i != q.incoming) && age < CROSSED_YOUNG && payload == 0;
+            let keep_new = stale || (crossed && new_in == Some(peer_id > self.sh.our_id));
+            if !keep_new {
+                self.close_duplicate(key, peer_id);
                 return;
             }
-            self.disconnect(old);
+            self.close_duplicate(old, peer_id);
         }
         let fast = self.ctx.reserved.both_fast(&reserved);
         let (bytes, all, none) = self.bitfield_bytes();
@@ -902,7 +931,19 @@ impl Torrent {
         // Meta requests this peer owed us go back to the pool.
         self.meta_peer_gone(key);
         let now = Instant::now();
+        // A connection we closed as a duplicate, or one the other end closed: the peer may be left with none.
+        let taken = if !(p.connected || p.dup_closed) {
+            Vec::new()
+        } else if p.dup_closed || matches!(why, Close::Eof | Close::Io(_)) {
+            self.after_duplicate(&p, now)
+        } else {
+            // Closed for cause (a ban, bad data, a snub, a choke-out): never dialled again for a duplicate.
+            self.no_redial(p.peer_id, now);
+            Vec::new()
+        };
         match why {
+            // Dialled again at once by `after_duplicate`: no strike for this close.
+            _ if taken.contains(&p.addr) => {}
             Close::Storage(_) | Close::Local => {}
             // The tracker handed us our own address: never dial it again.
             Close::Handshake("connected to ourselves") if !p.incoming => self.pool.forget(&p.addr),
@@ -921,6 +962,75 @@ impl Torrent {
         self.publish_peer_counts();
         self.refill_all();
         self.connect_more(now);
+    }
+
+    /// Both ends dialled at once and we closed one of the two connections as a duplicate (`on_connected`). A
+    /// peer on another rule (Seedwell 0.1.24 and earlier keep the connection they saw first) may close the one
+    /// we kept, and then neither end has a connection, and neither dials again: a duplicate's address is not
+    /// requeued, and the kept one's would carry a strike. So once no connection to that peer is left, the
+    /// addresses both connections used are dialled again at once (`PeerPool::redial`: an address that already
+    /// has strikes keeps its wait), if the duplicate closed last or the kept one ended within `DUP_GRACE` of it.
+    /// Called for a duplicate's close and for a close by the other end; a connection we closed for cause (a ban,
+    /// bad data, a snub) goes to `no_redial` instead, and a banned address is never dialled again. Returns the
+    /// addresses of this connection it took care of (now or later), so that their close gives no strike.
+    fn after_duplicate(&mut self, p: &PeerEntry, now: Instant) -> Vec<SocketAddr> {
+        let id = p.peer_id;
+        let alive = self.peers.values().any(|q| q.peer_id == id && q.connected && !q.dup_closed);
+        let closing_dup = self.peers.values().any(|q| q.peer_id == id && q.dup_closed);
+        let entry = self.dup_lost.get(&id).filter(|e| now < e.1);
+        if entry.is_some_and(|e| e.2) {
+            // A connection to this peer was closed for cause meanwhile.
+            if !alive && !closing_dup {
+                self.dup_lost.remove(&id);
+            }
+            return Vec::new();
+        }
+        // An ordinary close, or one while a connection to the peer stays: nothing to do.
+        if (!p.dup_closed && entry.is_none() && !closing_dup) || (alive && !p.dup_closed) {
+            return Vec::new();
+        }
+        let mut own: Vec<SocketAddr> = p.listen_addr.into_iter().collect();
+        if !p.incoming && !own.contains(&p.addr) {
+            // The address we dialled: the extended handshake may have named another port (its local one,
+            // behind a NAT that maps another), which a redial would not reach.
+            own.push(p.addr);
+        }
+        let mut addrs = match self.dup_lost.remove(&id) {
+            Some((v, until, _)) if now < until => v,
+            _ => Vec::new(),
+        };
+        for a in &own {
+            if !addrs.contains(a) {
+                addrs.push(*a);
+            }
+        }
+        if alive || closing_dup {
+            // The rest is still to come: the kept one ending, or the duplicate's own close.
+            self.keep_dup_lost(id, (addrs, now + DUP_GRACE, false), now);
+        } else {
+            for a in addrs {
+                if !self.is_banned(a) {
+                    self.pool.redial(a);
+                }
+            }
+        }
+        own
+    }
+
+    /// A connection to `id` was closed for cause while a duplicate's story was open: no redial for it.
+    fn no_redial(&mut self, id: [u8; 20], now: Instant) {
+        let open = self.dup_lost.contains_key(&id) || self.peers.values().any(|q| q.peer_id == id && q.dup_closed);
+        if open {
+            self.dup_lost.remove(&id);
+            self.keep_dup_lost(id, (Vec::new(), now + DUP_GRACE, true), now);
+        }
+    }
+
+    fn keep_dup_lost(&mut self, id: [u8; 20], v: (Vec<SocketAddr>, Instant, bool), now: Instant) {
+        self.dup_lost.retain(|_, e| e.1 > now);
+        if self.dup_lost.len() < MAX_DUP_LOST {
+            self.dup_lost.insert(id, v);
+        }
     }
 
     /// An address a peer used goes back to the dialable ones unless another connection still uses it
