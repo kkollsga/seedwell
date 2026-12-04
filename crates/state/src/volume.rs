@@ -167,7 +167,7 @@ mod tests {
     /// A place on a disk that is not there: below `/Volumes` on Unix, a drive letter nothing uses on Windows.
     fn unmounted(rest: &str) -> String {
         #[cfg(windows)]
-        let root = ('D'..='Z').rev().map(|l| format!("{l}:\\")).find(|r| !Path::new(r).exists()).expect("a free drive letter");
+        let root = seedwell_platform::fs::unused_drive_root().expect("a free drive letter").display().to_string();
         #[cfg(not(windows))]
         let root = "/Volumes/definitely-not-mounted-xyz/".to_string();
         format!("{root}{rest}")

@@ -1047,7 +1047,15 @@ fn slow_or_greedy_clients_hold_nothing() {
         std::thread::sleep(Duration::from_millis(50));
     }
     drop(deaf);
-    // Two connections held open: a third is turned away at once.
+    drop(s);
+    // Two connections held open: a third is turned away at once. On a server of its own whose request deadline outlasts
+    // the test: with 300 ms, a machine under load accepted the third after the held two had already timed out, and
+    // the third was served (its own request timing out) instead of turned away.
+    let d = tempfile::tempdir().unwrap();
+    let mut h = Host::new(Fake::new(&d.path().join("cache")), d.path());
+    h.request_wait = Duration::from_secs(60);
+    h.max_connections = 2;
+    let s = Server::start_host(h, d.path(), Arc::new(Told::default())).unwrap();
     let held: Vec<_> = (0..2).map(|_| unix::connect(d.path(), SOCKET_NAME).unwrap()).collect();
     std::thread::sleep(Duration::from_millis(50));
     let mut third = unix::connect(d.path(), SOCKET_NAME).unwrap();

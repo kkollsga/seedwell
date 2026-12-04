@@ -3237,6 +3237,16 @@ $checks.chooser = {
       $lines = (Log $dir | Where-Object { $_ -like '*starting notifier*' }) -join ' | '
       Fail "$why; the row: $row; app.log: $(if ($lines) { $lines } else { '(no notifier lines)' })"
     }
+    # An opened file does not open the tray's flyout (the Mac's add): the flyout stepping in would put the notifier
+    # away and pause the countdown of a torrent just added, without a word (CI 47200411010). For 2 s after the
+    # countdown shows, past the add's answer: the flyout stays closed, the notifier up and its countdown running.
+    $until = [DateTime]::UtcNow.AddSeconds(2)
+    while ([DateTime]::UtcNow -lt $until) {
+      $fly = Qa $dir @('proxy-flyout', 'status')
+      if ($fly -notmatch 'flyout open False') { Fail "adding a torrent opened the flyout: $fly" }
+      $st = Qa $dir @('starting', 'status')
+      if ($st -notmatch 'starting: shown True, items 1 \[.*Countdown \| paused False') { Fail "the countdown was put away or paused after the add: $st" }
+    }
     Qa $dir @('starting', 'shift', 'on') | Out-Null
     $shift = Qa $dir @('starting', 'status')
     if ($shift -notmatch 'cancel caption: Keep') { Fail "Shift does not show Cancel's caption: $shift" }

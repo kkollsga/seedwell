@@ -382,6 +382,7 @@ sealed class StartingWindow : Window
     internal string QaSummary => $"starting: shown {IsShown}, items {page.Blocks.Length} [" + string.Join(" ;; ", page.Blocks.Select(b =>
     {
         var t = $"{b.Title} | {b.Detail} | {b.Line} | {b.State.GetType().Name}";
+        if (b.State is StartingBlockState.Countdown c) t += $" | paused {SeedwellFfiMethods.StartingTick(c.CountdownValue, (ulong)App.Now()).Paused}";
         if (b.Actions.KeepFile is HeldKeepFile keep) t += $" | cancel caption: {(Choosing.ShiftDown ? keep.Caption : "-")}";
         if (b.State is StartingBlockState.Choice && store.Page(b.Id) is ChooserPage p) t += $" | picked {p.SelectedLine}";
         return t;

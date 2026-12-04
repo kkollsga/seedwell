@@ -450,7 +450,9 @@ public partial class App : Application
 
     /// <summary>
     /// Adds opened .torrent files and clicked links (the Mac's application(_:open:)): each through the core, which holds
-    /// it for its countdown or a choice as the settings say; the menu opens to show it.
+    /// it for its countdown or a choice as the settings say. The starting notifier, or the chooser, shows what was added;
+    /// the tray's flyout stays as it is (the Mac's Commands.add): opening it would put the notifier away and pause the
+    /// countdown of the torrent just added (SPEC 8.6).
     /// </summary>
     internal void Add(string[] sources)
     {
@@ -459,13 +461,10 @@ public partial class App : Application
             ui.TryEnqueue(() => Add(sources));
             return;
         }
-        // In order, off the UI thread; the menu shows what was added (nothing added, nothing to show: the alert said why).
+        // In order, off the UI thread; a failure is told in an alert.
         foreach (var source in sources)
         {
-            bool added = true;
-            CoreCalls.InOrder("add", () => Core.AddSource(source),
-                () => { if (added) flyout?.ShowOpen(); },
-                e => { added = false; Alert(SeedwellFfiMethods.AddFailed(e)); });
+            CoreCalls.InOrder("add", () => Core.AddSource(source), failed: e => Alert(SeedwellFfiMethods.AddFailed(e)));
         }
     }
 

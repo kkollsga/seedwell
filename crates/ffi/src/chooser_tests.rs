@@ -115,15 +115,17 @@ pub(crate) fn choices() -> (Arc<Choices>, Arc<Fake>) {
 }
 
 /// The shared chooser of `id` as a host gets it: it looks again until the load (on a thread of its own, waited for
-/// `UI_WAIT` at most per look) is in.
+/// `UI_WAIT` at most per look) is in. By a deadline, not a count of looks: a 200 000-file torrent's load in a debug
+/// build under a full check took longer than 500 looks (7 s), and how fast it loads is not what these tests test.
 pub(crate) fn shared(store: &Choices, id: &str) -> Arc<Chooser> {
-    for _ in 0..500 {
+    let end = Instant::now() + Duration::from_secs(60);
+    while Instant::now() < end {
         if let Some(c) = store.chooser(id.into(), false) {
             return c;
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    panic!("{id} never loaded")
+    panic!("{id} never loaded in 60 s")
 }
 
 fn chooser(info: &ChoiceInfo) -> Arc<Chooser> {

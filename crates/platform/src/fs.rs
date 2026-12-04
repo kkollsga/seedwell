@@ -968,6 +968,25 @@ pub fn is_not_found(e: &io::Error) -> bool {
     matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory)
 }
 
+/// **Tests (Windows):** the root of a drive letter nothing uses (`Z:\` down to `D:\`), for a place on a disk that is
+/// not there. Not one that merely fails `exists()`: a remembered network drive that is disconnected (`net use` lists
+/// it "Disconnected") is in `GetLogicalDrives`' mask and answers an open with its own error (1326, "The user name or
+/// password is incorrect"), not "not found" (two tests failed on a PC with Y: and Z: mapped to a NAS that was off).
+/// So the letter must be outside the mask and have no root directory (`GetDriveTypeW`: `DRIVE_NO_ROOT_DIR`).
+#[cfg(windows)]
+#[doc(hidden)]
+pub fn unused_drive_root() -> Option<std::path::PathBuf> {
+    use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
+    const DRIVE_NO_ROOT_DIR: u32 = 1;
+    let used = unsafe { GetLogicalDrives() };
+    (b'D'..=b'Z').rev().find_map(|l| {
+        let root = format!("{}:\\", l as char);
+        let wide: Vec<u16> = root.encode_utf16().chain([0]).collect();
+        let free = used & (1 << (l - b'A')) == 0 && unsafe { GetDriveTypeW(wide.as_ptr()) } == DRIVE_NO_ROOT_DIR;
+        free.then(|| std::path::PathBuf::from(root))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -1174,12 +1193,19 @@ mod tests {
     /// handle, and it cannot be open beside ours): that is counted, so the gap fails the test even when the writer missed
     /// it. Unix has no such locks. NTFS (the temp folder).
     ///
-    /// A refusal counts only while one of this process's giving-way reads may have been open (one open when the writer
-    /// tried or a moment after its refusal, or one opened meanwhile): another program can hold the file a moment after
-    /// each save (Windows CI refused the writer 4 to 7 times in some 70 opens while not one copy had opened the file:
-    /// every one of its 20 opens met a sharing violation; most likely the virus scanner reading each save), and those are
-    /// not the copy's. The writer pauses a moment between saves, as a program does, so the copies open the file between
-    /// them; the test fails if they never do (nothing would be tested).
+    /// Another program can hold the file a moment after each save (most likely the virus scanner reading it: Windows CI
+    /// refused the writer 4 to 7 times in some 70 opens while not one copy had the file open, and a PC with Defender's
+    /// real-time protection on about half of the time), and its refusals are not the copy's. A refusal counts against
+    /// the copy only when all three hold:
+    /// - one of this process's giving-way reads may have been open (open when the writer tried, or started before its
+    ///   open was refused: a read that opens a moment after a scanner's refusal is not counted);
+    /// - no read gave way meanwhile: a read whose oplock broke let the open through (the system breaks it and waits
+    ///   for the close before it checks the sharing again), so a refusal after that came from another handle (that
+    ///   PC: 20 of 20 reads gave way, and the writer was still refused while the scanner held the file);
+    /// - the same open, made again at once, is refused while a read of ours stays open across it without giving way
+    ///   (waiting for our reads to close first let the scanner finish too, and its refusal was counted as ours).
+    /// The writer pauses a moment between saves, as a program does, so the copies open the file between them; the test
+    /// fails if they never do (nothing would be tested).
     #[cfg(windows)]
     #[test]
     fn a_writer_is_never_refused_while_copying() {
@@ -1189,6 +1215,19 @@ mod tests {
         let (from, to) = (t.path().join("big.bin"), t.path().join("copy"));
         let data = vec![7u8; 16 << 20];
         std::fs::write(&from, &data).unwrap();
+        // The writer's open again at once (it may break a read of ours: that is allowed): "open" when nothing holds the
+        // file now, "ours" when it is refused while a read of ours stayed open across it without giving way (that read
+        // stood in the way, or the system did not ask it to), "other" when it is refused otherwise (another handle).
+        fn probe(f: &Path, share: u32) -> &'static str {
+            let (b, g) = (yielding::test_handles(), yielding::test_gave_way());
+            let refused = std::fs::OpenOptions::new().write(true).share_mode(share).open(f).is_err();
+            let (a, g2) = (yielding::test_handles(), yielding::test_gave_way());
+            match refused {
+                false => "open",
+                true if b.0 > 0 && a.0 > 0 && a.1 == b.1 && g2 == g => "ours",
+                true => "other",
+            }
+        }
         // Sharing everything (std's), and sharing only writing (`Set-Content`'s).
         for share in [7u32, 2] {
             let stop = std::sync::Arc::new(AtomicBool::new(false));
@@ -1196,7 +1235,7 @@ mod tests {
             let writer = std::thread::spawn(move || {
                 let (mut opened, mut ours, mut others) = (0, Vec::new(), Vec::new());
                 while !st.load(Ordering::Relaxed) {
-                    let before = yielding::test_handles();
+                    let (before, started, gave_way) = (yielding::test_handles(), yielding::test_started(), yielding::test_gave_way());
                     match std::fs::OpenOptions::new().write(true).share_mode(share).open(&f) {
                         // The same bytes again: the opens are what is tested.
                         Ok(file) => {
@@ -1204,11 +1243,16 @@ mod tests {
                             write_all_at(&file, &[7u8; 4096], 0).unwrap();
                         }
                         Err(e) => {
-                            // (A moment later: a read that opened just before the refusal is counted by then.)
-                            std::thread::sleep(std::time::Duration::from_millis(1));
-                            let after = yielding::test_handles();
-                            let why = format!("{e} ({:?})", e.raw_os_error());
-                            if before.0 > 0 || after.0 > 0 || after.1 != before.1 { ours.push(why) } else { others.push(why) }
+                            // At once: a read started after the refusal cannot have caused it. A read that gave way to
+                            // this open is counted before its close let the open go on.
+                            let (meanwhile, broke) = (yielding::test_started() != started, yielding::test_gave_way() != gave_way);
+                            let at_start = before.0 > 0;
+                            let again = probe(&f, share);
+                            let why = format!(
+                                "{} (read open at the start {at_start}, started meanwhile {meanwhile}, gave way {broke}, at once again: {again})",
+                                e.raw_os_error().map_or_else(|| e.to_string(), |c| format!("os error {c}")),
+                            );
+                            if (at_start || meanwhile) && !broke && again == "ours" { ours.push(why) } else { others.push(why) }
                         }
                     }
                     std::thread::sleep(std::time::Duration::from_millis(1));
@@ -1237,14 +1281,16 @@ mod tests {
             stop.store(true, Ordering::Relaxed);
             let (opened, ours, others) = writer.join().unwrap();
             assert!(opened > 0);
+            let tagged = |tag: &str| others.iter().filter(|w| w.contains(tag)).count();
             let seen = format!(
-                "share mode {share}: the writer was refused {} times while a copy's read may have been open, first {:?}, and \
-                 {} times while none was (another program), first {:?} ({opened} opens); copies: {reads} reads opened, \
-                 {copied} made, {} busy (first {:?}); reads that held the file without an oplock: {unlocked}",
+                "share mode {share}: the writer was refused {} times by a copy's read, {ours:?}, and {} times by another \
+                 handle (first {:?}; {} after a read gave way, {} open at once again) ({opened} opens); copies: {reads} \
+                 reads opened, {copied} made, {} busy (first {:?}); reads that held the file without an oplock: {unlocked}",
                 ours.len(),
-                ours.first(),
                 others.len(),
                 others.first(),
+                tagged("gave way true"),
+                tagged("again: open"),
                 busy.len(),
                 busy.first(),
             );

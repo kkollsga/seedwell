@@ -306,10 +306,13 @@ fn missing_staged_file_and_unplugged_destination_volume() {
 /// The root of a volume that is not mounted: a made-up one under /Volumes on Unix, a free drive
 /// letter on Windows.
 fn unplugged_volume() -> std::path::PathBuf {
-    if cfg!(windows) {
-        let free = ('D'..='Z').rev().map(|d| std::path::PathBuf::from(format!("{d}:\\"))).find(|p| !p.exists());
-        free.expect("a free drive letter")
-    } else {
+    // Not merely a letter that fails `exists()`: a disconnected network drive does, and answers with its own error.
+    #[cfg(windows)]
+    {
+        seedwell_platform::fs::unused_drive_root().expect("a free drive letter")
+    }
+    #[cfg(not(windows))]
+    {
         std::path::PathBuf::from("/Volumes/__seedwell_unplugged__")
     }
 }

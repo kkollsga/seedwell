@@ -145,10 +145,37 @@ fn handle_closed() {
     HANDLES.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
 }
 
+/// Giving-way reads started so far (counted before the system is asked to open the file), in this process (Windows):
+/// a read started after another open was refused cannot have been what refused it.
+#[cfg(windows)]
+static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(windows)]
+fn read_starting() {
+    STARTED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// **Tests:** giving-way reads started so far, in this process (Windows).
+#[cfg(all(test, windows))]
+pub(super) fn test_started() -> u64 {
+    STARTED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Giving-way reads that gave way so far (their oplock broke; counted just before the handle closes), in this process (Windows): an open
+/// that met one of them was let through by it, so a refusal that open still met came from another handle.
+#[cfg(windows)]
+static GAVE_WAY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// **Tests:** giving-way reads open now and opened so far, in this process (Windows).
 #[cfg(all(test, windows))]
 pub(super) fn test_handles() -> (usize, u64) {
     (HANDLES.0.load(std::sync::atomic::Ordering::SeqCst), HANDLES.1.load(std::sync::atomic::Ordering::SeqCst))
+}
+
+/// **Tests:** giving-way reads that gave way so far, in this process (Windows).
+#[cfg(all(test, windows))]
+pub(super) fn test_gave_way() -> u64 {
+    GAVE_WAY.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 /// **Tests:** how many [`open_yielding`] opens made on this thread held the file without an oplock for a while (Windows;
@@ -258,6 +285,8 @@ mod win {
         // SAFETY: `f` is open; the request completed (its event fired), so this only reads its status.
         let broken = unsafe { GetOverlappedResult(f.as_raw_handle(), shared.request.get(), &mut n, 0) } != 0;
         if broken {
+            // Counted before the close lets the waiting open go on, so a test that sees its refusal sees this too.
+            super::GAVE_WAY.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             drop(file.take());
             super::handle_closed();
         }
@@ -316,6 +345,7 @@ mod win {
                     }
                 })
             };
+            super::read_starting();
             let file = open()?;
             super::handle_opened();
             let h = file.as_raw_handle();

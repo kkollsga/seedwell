@@ -643,11 +643,13 @@ impl Core {
     /// appended last and has no id yet) ("affects 44 torrents"), the first 50 of them by name with what else decides
     /// for them, and how many would change their goal, priority or limit.
     ///
-    /// Promise: cheap enough for a host's UI thread, and the Mac app still calls it off that thread (Windows calls it
-    /// on it). It reads `rules.toml` once and `trackers.toml` once (not once per step: a file that was just written
-    /// is not kept by the settings cache for 2 s, and a disk read is what can stall, 462 ms on a Windows runner that
-    /// had just written them), the library through the bounded read (`UI_WAIT`, the last read when the engine is
-    /// busy), and does one pass over the torrents with each name and term keyed once. It waits for no lock of folder sync.
+    /// Promise: hosts call it off their UI thread (the Mac app through `CoreCalls.run`; Windows' Rules tab moves there
+    /// too): it reads `rules.toml` and `trackers.toml`, and a read of a file just written can wait for the virus
+    /// scanner (462 ms on a Windows runner, 290 ms on a PC under a full test run). It reads each once (not once per
+    /// step: a file that was just written is not kept by the settings cache for 2 s), the library through the bounded
+    /// read (`UI_WAIT`, the last read when the engine is busy), and does one pass over the torrents with each name and
+    /// term keyed once. It waits for no lock of folder sync, so it answers within a moment even while folder sync saves
+    /// or holds its core.
     pub fn rule_preview(&self, doc: RulesDoc, rule_id: String) -> RulePreview {
         let before = self.settings.load_rules_set();
         let after = self.settings.build_rules_on(before.clone(), &doc);

@@ -182,16 +182,6 @@ public sealed partial class FlyoutWindow : Window
         }
     }
 
-    /// <summary>Opens it unless it is open (a torrent was just added).</summary>
-    public void ShowOpen()
-    {
-        if (!IsOpen)
-        {
-            hiddenAt = DateTime.MinValue;
-            Toggle();
-        }
-    }
-
     public void Hide()
     {
         refresh.Stop();
