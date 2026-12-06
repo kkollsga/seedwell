@@ -275,7 +275,7 @@ mod win {
     /// closes now, which lets that open go on; a read under way holds the mutex and finishes first. Failed without a
     /// break (a filter refused the request after it was pending): the handle stays, and reads go on without an oplock,
     /// as `File::open`'s would.
-    unsafe extern "system" fn gave_way(context: *mut c_void, _timed_out: bool) {
+    unsafe extern "system" fn gave_way(context: *mut c_void, _timed_out: u8) {
         // SAFETY: `context` is the `Shared` the wait was registered with; `drop` unregisters the wait (and waits for
         // this callback) before it frees it.
         let shared = unsafe { &*(context as *const Shared) };
