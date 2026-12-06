@@ -1,11 +1,13 @@
 //! `RedbStore` against `MemStore` (the reference semantics), persistence, atomicity, schema and damage
 //! handling, and an ignored scale run. Temp folders only.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::Path;
 use std::time::Instant;
 
 use proptest::prelude::*;
+use redb::{ReadableDatabase, ReadableTable, TableHandle};
 use seedwell_sync::index::{Batch, IndexStore, LocalRecord, MemStore, NeedRecord, Op, PeerState, Stamp, TierMemo};
 use seedwell_sync::global::Need;
 use seedwell_sync::store_redb::{Durability, Migration, OpenOptions, RedbStore, Schema};
@@ -695,4 +697,113 @@ fn on_demand_flags_survive_a_reopen_and_a_dataless_record_serves_nothing() {
     assert_eq!(db.local("held").unwrap().unwrap(), rec("held", 1, false, false));
     assert_eq!(db.local("online").unwrap().unwrap(), rec("online", 2, true, false));
     assert_eq!(db.local("asked").unwrap().unwrap(), rec("asked", 3, true, true));
+}
+
+/// Every table of an index file, with its key and value types as `store_redb.rs` defines them.
+macro_rules! index_tables {
+    ($each:ident) => {
+        $each!("meta", &str, &[u8]);
+        $each!("local", &str, &[u8]);
+        $each!("by_seq", u64, &str);
+        $each!("remote", (&str, u64), &[u8]);
+        $each!("remote_by_device", (u64, &str), ());
+        $each!("peers", u64, &[u8]);
+        $each!("writers", u64, &[u8]);
+        $each!("need", &str, &[u8]);
+        $each!("chunks", (&[u8; 32], &str, u64), ());
+        $each!("shown", u64, &str);
+        $each!("shown_at", &str, u64);
+        $each!("retired", u64, &[u8]);
+        $each!("unavailable", &str, u64);
+    };
+}
+
+/// Every row of every table as the current redb reads it, by table name.
+fn index_rows(path: &Path) -> BTreeMap<&'static str, Vec<String>> {
+    let db = redb::Database::open(path).unwrap();
+    let rtx = db.begin_read().unwrap();
+    let mut out = BTreeMap::new();
+    macro_rules! read {
+        ($name:literal, $k:ty, $v:ty) => {{
+            // A table whose type redb no longer matches fails here (`TableTypeMismatch`).
+            let t = rtx.open_table(redb::TableDefinition::<$k, $v>::new($name)).unwrap_or_else(|e| panic!("{}: {e}", $name));
+            let all: Vec<String> =
+                t.iter().unwrap().map(|r| r.unwrap()).map(|(k, v)| format!("{:?} => {:?}", k.value(), v.value())).collect();
+            out.insert($name, all);
+        }};
+    }
+    index_tables!(read);
+    out
+}
+
+/// Rewrite the closed index file at `path` as redb 4.4 (Seedwell 0.1.25 and earlier) would have written it, row for
+/// row. The rows were encoded by the store itself, so this is what those versions left on disk.
+fn downgrade_to_redb4(path: &Path) {
+    let v4 = path.with_extension("v4");
+    {
+        let src = redb::Database::open(path).unwrap();
+        let rtx = src.begin_read().unwrap();
+        let dst = redb4::Database::create(&v4).unwrap();
+        let w = dst.begin_write().unwrap();
+        let mut copied = BTreeSet::new();
+        macro_rules! copy {
+            ($name:literal, $k:ty, $v:ty) => {{
+                let s = rtx.open_table(redb::TableDefinition::<$k, $v>::new($name)).unwrap();
+                let mut d = w.open_table(redb4::TableDefinition::<$k, $v>::new($name)).unwrap();
+                for row in s.iter().unwrap() {
+                    let (k, v) = row.unwrap();
+                    d.insert(k.value(), v.value()).unwrap();
+                }
+                assert!(!redb4::ReadableTableMetadata::is_empty(&d).unwrap(), "the test leaves a row in `{}`", $name);
+                copied.insert($name.to_string());
+            }};
+        }
+        index_tables!(copy);
+        let all: BTreeSet<String> = rtx.list_tables().unwrap().map(|t| t.name().to_string()).collect();
+        assert_eq!(all, copied, "every table of the index is in `index_tables!`");
+        w.commit().unwrap();
+    }
+    std::fs::rename(&v4, path).unwrap();
+}
+
+/// The failure: after the redb 5 upgrade, an index file written by redb 4 does not open (`TableTypeMismatch` on a
+/// table holding an `Option<&str>`, `Option<String>`, `Option<bool>` or `Option<char>`, at any depth), or opens and
+/// reads a row differently from what was written. No table holds one (the keys are `&str`, `u64` and tuples of
+/// `&str`, `u64` and `&[u8; 32]`; the values are our own encodings in `&[u8]`, and `&str`, `u64` and `()`), and this
+/// keeps it so: a table added later without an entry in `index_tables!` fails here too.
+#[test]
+fn a_redb4_index_opens_and_reads_the_same_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("f.redb");
+    let mut mem = MemStore::new(7);
+    {
+        let mut db = RedbStore::open(&path, 7).unwrap();
+        for acts in sample_batches() {
+            let ops = build(&mem, &acts);
+            mem.apply(ops.clone()).unwrap();
+            db.apply(ops).unwrap();
+        }
+        let feed = vec![
+            Op::Shown("a".into(), 3),
+            Op::Shown("a/c".into(), 4),
+            Op::Retired(5, "a/e".into(), [3; 16]),
+            Op::Unavailable("b".into(), Some(77)),
+            Op::IgnoreApplied("*.tmp".into()),
+            Op::SetHeld(true),
+        ];
+        mem.apply(feed.clone()).unwrap();
+        db.apply(feed).unwrap();
+    }
+    let written = index_rows(&path);
+    downgrade_to_redb4(&path);
+
+    assert_eq!(index_rows(&path), written, "every row reads back as it was written");
+
+    let db = RedbStore::open(&path, 8).unwrap();
+    assert!(!db.report().created && db.report().migrated.is_none(), "opened as it is");
+    assert_same(&mem, &db);
+    assert_eq!(db.shown_since(0, 10).unwrap(), mem.shown_since(0, 10).unwrap(), "shown");
+    assert_eq!(db.retired(0, 10).unwrap(), mem.retired(0, 10).unwrap(), "retired");
+    assert_eq!(db.unavailable().unwrap(), mem.unavailable().unwrap(), "unavailable");
+    assert_eq!((db.ignore_applied().unwrap(), db.held().unwrap()), (Some("*.tmp".to_string()), true));
 }

@@ -446,7 +446,7 @@ impl RedbStore {
     pub fn compact(&mut self) -> io::Result<bool> {
         self.flush_shared()?;
         let db = Arc::get_mut(&mut self.db).ok_or_else(|| io::Error::other("the index is open for reading elsewhere"))?;
-        guard(&self.path, || db.compact().map_err(dbe))
+        guard(&self.path, || db.compact(redb::CompactionMode::Balanced).map_err(dbe))
     }
 
     fn flush_shared(&self) -> io::Result<()> {
@@ -1290,7 +1290,7 @@ impl IndexStore for RedbStore {
             let t = rtx.open_table(NEED).map_err(dbe)?;
             let lower = after.map_or(Bound::Unbounded, Bound::Excluded);
             let mut out = Vec::new();
-            for row in t.range::<&str>((lower, Bound::Unbounded)).map_err(dbe)?.take(limit) {
+            for row in t.range((lower, Bound::Unbounded)).map_err(dbe)?.take(limit) {
                 let (k, v) = row.map_err(dbe)?;
                 let p = k.value();
                 out.push((p.to_string(), dec_need(v.value()).map_err(|e| bad("need", p, e))?));
@@ -1535,7 +1535,7 @@ fn range_keys<'a>(
     limit: usize,
     mut out: Vec<String>,
 ) -> io::Result<Vec<String>> {
-    for row in t.range::<&str>(bounds).map_err(dbe)? {
+    for row in t.range(bounds).map_err(dbe)? {
         if out.len() >= limit {
             break;
         }

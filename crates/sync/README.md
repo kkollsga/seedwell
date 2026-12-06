@@ -128,4 +128,5 @@ tools/sysguard/heavy.sh cargo test --release -p seedwell-sync chunk_bench -- --i
 | `unicode-normalization` | NFC for wire names and keys. The tables are not in `std`, and the Linux daemon cannot use CFString. No default features beyond `std`; pulls only `tinyvec`. |
 
 Dev: `proptest` (properties: chunk stability, streaming, the two-byte step), `tempfile` (temp folders for the
-`StdFs` tests; never the home folder).
+`StdFs` tests; never the home folder), `redb` 4.4 as `redb4` (writes an index file as Seedwell 0.1.25 and earlier
+did, to prove redb 5 reads every table unchanged: `a_redb4_index_opens_and_reads_the_same_rows`).

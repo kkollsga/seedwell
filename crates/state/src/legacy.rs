@@ -1,8 +1,8 @@
 //! Conversion of a `state.redb` written by Seedwell 0.1 (redb 2.6, file format v2).
 //!
 //! redb 3 dropped the v2 file format and changed how variable-width tuple keys (`stats_daily`) are
-//! encoded, so redb 4 refuses such a file with `UpgradeRequired`. [`convert`] reads every table
-//! with redb 2.6 and writes the rows into a new file through redb 4, which re-encodes them. The
+//! encoded, so redb 4 and later refuse such a file with `UpgradeRequired`. [`convert`] reads every table
+//! with redb 2.6 and writes the rows into a new file through the current redb, which re-encodes them. The
 //! original is copied to `backups/` before anything else happens, and the new file replaces it
 //! with an atomic rename, so a crash at any point leaves either the old file or the new one.
 //!
@@ -34,7 +34,7 @@ fn old(e: impl Into<redb2::Error>) -> OpenFail {
     }
 }
 
-/// A redb 4 failure while writing the new file. Never a reason to set the old file aside.
+/// A failure of the current redb while writing the new file. Never a reason to set the old file aside.
 fn new(e: impl Into<redb::Error>) -> OpenFail {
     OpenFail::Fatal(StateError::Legacy(e.into().to_string()))
 }

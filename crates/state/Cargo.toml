@@ -9,7 +9,7 @@ description = "Persistent state for Seedwell: config, rules, tracker profiles, r
 
 [dependencies]
 seedwell-platform = { path = "../platform" }
-redb = "4"
+redb = "5"
 # Reads databases written by Seedwell 0.1 (redb 2 file format) once, to convert them (src/legacy.rs).
 redb2 = { package = "redb", version = "2.6" }
 serde = { version = "1", default-features = false, features = ["derive", "std"] }
@@ -20,4 +20,6 @@ seedwell-tracker = { path = "../tracker", default-features = false }
 seedwell-classify = { path = "../classify" }
 
 [dev-dependencies]
+# Writes databases as Seedwell 0.1.1–0.1.25 did (redb 4.4), to prove redb 5 reads them unchanged (tests/it/redb4.rs).
+redb4 = { package = "redb", version = "=4.4.0" }
 proptest = { version = "1", default-features = false, features = ["std"] }

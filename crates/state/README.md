@@ -385,11 +385,20 @@ Add a migration by appending to `SCHEMA.migrations` (`Migration { from, to, name
 Seedwell 0.1 wrote `state.redb` with redb 2.6 (file format v2). redb 3 dropped that format and re-encoded
 variable-width tuple keys (`stats_daily` is keyed by `(&str, u32)`), so redb 4 refuses the file with
 `UpgradeRequired`. Open then converts it: the file is copied to `backups/state.redb.redb2.<stamp>`, every
-table is read with redb 2.6 and written to `state.redb.convert` with redb 4, and that file is renamed over
+table is read with redb 2.6 and written to `state.redb.convert` with the current redb, and that file is renamed over
 `state.redb`. A crash at any point leaves the old file or the new one, never neither. `OpenReport::converted`
 names the backup. The `meta` table comes across too, so schema migrations then run as usual. A 0.1 file that
 is also damaged is set aside like any damaged file; a conversion that fails otherwise (`StateError::Legacy`)
 leaves the file alone.
+
+### Seedwell 0.1.1–0.1.25 databases (redb 4)
+
+These were written by redb 4.4; redb 5 opens them as they are (same file format). redb 5 changed the
+encoding of `Option<&str>`, `Option<String>`, `Option<bool>` and `Option<char>`, at any depth: a table
+holding one would fail to open (`TableTypeMismatch`) and need `Option<Legacy<T>>` or a copy to a new table.
+No table here holds one (keys are `&str`, `u32`, `[u8; 20]`, `&[u8]`, `(&str, u32)`; values are our own
+codec's bytes, or `&str`). `tests/it/redb4.rs` writes every table with redb 4.4 and checks that each row
+reads back the same; a new table must be added there.
 
 ### Corruption handling
 
@@ -424,12 +433,13 @@ which keeps DST handling with the OS and makes tests deterministic. Weeks start 
 
 | Crate | Why |
 |---|---|
-| `redb` 4.x | the transactional store; pure Rust, copy-on-write, crash safe |
+| `redb` 5.x | the transactional store; pure Rust, copy-on-write, crash safe |
 | `redb` 2.6 (as `redb2`) | reads a Seedwell 0.1 database once to convert it (`src/legacy.rs`); can go once no 0.1 files are left |
 | `serde` (derive) + `toml` | TOML documents; `toml` with `preserve_order` (uses `indexmap`, already in the tree via `toml_edit`) so files keep the struct order |
 | `seedwell-tracker` (no default features) | the `TimingStore` trait only; none of the async transports are built |
 | `seedwell-classify` | the `Category` enum |
 | dev: `proptest` | property tests (same as the other crates) |
+| dev: `redb` 4.4 (as `redb4`) | writes a database as Seedwell 0.1.1–0.1.25 did, to prove redb 5 reads it unchanged (`tests/it/redb4.rs`) |
 
 No `tempfile`, `libc`, `chrono` or logging dependency: temp directories, civil-date maths (Hinnant) and
 SIGKILL (`Child::kill`) use std.

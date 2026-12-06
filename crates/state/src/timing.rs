@@ -11,7 +11,7 @@
 
 use std::sync::Weak;
 
-use redb::ReadableDatabase;
+use redb::{ReadableDatabase, ReadableTable};
 use seedwell_tracker::store::{StoreError, TimingKey, TimingRecord, TimingStore};
 use seedwell_tracker::time::Millis;
 
