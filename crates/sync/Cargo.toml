@@ -11,7 +11,7 @@ description = "Folder sync core: scanner, chunker, index, planner, puller and co
 seedwell-platform = { path = "../platform" }
 # Each dependency is justified in README.md.
 seedwell-sync-proto = { path = "../sync-proto" }
-redb = "4"
+redb = "5"
 sha2 = { version = "0.11", default-features = false }
 unicode-normalization = { version = "0.1", default-features = false, features = ["std"] }
 libc = "0.2"
