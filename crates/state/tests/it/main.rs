@@ -10,4 +10,5 @@ mod docs;
 mod legacy;
 mod perf;
 mod props;
+mod redb4;
 mod store;

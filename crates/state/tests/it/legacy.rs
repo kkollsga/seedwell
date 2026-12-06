@@ -7,7 +7,7 @@ use std::net::SocketAddr;
 use std::path::Path;
 
 use common::{TempDir, id, open};
-use seedwell_state::{Counters, Day, StatsBucket, StatsScope, TorrentRecord};
+use seedwell_state::{Counters, Day, ResumeData, StatsBucket, StatsScope, TorrentRecord};
 use seedwell_tracker::store::{TimingKey, TimingRecord, TimingStore};
 
 /// Rewrite the current-format file at `dir/state.redb` as redb 2.6 would have written it, row for
@@ -72,8 +72,12 @@ fn timing_key(n: u32) -> TimingKey {
 
 const TODAY: Day = Day(20_380);
 
-/// A 0.1 data folder with one of everything the store keeps.
-fn seed(dir: &Path) {
+fn resume_data() -> ResumeData {
+    ResumeData { piece_count: 64, bitfield: vec![0xf0; 8].into_boxed_slice(), partial: vec![], files: vec![], saved_at: 42 }
+}
+
+/// A data folder with one of everything the store keeps: a row in every table.
+pub(crate) fn seed(dir: &Path) {
     let s = open(dir).store;
     let a = s.intern_root("/Volumes/Seed").unwrap();
     let b = s.intern_root("/Users/x/Downloads").unwrap();
@@ -83,6 +87,7 @@ fn seed(dir: &Path) {
     }
     let peers: Vec<SocketAddr> = vec!["10.0.0.1:6881".parse().unwrap(), "[::1]:51413".parse().unwrap()];
     s.put_peers(id(3), &peers).unwrap();
+    s.put_resume(id(2), &resume_data()).unwrap();
     s.put_dht_table(b"dht-blob").unwrap();
     for (scope, day, up) in [
         (StatsScope::Profile("tl".into()), TODAY, 5),
@@ -97,7 +102,7 @@ fn seed(dir: &Path) {
     s.flush_now().unwrap();
 }
 
-fn assert_seeded(dir: &Path) {
+pub(crate) fn assert_seeded(dir: &Path) {
     let s = open(dir).store;
     let loaded = s.load_torrents().unwrap();
     assert!(loaded.skipped.is_empty(), "{:?}", loaded.skipped);
@@ -110,6 +115,7 @@ fn assert_seeded(dir: &Path) {
         assert_eq!(s.get_counters(*h).unwrap(), Counters { downloaded: u64::from(n), uploaded: 2 * u64::from(n), seed_secs: 60 });
     }
     assert_eq!(s.get_peers(id(3)).unwrap().len(), 2);
+    assert_eq!(s.get_resume(id(2)).unwrap(), Some(resume_data()));
     assert_eq!(s.get_dht_table().unwrap().as_deref(), Some(&b"dht-blob"[..]));
     // The daily rows have a (name, day) tuple key, whose encoding changed in redb 3.
     let tl = StatsScope::Profile("tl".into());

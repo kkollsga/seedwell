@@ -20,4 +20,6 @@ seedwell-tracker = { path = "../tracker", default-features = false }
 seedwell-classify = { path = "../classify" }
 
 [dev-dependencies]
+# Writes databases as Seedwell 0.1.1–0.1.25 did (redb 4.4), to prove redb 5 reads them unchanged (tests/it/redb4.rs).
+redb4 = { package = "redb", version = "=4.4.0" }
 proptest = { version = "1", default-features = false, features = ["std"] }
