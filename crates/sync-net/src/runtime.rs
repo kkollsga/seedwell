@@ -7,7 +7,7 @@
 
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use tokio::sync::{mpsc, watch};
@@ -32,8 +32,8 @@ const WATCHER_POLL: Duration = Duration::from_secs(3);
 /// After a pull that is waiting for data or failed, try again after this (doubling to 5 minutes).
 const RETRY_FIRST: Duration = Duration::from_secs(10);
 const RETRY_MAX: Duration = Duration::from_secs(300);
-/// Bytes asked of peers in one call by the puller.
-const PULL_WINDOW: u64 = 64 << 20;
+/// Most bytes asked of peers in one call by the puller (each window is sized by the link's rate: `NetSource::window`).
+const PULL_WINDOW: u64 = crate::limit::WINDOW_MAX;
 /// Pull rounds in one go (each round re-plans; a round that does nothing ends it).
 const MAX_ROUNDS: usize = 64;
 /// The longest a full pass for a peer's index batch waits for its turn ([`Pacing`]).
@@ -245,11 +245,15 @@ pub async fn run(ctx: Arc<Ctx>, f: Arc<FolderShared>, mut stop: watch::Receiver<
             scanned = true;
         }
         for batch in agg.poll(ms(now)) {
+            let all = matches!(batch, Batch::All);
             let scopes: Vec<String> = match batch {
                 Batch::All => vec![String::new()],
                 Batch::Dir(d) => wire(&d).into_iter().collect(),
                 Batch::Paths(ps) => ps.iter().filter_map(|p| wire(p)).collect(),
             };
+            if ctx.record_watch_scans.load(Ordering::Relaxed) {
+                lock(&f.watch_scans).extend(scopes.iter().map(|s| (!all).then(|| s.clone())));
+            }
             for s in scopes {
                 changed |= scan(&ctx, &f, &s).await;
                 scanned = true;
@@ -550,6 +554,10 @@ async fn pass(ctx: &Arc<Ctx>, f: &Arc<FolderShared>, retry: &mut Option<(Instant
                 merge(&mut total, r);
                 // After each round, so the other devices hear "receiving" while big files still come.
                 if done > 0 {
+                    let pause = *lock(&ctx2.need_pause);
+                    if !pause.is_zero() {
+                        std::thread::sleep(pause);
+                    }
                     pass_status(&ctx2, &f2.root, &core);
                     // And what arrived is announced as it arrives.
                     if let Ok((_, seq)) = core.index_state() {
@@ -561,14 +569,19 @@ async fn pass(ctx: &Arc<Ctx>, f: &Arc<FolderShared>, retry: &mut Option<(Instant
                     // The bytes of the files placed leave what is needed here, and their downloads' bytes left what
                     // counts as here already with the round (`FolderCore::pull`), so the time left (needed less here)
                     // counts them neither twice nor not at all.
-                    let now = core.store().need_totals().ok();
+                    let now = core.store().need_totals().ok().map(|n| (n, seedwell_sync::lazy::lock(&f2.jobs).need_taken()));
                     let local = core.local_totals().ok();
                     let mut live = lock(&f2.live);
                     if let Some(local) = local {
                         live.local = local;
                     }
-                    if let Some(now) = now {
+                    if let Some((now, era)) = now
+                        && era > live.need_gen
+                    {
                         live.need = (now.0.saturating_sub(live.need_left_out.0), now.1.saturating_sub(live.need_left_out.1));
+                        live.need_gen = era;
+                        drop(live);
+                        seedwell_sync::lazy::lock(&f2.jobs).need_shown(era);
                     }
                 }
                 // (A placing pass leaves it to settling: its rounds are many and each places a few files.)
@@ -749,6 +762,12 @@ fn enqueue_jobs(ctx: &Arc<Ctx>, f: &Arc<FolderShared>, jobs: Vec<seedwell_sync::
     }
 }
 
+/// The paths a host waits for in folder `f` now ([`crate::shared::Fetches::asked_now`]).
+fn asked_now(ctx: &Ctx, f: &FolderShared) -> crate::shared::Asked {
+    let cap = *lock(&ctx.fetch_cap);
+    lock(&f.fetches).asked_now(Instant::now(), cap)
+}
+
 /// A folder's lane of jobs: streams of unhashed files, or the builds of hashed ones (each its own, so a stream that
 /// takes minutes holds up no hashed file).
 fn lane(f: &FolderShared, stream: bool) -> &std::sync::Mutex<crate::shared::Streamer> {
@@ -760,7 +779,9 @@ fn lane(f: &FolderShared, stream: bool) -> &std::sync::Mutex<crate::shared::Stre
 /// the jobs waiting are taken in batches ([`crate::shared::Streamer::take_batch`], at most
 /// [`seedwell_sync::lazy::BATCH_FILES`] files and [`seedwell_sync::lazy::BATCH_BYTES`]) and run together, their chunks
 /// asked in one stream of requests ([`seedwell_sync::lazy::build_chunks_many`]: many small files cost no round trip
-/// each), each file ending alone; in the streams' lane one at a time. Each end is handed to the core's job state (never
+/// each), each file ending alone; in the streams' lane one at a time. The jobs of the paths a host waits for go first
+/// ([`crate::shared::Streamer::put_first`]), and a batch of background work gives way to one queued behind it at its
+/// next window or piece ([`run_batch`]). Each end is handed to the core's job state (never
 /// the core), and a pull asked for, once per batch, when one came to its end (it places the file) or failed (it says
 /// why). A running batch keeps the folder's `closed` flag down ([`crate::shared::Closed::hold`]): whoever waits for the
 /// folder to close (a stop, a move, a switch) waits until its index is let go here too, and opening it again finds it
@@ -769,8 +790,11 @@ async fn run_lane(ctx: Arc<Ctx>, f: std::sync::Weak<FolderShared>, stream: bool)
     use seedwell_sync::lazy::{BATCH_BYTES, BATCH_FILES};
     loop {
         let Some(sh) = f.upgrade() else { return };
+        let asked = asked_now(&ctx, &sh);
         let (batch, paths) = {
             let mut s = lock(lane(&sh, stream));
+            // What a host waits for first: background work (a kept folder filling) never holds up a host's fetch.
+            s.put_first(&asked);
             let batch = s.take_batch(BATCH_FILES, BATCH_BYTES);
             if batch.is_empty() {
                 s.running = false;
@@ -809,16 +833,39 @@ async fn run_batch(
     drop(sh);
     let (ctx2, rt) = (ctx.clone(), tokio::runtime::Handle::current());
     let pause = *lock(&ctx.job_hold);
+    let file_wait = *lock(&ctx.build_file_wait);
+    // A batch of background work (none of its files is one a host waits for) gives way to a job a host waits for that
+    // is queued behind it: it stops at its next window or piece, keeping what came, and that job runs next. Once it
+    // gave way it stays stopped.
+    let gave_way = Arc::new(AtomicBool::new(false));
+    let give_way = {
+        let (ctx, f, gave_way, paths) = (ctx.clone(), f.clone(), gave_way.clone(), paths.clone());
+        move || {
+            if gave_way.load(Ordering::SeqCst) {
+                return true;
+            }
+            let Some(sh) = f.upgrade().filter(|_| in_lane) else { return false };
+            let asked = asked_now(&ctx, &sh);
+            if asked.is_empty() || paths.iter().any(|p| asked.covers(p)) {
+                return false;
+            }
+            let give = lock(lane(&sh, stream)).holds_asked(&asked);
+            if give {
+                gave_way.store(true, Ordering::SeqCst);
+            }
+            give
+        }
+    };
     let ran = tokio::task::spawn_blocking(move || {
         let tests = ctx2.clone();
         let source = NetSource::new(ctx2, id, rt);
-        let stop = || *stop.borrow() || paused.paused.load(Ordering::Relaxed);
+        let stop = || *stop.borrow() || paused.paused.load(Ordering::Relaxed) || give_way();
         let mut fetched = 0;
         // How far each file is, and when all of one is here (finished from then on, while its last flush runs: a
         // fetch waiting on it says coming), straight to the jobs' state.
-        // (A job out of the lanes, the ignore file's, says how far it is, but its local part is no lane's progress.)
-        let out_of_lane = OutOfLane(&jobs);
-        let report: &dyn seedwell_sync::lazy::Report = if in_lane { &*jobs } else { &out_of_lane };
+        let report: &dyn seedwell_sync::lazy::Report = &*jobs;
+        let slow = SlowFiles(report, file_wait);
+        let report: &dyn seedwell_sync::lazy::Report = if file_wait.is_zero() { report } else { &slow };
         let ends = seedwell_sync::lazy::run_jobs(&*fs, &source, &index, batch, &stop, PULL_WINDOW, &mut fetched, report);
         if !pause.is_zero() {
             tests.jobs_held.fetch_add(1, Ordering::SeqCst);
@@ -839,6 +886,18 @@ async fn run_batch(
             ends.into_iter().map(|(p, e)| (p, e.unwrap_or_else(|e| failed(format!("the download could not be written: {e}"))))).collect()
         }
         Err(e) => paths.into_iter().map(|p| (p, failed(format!("the download stopped: {e}")))).collect(),
+    };
+    // (Tests: every build ends with its temp file gone: the next round fetches all of it again.)
+    let ends = if !stream && ctx.build_fail.load(Ordering::SeqCst) {
+        let fs = sh.fs();
+        ends.into_iter()
+            .map(|(p, _)| {
+                let _ = fs.remove_file(&seedwell_sync::pull::temp_path(&p));
+                (p, JobEnd::Chunks(ChunksEnd::Gone))
+            })
+            .collect()
+    } else {
+        ends
     };
     let settled = ends.iter().any(|(_, e)| match e {
         JobEnd::Stream(e) => !matches!(e, StreamEnd::Waiting(_)),
@@ -863,20 +922,24 @@ async fn run_batch(
     if settled {
         sh.remote_changed.jobs_settled();
     }
+    // Gave way: a full pass queues what it left again, behind the jobs a host waits for (the pull's own retry would
+    // come only seconds later).
+    if gave_way.load(Ordering::SeqCst) {
+        sh.remote_changed.notify_one();
+    }
     true
 }
 
-/// What a job run out of the folder's lanes (the ignore file's) says: how far it is and when it is whole, as a lane's
-/// jobs do; not the end of its local part ([`seedwell_sync::lazy::Streams::local_steps`] counts the builds' lane's
-/// only: a fetch waiting in that lane gets further by them, not by a job that runs beside it).
-struct OutOfLane<'a>(&'a std::sync::Mutex<seedwell_sync::lazy::Streams>);
+/// **Tests:** a batch that pauses after each file is whole ([`Ctx::build_file_wait`]).
+struct SlowFiles<'a>(&'a dyn seedwell_sync::lazy::Report, Duration);
 
-impl seedwell_sync::lazy::Report for OutOfLane<'_> {
+impl seedwell_sync::lazy::Report for SlowFiles<'_> {
     fn whole(&self, path: &str) {
-        seedwell_sync::lazy::Report::whole(self.0, path);
+        self.0.whole(path);
+        std::thread::sleep(self.1);
     }
     fn here(&self, path: &str, version: &seedwell_sync_proto::model::Version, bytes: u64) {
-        seedwell_sync::lazy::Report::here(self.0, path, version, bytes);
+        self.0.here(path, version, bytes);
     }
 }
 
@@ -972,18 +1035,30 @@ async fn settle(f: &Arc<FolderShared>) {
         let store = core.store();
         seedwell_sync::lazy::lock(&f2.jobs).keep_here(|p, v| store.need(p).ok().flatten().is_some_and(|n| n.file.info.version == *v));
         let need = core.need_totals().unwrap_or((0, 0));
+        let era = seedwell_sync::lazy::lock(&f2.jobs).need_taken();
         // What the store counts as needed and the folder leaves out (the rounds move the count from the store's).
         let all = core.store().need_totals().unwrap_or(need);
         let left_out = (all.0.saturating_sub(need.0), all.1.saturating_sub(need.1));
-        (need, left_out, core.local_totals().unwrap_or((0, 0)), gone, sample_pending(&core), unavailable, ignore_file)
+        (need, era, left_out, core.local_totals().unwrap_or((0, 0)), gone, sample_pending(&core), unavailable, ignore_file)
     })
     .await;
-    let Ok((need, left_out, local, gone, pending, unavailable, ignore_file)) = totals else { return };
+    let Ok((need, era, left_out, local, gone, pending, unavailable, ignore_file)) = totals else { return };
     // A stream on its way (with the core let go, after the rounds): syncing, not waiting.
     let streaming = lock(&f.streamer).running || lock(&f.fetcher).running;
+    // The bytes needed and their generation together (a newer pass's are not replaced by these), then what left
+    // before them stops counting apart: until both are shown, the time left counts it as here still.
+    let shown = {
+        let mut live = lock(&f.live);
+        (era > live.need_gen).then(|| {
+            live.need = need;
+            live.need_gen = era;
+        })
+    };
+    if shown.is_some() {
+        seedwell_sync::lazy::lock(&f.jobs).need_shown(era);
+    }
     let mut live = lock(&f.live);
     live.ignore_file = ignore_file;
-    live.need = need;
     live.need_left_out = left_out;
     live.unavailable = unavailable;
     live.pending = pending;

@@ -140,6 +140,16 @@ fn with_suffix(dst: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
+/// The bytes `dst`'s partial copies (under either name) hold: a copy cut off earlier, which the next copy discards.
+pub(crate) fn part_len(dst: &Path) -> u64 {
+    [part_path(dst), with_suffix(dst, PRE_RENAME_PART_SUFFIX)]
+        .iter()
+        .filter_map(|p| std::fs::symlink_metadata(p).ok())
+        .filter(|m| m.is_file())
+        .map(|m| m.len())
+        .sum()
+}
+
 /// Removes `dst`'s partial copy, under its name and under the one it had before the rename of the
 /// internal names: a move resumed or rolled back after the update must not leave the old part behind,
 /// nor take an old part's presence for "the publishing rename did not happen yet" wrongly. `true` when

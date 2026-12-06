@@ -13,10 +13,15 @@ test(/^calls::tests::/)
 test(/^sync_host_tests::a_pipe_in_the_uploads_is_refused_at_once$/)
 
 # Bounds of a second or less, and rates.
-package(seedwell-sync-net) & test(/^ondemand::(holders_are_asked_together_and_a_paused_one_holds_nothing|a_change_sent_between_resume_and_the_new_session_arrives_by_the_new_one|a_fetch_only_an_offline_device_can_serve_fails_at_once_and_one_waits_while_it_connects|a_fetch_that_gets_none_of_the_file_gives_up|a_slow_fetch_answers_each_wait_in_time_and_shows_how_far_it_is|a_fetch_from_a_connected_device_says_it_is_coming_until_it_is_here|a_fetch_while_the_core_is_busy_answers_in_time_and_asks_once_it_is_free)$/)
-# Fetches in batches with a 1 s stall: a fetch waiting behind a batch that is ending or coming never gives up, however
+package(seedwell-sync-net) & test(/^ondemand::(holders_are_asked_together_and_a_paused_one_holds_nothing|a_change_sent_between_resume_and_the_new_session_arrives_by_the_new_one|a_fetch_only_an_offline_device_can_serve_fails_at_once_and_one_waits_while_it_connects|a_fetch_that_gets_none_of_the_file_gives_up|a_slow_fetch_answers_each_wait_in_time_and_shows_how_far_it_is|a_fetch_from_a_connected_device_says_it_is_coming_until_it_is_here|a_fetch_while_the_core_is_busy_answers_in_time_and_asks_once_it_is_free|a_file_a_host_asks_for_mid_window_of_a_big_file_comes_within_the_stall_on_a_slow_link)$/)
+# Fetches in batches: a fetch waiting behind a batch that is ending or coming never gives up within its stall, however
 # late the threads run (a give-up reached Windows CI on 0.1.24's candidate), and one behind a stuck batch does.
 package(seedwell-sync-net) & test(/^ondemand::(a_fetch_queued_behind_a_batch_that_is_ending_is_coming_until_it_is_here|a_folder_of_small_files_comes_in_batches_and_each_file_of_a_batch_is_coming_until_it_is_here|a_file_queued_behind_a_batch_from_another_device_is_coming_until_it_is_here|a_fetch_behind_a_batch_that_a_device_stopped_sending_gives_up|a_fetch_a_device_stopped_sending_gives_up_while_another_lane_ends_its_batches)$/)
+# A fetch's give-up rule: a fetch whose bytes keep coming (a batch this device writes slowly, 300 ms per file against a
+# 3 s stall; a folder in both lanes from two devices, 500 ms per answer against a 6 s stall) is never given up on; one
+# whose bytes come again and again, one that waits for its record for ever (a 4 s cap) and one whose dial is refused
+# are; a dial under way, or begun before a network change, is waited on.
+package(seedwell-sync-net) & test(/^ondemand::(a_batch_this_device_writes_slowly_is_coming_until_it_is_here|a_folder_coming_in_both_lanes_from_two_devices_never_gives_up|a_fetch_that_gets_the_same_bytes_again_and_again_gives_up_at_the_stall|a_fetch_that_waits_for_its_record_for_ever_gives_up_at_the_cap|a_fetch_waits_on_a_dial_under_way_and_gives_up_once_it_is_refused|a_fetch_from_a_device_that_quit_gives_up_without_waiting_for_utp|a_large_write_holds_up_no_other_call_while_it_is_read|a_fetch_from_a_device_that_quit_gives_up_when_refusals_take_two_seconds|a_fetch_waits_on_a_dial_that_hangs_and_the_file_comes_from_an_address_learned_later|a_network_change_dials_again_while_a_dial_from_before_still_hangs|a_fetch_whose_request_never_reaches_a_held_core_gives_up_at_the_cap|a_fetch_that_gives_up_while_its_request_goes_in_leaves_nothing_fetched_for_nobody|a_long_wait_on_a_held_core_gives_up_at_the_cap|a_fetch_let_go_of_leaves_nothing_noted|a_cancel_of_a_folder_takes_back_the_requests_below_it_on_their_way|a_call_while_another_request_goes_in_slowly_answers_within_its_wait|a_file_deleted_below_a_folder_that_comes_never_stops_its_bytes_counting|a_file_written_below_a_folder_keeps_no_dead_fetch_of_it_alive|a_recording_that_outlasts_the_stall_and_ends_without_placing_gives_no_give_up_at_once|a_fetch_asked_while_a_session_comes_up_waits_for_it)$/)
 # A save by replace: the full device never sees the file missing, however late the threads run.
 package(seedwell-sync-net) & test(/^ondemand::(a_delete_made_while_a_session_announces_still_waits_for_the_save|words_save_and_a_plain_delete_reach_the_other_device_as_they_should|a_save_by_replace_reaches_the_other_device_as_one_edit|a_big_document_saved_by_replace_reaches_the_other_device_as_one_edit|a_save_by_replace_slower_than_the_window_still_reaches_the_other_device_as_one_edit)$/)
 # ... and the delete waits for a file still being written at its name, bounded (core and the Mac host's feed).
@@ -33,7 +38,7 @@ package(seedwell-ffi) & test(/^sync_host::tests::long_work_keeps_alive$/)
 # The Rules tab's counts and preview over a large library, within 2 s of processor time (off the UI thread; a slower
 # core at utility priority counts, other programs' load does not).
 package(seedwell-ffi) & test(/^rule_run::tests::a_big_library_is_counted_and_previewed_within_two_seconds$/)
-package(seedwell-ffi) & test(/^chooser::tests::(a_look_at_200000_files_costs_the_rows_asked_for|a_category_change_never_holds_up_a_look|a_load_under_way_is_waited_for_and_not_made_twice)$/)
+package(seedwell-ffi) & test(/^chooser::tests::(a_look_at_200000_files_costs_the_rows_asked_for|ticks_cost_their_files_not_the_torrent|a_category_change_never_holds_up_a_look|a_load_under_way_is_waited_for_and_not_made_twice)$/)
 # Pause and the notifier's dismissal answer within UI_WAIT while the engine is slow to stop countdowns.
 package(seedwell-ffi) & test(/^starting::tests::(a_dismissal_answers_at_once_while_the_engine_is_busy|a_dismissal_of_many_countdowns_answers_at_once)$/)
 # Lazy hashing (build 68): listed in seconds, and every host call answers at once while a file streams, a scan holds the folder, or nothing has come.
@@ -54,3 +59,5 @@ package(seedwell-cli) & test(/^restart::tests::/)
 
 # A start the user asks for announces at once (no start jitter): first announce within 3 s of the call.
 package(seedwell-engine) & test(/^pending_start::(start_now_starts_at_once_even_from_a_paused_countdown|a_zero_delay_start_now_a_paused_add_and_a_chosen_selection_skip_the_wait|a_users_resume_announces_at_once)$/)
+# A file a host asks for goes ahead of background work (a kept folder filling) and a background stream gives way to it.
+package(seedwell-sync-net) & test(/^ondemand::(a_file_a_host_asks_for_goes_ahead_of_a_kept_folder_filling|a_background_stream_gives_way_to_a_file_a_host_asks_for)$/)

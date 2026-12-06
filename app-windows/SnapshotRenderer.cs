@@ -20,10 +20,12 @@ namespace Seedwell;
 sealed class SnapshotRenderer(App app, FlyoutWindow flyout, string dir, string theme)
 {
     /// <summary>A change laid out and drawn (layout passes and the next frame; no fixed wait).</summary>
-    Task Settle()
+    async Task Settle()
     {
+        // The icons the drawing asked for are in first (each takes its glyph's place when it comes).
+        for (var i = 0; i < 150 && FileIcons.Pending > 0; i++) await Task.Delay(20);
         flyout.RootElement.UpdateLayout();
-        return Quiet.Settle(app.LibraryWindowIfCreated?.Content);
+        await Quiet.Settle(app.LibraryWindowIfCreated?.Content);
     }
 
     /// <summary>The theme's solid base colour, standing in for the backdrops and acrylic XAML does not draw.</summary>
@@ -149,6 +151,11 @@ sealed class SnapshotRenderer(App app, FlyoutWindow flyout, string dir, string t
             await Save(window.Content, name);
         }
         await Place(new LibraryPlace.Downloads(), "library-downloads");
+        // The guard: the first list looked up its file types' icons, none of them on the UI thread (66 ms there once).
+        if (FileIcons.Lookups == 0 || FileIcons.UiLookups > 0)
+        {
+            throw new InvalidOperationException($"library-downloads: {FileIcons.UiLookups} of {FileIcons.Lookups} icon lookups ran on the UI thread");
+        }
         // A torrent's file list open under its row (the core's FileLists, read from the mock), as its triangle opens it.
         if (pane.Model?.List?.Groups.SelectMany(g => g.Rows).FirstOrDefault(r => r.Disclosure == RowDisclosure.Files) is ListRow withFiles)
         {
@@ -160,12 +167,20 @@ sealed class SnapshotRenderer(App app, FlyoutWindow flyout, string dir, string t
             await Settle();
         }
         await Place(new LibraryPlace.Sharing(), "library-sharing");
+        // The guard: a long list draws the rows in view, not every row (Sharing's 163 were all made and laid out, about
+        // 450 ms on the UI thread, Windows CI's render stutter of 0.1.25).
+        if (pane.ListDrawn is (int drawnRows, int allRows) && allRows > 60 && drawnRows > 60)
+        {
+            throw new InvalidOperationException($"library-sharing: {drawnRows} of {allRows} rows drawn, for the few in view");
+        }
         await Place(new LibraryPlace.FolderSync(), "library-foldersync");
         // Settings: Updates, Devices and Folder Sync's Cloudflare rendezvous (off: the guide).
         await Place(new LibraryPlace.Settings(), "library-settings");
         // Every tab of Settings (W5), as its tab button shows it.
         if (pane.SettingsPageShown is SettingsPage settingsPage)
         {
+            // The guard: General needs neither the Devices nor the rendezvous section, so neither is made yet.
+            if (settingsPage.SectionsMade) throw new InvalidOperationException("library-settings: General made the Devices and rendezvous sections");
             foreach (var t in new[] { SettingsTab.General, SettingsTab.Transfers, SettingsTab.Folders, SettingsTab.Network, SettingsTab.FolderSync, SettingsTab.Devices, SettingsTab.Agents, SettingsTab.Advanced })
             {
                 settingsPage.Show(t);
@@ -502,7 +517,7 @@ sealed class SnapshotRenderer(App app, FlyoutWindow flyout, string dir, string t
             row.Children.Add(new TextBlock { Text = ext.Length == 0 ? "(folder)" : ext, Width = 70, VerticalAlignment = VerticalAlignment.Center });
             foreach (var scale in new[] { 1.0, 1.5, 2.0 })
             {
-                row.Children.Add(FileIcons.For(ext, scale) is ImageSource source
+                row.Children.Add(await FileIcons.Get(ext, scale) is ImageSource source
                     ? new Image { Source = source, Width = 64, Height = 64 }
                     : new TextBlock { Text = "none", Width = 64 });
             }

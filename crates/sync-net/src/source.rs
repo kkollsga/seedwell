@@ -64,6 +64,29 @@ impl NetSource {
 }
 
 impl ChunkSource for NetSource {
+    /// About 4 s of the links to `holders` that requests go to (the connected ones of the best kind, LAN first:
+    /// [`Self::holders`]), at most `max` ([`crate::limit::size_window`] of their measured rates and of the download
+    /// limit where it applies). A file a host asks for meanwhile is given way to between windows, so it waits for the
+    /// rest of one window: about 4 s, longer below 256 KiB/s (the 1 MiB floor) or for a chunk bigger than the window
+    /// (a window holds at least one, up to 16 MiB). Each window takes 4 s of the device's whole rate and of the whole
+    /// limit: windows of other lanes and folders running at once add up.
+    fn window(&self, holders: &[seedwell_sync_proto::ids::ShortId], max: u64) -> u64 {
+        let peers: Vec<Arc<PeerHandle>> = self
+            .ctx
+            .registry
+            .peers()
+            .into_iter()
+            .filter(|p| p.access(&self.folder).is_some() && holders.contains(&p.device.short()) && trusted(p, &self.folder))
+            .collect();
+        let lan = peers.iter().any(|p| p.lan);
+        let limit = self.ctx.limits.down.rate();
+        let limit = (limit > 0 && self.ctx.limited(lan)).then_some(limit);
+        let rates: Vec<Option<u64>> = peers.iter().filter(|p| p.lan == lan).map(|p| p.link.rate()).collect();
+        let w = crate::limit::size_window(&rates, limit, max);
+        *crate::shared::lock(&self.ctx.window_last) = Some((w, rates, limit));
+        w
+    }
+
     /// Asks the version's maker for the next piece ([`stream_peer`]) and waits for it at most [`stream_timeout`]. A
     /// piece whose answer did not come in time is [`StreamFail::Unavailable`]: asked again, the maker serves it once
     /// more. The maker answering busy (it has no read there any more) is [`StreamFail::Restart`].
@@ -78,6 +101,7 @@ impl ChunkSource for NetSource {
             }
             let req = StreamRequest { id: 0, folder_id: self.folder, path: ask.path.clone(), version: ask.version.clone(), offset: ask.offset, len: ask.len };
             peer.inflight.fetch_add(u64::from(ask.len), Ordering::Relaxed);
+            peer.link.asking(u64::from(ask.len));
             let asked = peer.stream(req).await;
             let got = match asked {
                 None => None,
@@ -93,6 +117,12 @@ impl ChunkSource for NetSource {
                 }
             };
             peer.inflight.fetch_sub(u64::from(ask.len), Ordering::Relaxed);
+            // Data, or nothing in time, says how fast the link is; a refusal, a closed session or a stop does not.
+            match &got {
+                Some(Ok(Ok(d))) if d.code == ResponseCode::Ok => peer.link.answered(u64::from(ask.len), d.data.len() as u64),
+                Some(Err(_)) => peer.link.answered(u64::from(ask.len), 0),
+                _ => peer.link.refused(u64::from(ask.len)),
+            }
             match got {
                 // Not reading now, timed out, or the session closed: the same piece again later.
                 None | Some(Err(_)) | Some(Ok(Err(_))) => Err(StreamFail::Unavailable),
@@ -235,10 +265,12 @@ impl NetSource {
                 self.ctx.limits.down.take(u64::from(r.len)).await;
             }
             peer.inflight.fetch_add(u64::from(r.len), Ordering::Relaxed);
+            peer.link.asking(u64::from(r.len));
             if let Some(rx) = peer.request(req).await {
                 return Some((peer, rx));
             }
             peer.inflight.fetch_sub(u64::from(r.len), Ordering::Relaxed);
+            peer.link.refused(u64::from(r.len));
         }
         None
     }
@@ -252,6 +284,13 @@ async fn collect(
 ) -> Result<Vec<u8>, FetchError> {
     let got = tokio::time::timeout_at(deadline, rx).await;
     peer.inflight.fetch_sub(u64::from(len), Ordering::Relaxed);
+    // Data, or nothing in time, says how fast the link is; a refusal (Busy while the session stopped reading) or a
+    // closed session does not.
+    match &got {
+        Ok(Ok(resp)) if resp.code == ResponseCode::Ok => peer.link.answered(u64::from(len), resp.data.len() as u64),
+        Err(_) => peer.link.answered(u64::from(len), 0),
+        _ => peer.link.refused(u64::from(len)),
+    }
     match got {
         Err(_) => Err(FetchError::Failed(format!("{} did not answer in time", peer.name))),
         Ok(Err(_)) => Err(FetchError::Failed(format!("the connection to {} closed", peer.name))),

@@ -859,7 +859,7 @@ impl Torrent {
         if let BlockAck::Complete(pending) = ack {
             let tx = self.tx.clone();
             tokio::spawn(async move {
-                let result = pending.await.map_err(|e| e.to_string());
+                let result = pending.await.map_err(|e| (crate::peer::fault_kind(&e), e.to_string()));
                 let _ = tx.send(TorrentMsg::PieceHashed { piece, result }).await;
             });
         }

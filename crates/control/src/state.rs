@@ -66,6 +66,26 @@ impl StateAccess {
         DocStore::<Config>::new(&self.dir).save(cfg)
     }
 
+    /// Reads `config.toml`, lets `change` change it (`Ok(false)`: nothing to save) and saves it, with no other save of
+    /// it in this process between (the app's own settings saves included: [`DocStore::update`]).
+    pub fn update_config<E>(&self, change: impl FnOnce(&mut Config) -> Result<bool, E>, failed: impl FnOnce(DocError) -> E) -> Result<Config, E> {
+        DocStore::<Config>::new(&self.dir).update(change, failed)
+    }
+
+    /// [`Self::update_config`] for `rules.toml`.
+    pub fn update_rules<E>(&self, change: impl FnOnce(&mut RuleSet) -> Result<bool, E>, failed: impl FnOnce(DocError) -> E) -> Result<RuleSet, E> {
+        DocStore::<RuleSet>::new(&self.dir).update(change, failed)
+    }
+
+    /// [`Self::update_config`] for `trackers.toml`.
+    pub fn update_profiles<E>(
+        &self,
+        change: impl FnOnce(&mut TrackerProfiles) -> Result<bool, E>,
+        failed: impl FnOnce(DocError) -> E,
+    ) -> Result<TrackerProfiles, E> {
+        DocStore::<TrackerProfiles>::new(&self.dir).update(change, failed)
+    }
+
     /// `rules.toml`.
     pub fn rules(&self) -> RuleSet {
         DocStore::<RuleSet>::new(&self.dir).load().value

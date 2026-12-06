@@ -49,7 +49,7 @@ pub(crate) use startup::build_layout;
 pub(crate) enum TorrentMsg {
     Peer { key: PeerKey, ev: PeerEvent },
     PeerClosed { key: PeerKey, why: Close, connected: bool },
-    PieceHashed { piece: u32, result: Result<PieceOutcome, String> },
+    PieceHashed { piece: u32, result: Result<PieceOutcome, (crate::peer::FaultKind, String)> },
     Incoming(Box<IncomingConn>),
     AddPeers(Vec<SocketAddr>),
     /// Peers from our own announce, with the leecher count the tracker reported.
@@ -57,7 +57,8 @@ pub(crate) enum TorrentMsg {
     Cmd(TorrentCmd),
     InfoBytes(Result<Arc<[u8]>, String>),
     Fingerprints(Vec<Option<[u8; 20]>>),
-    Finalized(Result<(), String>),
+    /// The move of the finished files ended; a failure says what kind it was (a missing volume waits for it).
+    Finalized(Result<(), (crate::peer::FaultKind, String)>),
     /// The network is back after an outage or a wake (SPEC 7C.4c): a torrent with nobody
     /// connected forgets its dial backoff and dials again.
     NetRestored,
@@ -952,6 +953,8 @@ impl Torrent {
         use crate::peer::{FaultKind, fault_kind_of_text};
         let (kind, message) = match f {
             startup::Fail::Missing(m) => (FaultKind::Missing, m),
+            startup::Fail::Blocked(m) => (FaultKind::Blocked, m),
+            // Not a storage error (those are `Fail::storage`): an I/O error's words may still say "disk full".
             startup::Fail::Error(m) => (fault_kind_of_text(&m), m),
         };
         self.report(TorrentReport::Fault { kind, message });

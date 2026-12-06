@@ -322,7 +322,7 @@ pub async fn start_sync_with(
 
 /// The answer while no service runs.
 pub fn not_running() -> ApiError {
-    ApiError::new(ErrorCode::Unsupported, "folder sync is not running")
+    ApiError::new(ErrorCode::Unsupported, crate::proto::SYNC_NOT_RUNNING)
 }
 
 /// A refusal of the service in protocol form (keys masked: a pasted key may be quoted back).

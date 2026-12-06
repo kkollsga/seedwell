@@ -271,7 +271,7 @@ fn checks_come_a_minute_after_launch_then_once_a_day_and_only_in_release_builds(
     // Checking switched off: no automatic check.
     let mut s = core.settings_load();
     s.updates.check = false;
-    core.settings_save(s).unwrap();
+    core.settings_save_since(core.settings_load(), s).unwrap();
     assert_eq!(updates(&core, true, &repo, T0).next_due_ms(T0), None);
 }
 
@@ -373,7 +373,7 @@ fn it_installs_by_itself_only_with_both_switches_on_and_nothing_downloading() {
     assert!(!u.should_install(), "the install switch is off by default");
     let mut s = core.settings_load();
     s.updates.auto_install = true;
-    core.settings_save(s).unwrap();
+    core.settings_save_since(core.settings_load(), s).unwrap();
     assert!(!core.snapshot().downloading.is_empty());
     assert!(!u.should_install(), "the mock is downloading");
     let dev = updates(&core, false, &serve(200, latest(&newer())), T0);
@@ -413,7 +413,7 @@ fn set_dev(core: &Arc<Core>, on: bool, folder: Option<&Path>) {
     let mut s = core.settings_load();
     s.updates.dev_builds = on;
     s.updates.dev_folder = folder.map(|f| f.display().to_string()).unwrap_or_default();
-    core.settings_save(s).unwrap();
+    core.settings_save_since(core.settings_load(), s).unwrap();
 }
 
 /// Nothing downloading or moving in the mock (an install waits for both): every torrent removed.
@@ -735,6 +735,41 @@ fn the_agents_dev_builds_switch_is_the_settings_switch() {
     assert!(!core.settings_load().updates.dev_builds);
 }
 
+/// The failure: **the dev-builds switch puts back a speed limit set meanwhile**. The switch (an agent's `seedwell update
+/// dev-builds`, and the watched folder) read all the settings and saved all of them to flip one preference, so a limit an
+/// agent set between that read and that save went back to what was read. Here the agent's save is held before it
+/// writes, the switch starts meanwhile (given 2 s to read), then the agent's save goes on: its limit stays, and the
+/// switch is saved too. The same for the watched folder.
+#[test]
+fn an_agents_limit_set_meanwhile_survives_the_dev_builds_switch() {
+    let (core, dir) = mock();
+    let _u = dev_updates(&core, 3, "http://127.0.0.1:9", dir.path(), T0);
+    let watched = tempfile::tempdir().unwrap();
+    for (folder, limit) in [(false, 123_000u64), (true, 456_000)] {
+        let agent = Arc::new(crate::SettingsStore::new(dir.path()));
+        agent.test_hold_saves(true);
+        let a = agent.clone();
+        let save = std::thread::spawn(move || a.save_limits(limit, 64_000));
+        while !agent.test_save_held() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let (c, w) = (core.clone(), watched.path().to_path_buf());
+        let switch = std::thread::spawn(move || {
+            let hook = c.builds.get().expect("the updater");
+            if folder { hook.watch(Some(&w)) } else { hook.set_dev_builds(true) }
+        });
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        agent.test_hold_saves(false);
+        save.join().unwrap().unwrap();
+        switch.join().unwrap().unwrap();
+        let c = crate::SettingsStore::new(dir.path()).config();
+        assert_eq!((c.transfers.download_limit, c.transfers.upload_limit), (limit, 64_000), "the agent's limit was put back (folder: {folder})");
+    }
+    let u = core.settings_load().updates;
+    assert!(u.dev_builds, "the switch was not saved");
+    assert_eq!(u.dev_folder, watched.path().display().to_string(), "the watched folder was not saved");
+}
+
 #[test]
 fn started_marks_the_version_and_three_launches_without_it_go_back_to_the_kept_app() {
     let (core, dir) = mock();
@@ -932,7 +967,7 @@ fn checks(asked: &std::sync::atomic::AtomicUsize) -> usize {
 fn set_auto_install(core: &Arc<Core>, on: bool) {
     let mut s = core.settings_load();
     s.updates.auto_install = on;
-    core.settings_save(s).unwrap();
+    core.settings_save_since(core.settings_load(), s).unwrap();
 }
 
 /// The failures: a device running a newer Seedwell starts no check (the release waits for the daily one), or starts
@@ -986,7 +1021,7 @@ fn an_equal_older_or_garbled_version_starts_no_check() {
     assert!(local.peer_runs(&hello(&n), t).is_none(), "a local build checks only when asked");
     let mut s = core.settings_load();
     s.updates.check = false;
-    core.settings_save(s).unwrap();
+    core.settings_save_since(core.settings_load(), s).unwrap();
     assert!(u.peer_runs(&hello(&n), t).is_none(), "Check automatically is off");
     assert_eq!(checks(&asked), 0);
 }

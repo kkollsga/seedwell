@@ -367,7 +367,6 @@ struct WrappingLine: Layout {
 /// picks another. The ids are the core's; `ContentIcon.symbol` draws them.
 struct IconGrid: View {
     let icons: [SettingsCheck]
-    let help: String
     let pick: (String) -> Void
 
     var body: some View {
@@ -382,7 +381,7 @@ struct IconGrid: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .help(help.replacingOccurrences(of: "{}", with: i.title))
+                .help(i.help)
                 .accessibilityLabel(i.title)
                 .accessibilityAddTraits(i.checked ? .isSelected : [])
             }
@@ -499,7 +498,7 @@ struct ModelControlView: View {
                 Text(title).lineLimit(1)
             }
             .menuStyle(.button).fixedSize()
-        case let .chips(key, checks, helpOn, helpOff):
+        case let .chips(key, checks):
             // Each chip at its own width; whole chips go to the next line when the row is narrower (an HStack squeezed
             // their labels until they broke inside a word: "Movi e").
             ChipFlow(spacing: 2) {
@@ -510,12 +509,12 @@ struct ModelControlView: View {
                             .background(RoundedRectangle(cornerRadius: 6).fill(c.checked ? Color.primary.opacity(0.16) : .clear))
                     }
                     .buttonStyle(.plain)
-                    .help((c.checked ? helpOn : helpOff).replacingOccurrences(of: "{}", with: c.title))
+                    .help(c.help)
                 }
             }
             .padding(2).background(RoundedRectangle(cornerRadius: 8).fill(.primary.opacity(0.06)))
-        case let .iconGrid(key, icons, help):
-            IconGrid(icons: icons, help: help) { act(.set(key, .choice(id: $0))) }
+        case let .iconGrid(key, icons):
+            IconGrid(icons: icons) { act(.set(key, .choice(id: $0))) }
         case let .link(title, url):
             if let u = URL(string: url) { Link(title, destination: u) }
         case let .label(text, tone, symbol, small, monospacedDigits, identifier):
@@ -530,7 +529,7 @@ extension SettingsControl {
     var key: SettingKey? {
         switch self {
         case let .toggle(key, _, _, _, _), let .choice(key, _, _, _, _, _), let .folder(key, _, _, _, _, _, _), let .checklist(key, _, _),
-             let .chips(key, _, _, _), let .iconGrid(key, _, _):
+             let .chips(key, _), let .iconGrid(key, _):
             key
         case let .field(key, _, _, _, _, _, _, _, _, _, _, _):
             key

@@ -524,16 +524,39 @@ impl Tree {
             .collect()
     }
 
+    /// New priorities for some files: their own numbers, and those of the folders above them, change; nothing else is
+    /// looked at. A tick of a folder of 100 files in a torrent of 200 000 costs those 100 files and their folders'
+    /// children, not the whole tree (a host's tick answers within the time a click may take, a debug build too).
     pub(crate) fn apply(&mut self, changes: &[FilePriorityChange]) {
-        if changes.is_empty() {
-            return;
-        }
+        let mut above: Vec<usize> = Vec::new();
         for c in changes {
-            if let Some(&i) = self.of_file.get(&c.index) {
-                self.nodes[i].priority = Some(c.priority);
+            let Some(&i) = self.of_file.get(&c.index) else { continue };
+            let n = &mut self.nodes[i];
+            let (count, length, done) = (n.wanted_count, n.wanted_length, n.wanted_done);
+            n.priority = Some(c.priority);
+            let wanted = n.prio() != FilePriority::Skip;
+            n.wanted_count = u32::from(wanted);
+            n.wanted_length = if wanted { n.length } else { 0 };
+            n.wanted_done = if wanted { n.done } else { 0 };
+            n.prio_mask = bit(n.prio());
+            let (dc, dl, dd) = (n.wanted_count, n.wanted_length, n.wanted_done);
+            let mut a = i;
+            while a != 0 {
+                a = self.nodes[a].parent;
+                let p = &mut self.nodes[a];
+                p.wanted_count = p.wanted_count - count + dc;
+                p.wanted_length = p.wanted_length - length + dl;
+                p.wanted_done = p.wanted_done - done + dd;
+                above.push(a);
             }
         }
-        self.recompute();
+        // The folders' priorities, deepest first (ids run parent before child): each from its children's.
+        above.sort_unstable_by(|a, b| b.cmp(a));
+        above.dedup();
+        for a in above {
+            let mask = self.nodes[a].children.iter().fold(0, |m, &k| m | self.nodes[k].prio_mask);
+            self.nodes[a].prio_mask = mask;
+        }
     }
 
     /// Everything a row shows of the whole tree, to tell whether a refresh moved anything.
@@ -948,6 +971,39 @@ mod tests {
         assert_eq!(t.totals().file_count, 4);
         assert_eq!(standard_order("f2", "f10"), std::cmp::Ordering::Less);
         assert_eq!(standard_order("B", "a"), std::cmp::Ordering::Greater);
+    }
+
+    /// The failure: a change of some files' priorities, worked out for them and the folders above them only, leaves a
+    /// folder's numbers (its wanted files, bytes and bytes done, and which priorities are below it) other than the whole
+    /// tree's sums say: a box ticked that is not, a size to download that is wrong. Ticks and priorities changed in
+    /// many shapes, then compared with the tree worked out from scratch.
+    #[test]
+    fn a_change_of_priorities_leaves_every_folder_as_the_whole_tree_sums_it() {
+        let files: Vec<TorrentFile> = (0..60)
+            .map(|i| file(i, &format!("top/d{}/e{}/f{i}.bin", i % 3, i % 5), 100 + u64::from(i), u64::from(i) * 7, [Normal, Skip, Low, High][i as usize % 4]))
+            .collect();
+        let mut t = tree(&files);
+        let shapes: [&[(u32, FilePriority)]; 5] = [
+            &[(0, Skip), (1, Normal), (2, High)],
+            &[(3, Skip), (7, Skip), (11, Skip), (15, Skip)],
+            &[(5, High), (5, Low), (5, Skip), (5, Normal)],
+            &[(20, Low), (21, Low), (22, Low), (40, Skip), (59, High)],
+            &[],
+        ];
+        for changes in shapes {
+            let changes: Vec<FilePriorityChange> = changes.iter().map(|&(index, priority)| FilePriorityChange { index, priority }).collect();
+            t.apply(&changes);
+            let mut whole = Tree { nodes: t.nodes.clone(), of_file: t.of_file.clone(), ..tree(&files) };
+            whole.recompute();
+            for (k, (a, b)) in t.nodes.iter().zip(&whole.nodes).enumerate() {
+                assert_eq!(
+                    (a.wanted_count, a.wanted_length, a.wanted_done, a.prio_mask),
+                    (b.wanted_count, b.wanted_length, b.wanted_done, b.prio_mask),
+                    "node {k} ({}) after {changes:?}",
+                    a.path
+                );
+            }
+        }
     }
 
     #[test]

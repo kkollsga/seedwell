@@ -1053,7 +1053,7 @@ fn plan(
             jobs.push(Job::Padding(len));
             continue;
         }
-        let (src, _) = t.resolve(layout, idx, t.location());
+        let (src, _) = t.current_path(layout, idx);
         if let Some(d) = &dst[i]
             && (!d.is_absolute() || has_parent_dir(d)) {
                 return Err(StorageError::Layout(crate::layout::LayoutError::BadPath(idx)));
@@ -1289,13 +1289,7 @@ fn run_prepare(
     let run = (|| -> Result<(u64, u32)> {
         for d in &parsed.dirs {
             ctx.step()?;
-            fsutil::create_dirs_guarded(d).map_err(|e| {
-                if is_not_found(&e) {
-                    StorageError::MissingRoot
-                } else {
-                    StorageError::io(e)
-                }
-            })?;
+            fsutil::create_dirs_guarded(d).map_err(StorageError::at_root)?;
         }
         // Parents deeper than the topmost created dir (and pre-existing ones) may still be missing.
         for e in &parsed.entries {

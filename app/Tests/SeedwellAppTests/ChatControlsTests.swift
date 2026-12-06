@@ -21,11 +21,16 @@ import UserNotifications
         #expect(ChatGalleryView.step(3, by: -1, count: 5) == 2)
     }
 
-    /// A message with a gallery of five and references to its second and fourth image, as the core lays it out.
+    /// A message with a gallery of five and references to its second and fourth image, as the core lays it out. The
+    /// images are records of mixed shapes and nothing more: the clicks checked here need the gallery's layout, not its
+    /// pictures (the core's layout samples drew nine SVGs of up to 2400 px in a debug build, which on a loaded Mac ran
+    /// this test past its minute).
     static func galleryCard() async throws -> ChatMessageCard {
-        let samples = await ChatComposerTests.samples()
-        let images = (1...5).compactMap { n in samples.first { $0.label == "gallery-\(n)" }?.image }
-        try #require(images.count == 5)
+        let shapes: [(UInt32, UInt32)] = [(1600, 1067), (1080, 1350), (1920, 1080), (1200, 1200), (900, 1600)]
+        let images = shapes.enumerated().map { n, wh in
+            ChatImage(hash: String(format: "%064x", n + 1), kind: .svg, name: "gallery \(n + 1).svg", size: 4_000, width: wh.0, height: wh.1,
+                      state: .available, caption: "gallery \(n + 1).svg · \(wh.0) × \(wh.1)", status: "", hasPreview: false)
+        }
         let body = "Fra turen: toppen ![Image 2](att:2) og hytta ![Image 4](att:4)."
         let m = SyncMessage(id: "img5-c0ffee", channelId: "C-Team", authorDevice: "D1", authorName: "Kari's iPhone", authorUser: "Kari", isMe: false,
                             agent: nil, atS: 1_800_000_000, replyTo: nil, topic: nil, kind: .text, body: body, images: images, files: [], place: "C-Team")
@@ -41,17 +46,19 @@ import UserNotifications
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 900), styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.contentView = host
-        for _ in 0..<10 {
-            await settle()
-            host.layoutSubtreeIfNeeded()
-        }
+        // Until the row is shown and registered, then laid out once more: each yield of the main actor waits behind
+        // the other suites' drawing on a loaded Mac, so as few as the row needs.
+        await settle { host.layoutSubtreeIfNeeded(); return ChatQAHooks.rows[card.id] != nil }
+        host.layoutSubtreeIfNeeded()
         return (window, ChatQAHooks.rows[card.id])
     }
 
-    /// The run loop in short slices, the main actor free in between (other suites' main-actor work runs meanwhile).
-    static func settle() async {
-        for _ in 0..<5 {
+    /// The run loop in short slices, the main actor free in between (other suites' main-actor work runs meanwhile),
+    /// until `done` holds (at most some 2 s, a loaded Mac's worst: the test's own check then says what did not happen).
+    static func settle(until done: () -> Bool) async {
+        for _ in 0..<200 {
             spinRunLoop(0.005)
+            if done() { return }
             try? await Task.sleep(for: .milliseconds(2))
         }
     }
@@ -67,19 +74,19 @@ import UserNotifications
         // The pointer on the message: its time, Tag and Reply show; off: they go.
         #expect(!row.hovered())
         row.hover(true)
-        await Self.settle()
+        await Self.settle { row.hovered() }
         #expect(row.hovered())
         row.hover(false)
-        await Self.settle()
+        await Self.settle { !row.hovered() }
         #expect(!row.hovered())
         // The gallery: the first image until one is chosen; a thumbnail shows its image; → and ← step within it.
         #expect(row.gallery().selection == nil && row.gallery().count == 5)
         row.show(2)
-        await Self.settle()
+        await Self.settle { row.gallery().selection == 2 }
         #expect(row.gallery().selection == 2)
         // A click on the reference to the fourth image (`att:4`, the link's index 3): the gallery shows it.
         row.reference(3)
-        await Self.settle()
+        await Self.settle { row.gallery().selection == 3 }
         #expect(row.gallery().selection == 3)
         let next = ChatGalleryView.step(ChatGalleryView.active(selection: row.gallery().selection, count: 5), by: 1, count: 5)
         #expect(next == 4)

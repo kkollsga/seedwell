@@ -152,7 +152,8 @@ async fn corrupt_peer_is_banned() {
     assert!(evil.connections.load(Ordering::Relaxed) <= n + 1);
 }
 
-/// Magnet link: metadata arrives from a peer via ut_metadata, then the download runs.
+/// Magnet link: metadata arrives from a peer via ut_metadata, then the download runs. The failures: a magnet starts as
+/// anything but fetching its metadata (downloading without it, an error), or the metadata never comes from the peer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn magnet_download_fetches_metadata_from_peers() {
     let t = standard_torrent(2_000_000, None, false, 81);
@@ -160,9 +161,14 @@ async fn magnet_download_fetches_metadata_from_peers() {
     let leech = node(|_| {}).await;
     let mut ev = leech.h.subscribe();
     let uri = format!("magnet:?xt=urn:btih:{}&dn={}", hex(&t.id), t.name);
-    let added = leech.h.add_magnet(&uri, AddOptions { peers: vec![seeder.addr()], ..Default::default() }).await.unwrap();
+    // Added with no peer: it fetches its metadata (never downloading without it, never in error), and stays so.
+    let added = leech.h.add_magnet(&uri, AddOptions::default()).await.unwrap();
     assert_eq!(added.id, t.id);
     assert_eq!(leech.state(&t.id).await, Some(TorrentState::FetchingMetadata));
+    // Then a peer that has it: the metadata comes from it (a loopback seeder hands it over in milliseconds, so any
+    // state past fetching it may be read now), and the download runs.
+    leech.h.add_peers(t.id, vec![seeder.addr()]);
+    let state = leech.state(&t.id).await;
     wait_done(&leech, &t.id, 60).await;
     t.verify(leech.dir.path(), &[]);
     let mut got_meta = false;
@@ -170,6 +176,10 @@ async fn magnet_download_fetches_metadata_from_peers() {
         got_meta |= matches!(e, EngineEvent::MetadataReceived { .. });
     }
     assert!(got_meta);
+    assert!(
+        matches!(state, Some(TorrentState::FetchingMetadata | TorrentState::Checking | TorrentState::Downloading | TorrentState::Seeding)),
+        "{state:?}"
+    );
     // The synthesised .torrent is stored: a restart needs no magnet.
     leech.h.flush().await.unwrap();
     let rec = leech.store.torrent(&t.id).unwrap().record;
@@ -383,4 +393,143 @@ async fn the_dht_handshake_bit_follows_the_setting() {
     wait_done(&on, &t.id, 30).await;
     let (reserved, _) = probe_ext_handshake(on.addr(), t.id).await;
     assert_eq!(reserved[7] & 0x01, 1);
+}
+
+/// The failure: a torrent started again right after it stopped (a pause and resume, a retry, a restart after a fault)
+/// starts from the resume record stored before that stop, because what the stopping actor left is written only after
+/// the persist delay: the pieces it had since are hashed again (or downloaded again), and a finished download whose files
+/// had not moved yet is taken for one that never finished. (The persist delay is long here, so nothing is written
+/// during the test.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restart_right_after_a_stop_starts_from_what_the_stop_left() {
+    // 8 MB at 1 MB/s: the pause lands mid-download even after a stall of seconds (a complete torrent gets no new
+    // actor on resume, so this test would wait for one in vain).
+    let t = standard_torrent(8_000_000, None, false, 911);
+    let seeder = seeded(&t, |c| c.up_limit = Some(1_000_000)).await;
+    let a = node(|c| c.persist_debounce = Duration::from_secs(600)).await;
+    a.h.add_torrent_file(t.bytes.clone(), AddOptions { peers: vec![seeder.addr()], ..Default::default() }).await.unwrap();
+    wait_for("some data", 30, || async { (a.row(&t.id).await?.done_bytes > 1_000_000).then_some(()) }).await;
+    a.h.pause(&[t.id]);
+    wait_for("paused", 10, || async { (a.state(&t.id).await? == TorrentState::Paused).then_some(()) }).await;
+    let (rechecks, done) = (a.h.diagnostics().rechecks, a.row(&t.id).await.unwrap().done_bytes);
+    assert!(done < t.total(), "the pause came after the download finished");
+    let spawned = a.h.diagnostics().actors_spawned;
+
+    a.h.resume(&[t.id]);
+    wait_for("a new start", 10, || async { (a.h.diagnostics().actors_spawned > spawned).then_some(()) }).await;
+    wait_for("running again", 10, || async {
+        let r = a.row(&t.id).await?;
+        matches!(r.state, TorrentState::Downloading | TorrentState::Seeding).then_some(())
+    })
+    .await;
+    assert_eq!(a.h.diagnostics().rechecks, rechecks, "nothing hashed again");
+    assert!(a.row(&t.id).await.unwrap().done_bytes >= done, "nothing lost");
+    wait_done(&a, &t.id, 60).await;
+    t.verify(a.dir.path(), &[]);
+}
+
+/// A pause and a resume at once: the resume reaches the session while the paused actor is still stopping, and the
+/// actor started when it has gone starts from the resume data it left. The failure: the new start read the record
+/// stored before the pause (here none: the persist delay is long), hashed again the pieces it had, and its own next
+/// record replaced the newer one still waiting to be written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pause_and_resume_during_the_stop_starts_from_what_the_stop_left() {
+    // 8 MB at 1 MB/s: the pause lands mid-download even after a stall of seconds (a complete torrent gets no new
+    // actor on resume, so this test would wait for one in vain).
+    let t = standard_torrent(8_000_000, None, false, 913);
+    let seeder = seeded(&t, |c| c.up_limit = Some(1_000_000)).await;
+    let a = node(|c| c.persist_debounce = Duration::from_secs(600)).await;
+    a.h.add_torrent_file(t.bytes.clone(), AddOptions { peers: vec![seeder.addr()], ..Default::default() }).await.unwrap();
+    wait_for("some data", 30, || async { (a.row(&t.id).await?.done_bytes > 1_000_000).then_some(()) }).await;
+    let (rechecks, spawned) = (a.h.diagnostics().rechecks, a.h.diagnostics().actors_spawned);
+    let done = a.row(&t.id).await.unwrap().done_bytes;
+
+    a.h.pause(&[t.id]);
+    a.h.resume(&[t.id]);
+    wait_for("a new start", 10, || async { (a.h.diagnostics().actors_spawned > spawned).then_some(()) }).await;
+    wait_for("running again", 10, || async {
+        let r = a.row(&t.id).await?;
+        matches!(r.state, TorrentState::Downloading | TorrentState::Seeding).then_some(())
+    })
+    .await;
+    assert_eq!(a.h.diagnostics().rechecks, rechecks, "nothing hashed again");
+    assert!(a.row(&t.id).await.unwrap().done_bytes >= done, "nothing lost");
+    wait_done(&a, &t.id, 60).await;
+    t.verify(a.dir.path(), &[]);
+}
+
+/// A store whose commits take a while once `slow` is set: what a busy disk does to the writer thread.
+struct SlowCommits {
+    inner: MemStore,
+    slow: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Store for SlowCommits {
+    fn load_torrents(&self) -> Result<Vec<persist::StoredTorrent>, persist::StoreError> {
+        self.inner.load_torrents()
+    }
+    fn load_resume(&self, id: &api::TorrentId) -> Result<Option<persist::ResumeRecord>, persist::StoreError> {
+        self.inner.load_resume(id)
+    }
+    fn load_torrent_file(&self, id: &api::TorrentId) -> Result<Option<std::sync::Arc<[u8]>>, persist::StoreError> {
+        self.inner.load_torrent_file(id)
+    }
+    fn load_peers(&self, id: &api::TorrentId) -> Result<Vec<std::net::SocketAddr>, persist::StoreError> {
+        self.inner.load_peers(id)
+    }
+    fn load_dht_state(&self) -> Result<Option<Vec<u8>>, persist::StoreError> {
+        self.inner.load_dht_state()
+    }
+    fn commit(&self, batch: persist::Batch) -> Result<(), persist::StoreError> {
+        if self.slow.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(1_500));
+        }
+        self.inner.commit(batch)
+    }
+    fn timing_store(&self) -> Box<dyn seedwell_tracker::store::TimingStore + Send> {
+        self.inner.timing_store()
+    }
+}
+
+/// The failure: a torrent started again while the record its stop left is on its way to the store (handed to the
+/// writer thread, whose commit has not finished) reads the record before it from the store: it hashes again the
+/// pieces it had since, and a finished download whose files had not moved yet is taken for one that never finished.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restart_while_the_stops_record_is_written_starts_from_it() {
+    // 8 MB at 1 MB/s: the pause lands mid-download even after a stall of seconds (a complete torrent gets no new
+    // actor on resume, so this test would wait for one in vain).
+    let t = standard_torrent(8_000_000, None, false, 912);
+    let seeder = seeded(&t, |c| c.up_limit = Some(1_000_000)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = test_config(dir.path());
+    c.persist_debounce = Duration::from_millis(1);
+    // No resume record while it downloads: the store has only what came before the pause.
+    c.resume_interval = Duration::from_secs(600);
+    let slow = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let store = MemStore::new();
+    let engine = Engine::start(c, std::sync::Arc::new(SlowCommits { inner: store.clone(), slow: slow.clone() })).await.unwrap();
+    let a = Node { h: engine.handle(), engine: Some(engine), store, dir };
+    a.h.add_torrent_file(t.bytes.clone(), AddOptions { peers: vec![seeder.addr()], ..Default::default() }).await.unwrap();
+    wait_for("some data", 30, || async { (a.row(&t.id).await?.done_bytes > 1_000_000).then_some(()) }).await;
+    // From now on every commit takes 1.5 s: the stop's record reaches the writer at once and the store much later.
+    slow.store(true, Ordering::Relaxed);
+    a.h.pause(&[t.id]);
+    wait_for("paused", 10, || async { (a.state(&t.id).await? == TorrentState::Paused).then_some(()) }).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let (rechecks, spawned) = (a.h.diagnostics().rechecks, a.h.diagnostics().actors_spawned);
+    let done = a.row(&t.id).await.unwrap().done_bytes;
+    assert!(done < t.total(), "the pause came after the download finished");
+
+    a.h.resume(&[t.id]);
+    wait_for("a new start", 10, || async { (a.h.diagnostics().actors_spawned > spawned).then_some(()) }).await;
+    wait_for("running again", 10, || async {
+        let r = a.row(&t.id).await?;
+        matches!(r.state, TorrentState::Downloading | TorrentState::Seeding).then_some(())
+    })
+    .await;
+    assert_eq!(a.h.diagnostics().rechecks, rechecks, "nothing hashed again");
+    assert!(a.row(&t.id).await.unwrap().done_bytes >= done, "nothing lost");
+    slow.store(false, Ordering::Relaxed);
+    wait_done(&a, &t.id, 60).await;
+    t.verify(a.dir.path(), &[]);
 }

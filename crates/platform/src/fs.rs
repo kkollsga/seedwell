@@ -8,7 +8,7 @@ mod trash;
 mod yielding;
 
 pub use trash::{OtherVolume, TrashError, TrashPlace, Trashed, move_to_trash, system_trash, trash_check};
-pub use yielding::{YieldingFile, open_yielding, test_while_reading};
+pub use yielding::{YieldingFile, on_read_without_oplock, open_yielding, test_while_reading};
 
 /// Read exactly `buf.len()` bytes at `offset`, without using or moving a shared cursor on Unix.
 ///
@@ -963,6 +963,82 @@ pub fn folds_case(dir: &Path) -> bool {
     }
 }
 
+/// The raw Windows errors of a network volume that cannot be reached now: a mapped drive that is
+/// "Disconnected" (`net use`), a share whose server is off or gone, a connection that dropped.
+/// Each one says the place is not reachable, never that a file in it was deleted.
+const UNREACHABLE_VOLUME_CODES: [i32; 13] = [
+    51,   // ERROR_REM_NOT_LIST: "Windows cannot find the network path" (the server is off)
+    53,   // ERROR_BAD_NETPATH: the network path was not found
+    55,   // ERROR_DEV_NOT_EXIST: the network resource or device is no longer available
+    59,   // ERROR_UNEXP_NET_ERR: an unexpected network error
+    64,   // ERROR_NETNAME_DELETED: the network name is no longer available (dropped mid-call)
+    67,   // ERROR_BAD_NET_NAME: the network name (share) cannot be found
+    1201, // ERROR_CONNECTION_UNAVAIL: not connected, but a remembered connection (a mapped drive)
+    1203, // ERROR_NO_NET_OR_BAD_PATH: the network provider is not available
+    1222, // ERROR_NO_NETWORK: the network is not present or not started
+    1231, // ERROR_NETWORK_UNREACHABLE: the network location cannot be reached
+    1232, // ERROR_HOST_UNREACHABLE: the server cannot be reached
+    1326, // ERROR_LOGON_FAILURE: what a disconnected mapped drive answers an open with
+    2250, // ERROR_NOT_CONNECTED: this network connection does not exist
+];
+
+/// Whether `e` means the volume a path is on cannot be reached now, as an unplugged disk: on Windows
+/// the network errors of a mapped drive that is disconnected or a share whose server is off
+/// (`UNREACHABLE_VOLUME_CODES`; such a drive answers opens with these, not with "not found"). Never
+/// elsewhere: a network mount that is gone on macOS or Linux leaves its mount point empty or absent,
+/// which already reads as not found.
+///
+/// Not part of [`is_not_found`] on purpose: callers that take "not found" for "deleted" (sync) must
+/// never take a disconnected drive for deleted files. Callers that decide "the location's volume is
+/// missing" (storage's `MissingRoot`) ask both.
+pub fn is_unreachable_volume(e: &io::Error) -> bool {
+    let Some(code) = e.raw_os_error() else { return false };
+    (cfg!(windows) && UNREACHABLE_VOLUME_CODES.contains(&code)) || stands_in_as_unreachable(code)
+}
+
+/// The raw OS errors live [`TreatAsUnreachable`] guards count as unreachable volumes (one entry per guard).
+#[cfg(feature = "testkit")]
+static TEST_UNREACHABLE: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
+
+fn stands_in_as_unreachable(code: i32) -> bool {
+    #[cfg(feature = "testkit")]
+    {
+        code != 0 && TEST_UNREACHABLE.lock().is_ok_and(|v| v.contains(&code))
+    }
+    #[cfg(not(feature = "testkit"))]
+    {
+        let _ = code;
+        false
+    }
+}
+
+/// **Tests only** (the `testkit` feature, which only dev-dependencies turn on): while the guard lives, the raw OS
+/// error `code` counts as an unreachable volume ([`is_unreachable_volume`]) on every system, so that a test can stand
+/// in for a disconnected network drive with an error it can make on demand (a symbolic link loop's `ELOOP`). It is
+/// process-wide while it lives, so pick a code the other tests of the process never meet.
+#[cfg(feature = "testkit")]
+#[must_use = "the stand-in ends when the guard is dropped"]
+pub struct TreatAsUnreachable(i32);
+
+#[cfg(feature = "testkit")]
+impl TreatAsUnreachable {
+    /// Starts counting `code` as an unreachable volume.
+    pub fn new(code: i32) -> Self {
+        TEST_UNREACHABLE.lock().unwrap_or_else(|p| p.into_inner()).push(code);
+        Self(code)
+    }
+}
+
+#[cfg(feature = "testkit")]
+impl Drop for TreatAsUnreachable {
+    fn drop(&mut self) {
+        let mut v = TEST_UNREACHABLE.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(i) = v.iter().position(|c| *c == self.0) {
+            v.swap_remove(i);
+        }
+    }
+}
+
 /// "Not found" also when a path component is a file: both mean the path is not there.
 pub fn is_not_found(e: &io::Error) -> bool {
     matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory)
@@ -1181,6 +1257,44 @@ mod tests {
             assert!(is_busy(&e), "{e} ({:?})", e.raw_os_error());
             drop(held);
             assert!(File::open(&from).is_ok());
+        }
+    }
+
+    /// The failure: a download whose folder is on a mapped network drive that is disconnected (`net use`:
+    /// "Disconnected", the NAS off) fails with a raw I/O error ("The user name or password is incorrect.", 1326)
+    /// instead of waiting for the drive as for an unplugged disk, because such a drive answers opens with network
+    /// errors, not "not found". The codes are Windows' own and count only there (on Unix 53, 55, 59, 64 and 67 are
+    /// other errors). Also fails when these errors start to read as "not found": sync takes that for deleted files.
+    #[test]
+    fn a_disconnected_network_drive_is_unreachable_never_not_found() {
+        for (code, name) in [
+            (51, "ERROR_REM_NOT_LIST"),
+            (53, "ERROR_BAD_NETPATH"),
+            (55, "ERROR_DEV_NOT_EXIST"),
+            (59, "ERROR_UNEXP_NET_ERR"),
+            (64, "ERROR_NETNAME_DELETED"),
+            (67, "ERROR_BAD_NET_NAME"),
+            (1201, "ERROR_CONNECTION_UNAVAIL"),
+            (1203, "ERROR_NO_NET_OR_BAD_PATH"),
+            (1222, "ERROR_NO_NETWORK"),
+            (1231, "ERROR_NETWORK_UNREACHABLE"),
+            (1232, "ERROR_HOST_UNREACHABLE"),
+            (1326, "ERROR_LOGON_FAILURE"),
+            (2250, "ERROR_NOT_CONNECTED"),
+        ] {
+            let e = io::Error::from_raw_os_error(code);
+            assert_eq!(is_unreachable_volume(&e), cfg!(windows), "{name} ({code})");
+            // std itself files ERROR_BAD_NETPATH and ERROR_BAD_NET_NAME under NotFound; nothing here adds to that.
+            if cfg!(windows) && !matches!(code, 53 | 67) {
+                assert!(!is_not_found(&e), "{name} ({code}) must not read as a deleted file");
+            }
+        }
+        // A file that is not there, or a lasting refusal, is not an unreachable volume.
+        for other in [io::ErrorKind::NotFound, io::ErrorKind::PermissionDenied, io::ErrorKind::StorageFull, io::ErrorKind::Other] {
+            assert!(!is_unreachable_volume(&io::Error::from(other)), "{other:?}");
+        }
+        for code in [2, 3, 5, 32] {
+            assert!(!is_unreachable_volume(&io::Error::from_raw_os_error(code)), "os error {code}");
         }
     }
 

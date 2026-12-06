@@ -52,6 +52,8 @@ import Observation
     @ObservationIgnored private var loading = false
     @ObservationIgnored private var saveTask: Task<Void, Never>?
     @ObservationIgnored private var lastSaved: AppSettings
+    /// Counts the reloads: a save that ends after one does not set `lastSaved` (the reload's read is newer).
+    @ObservationIgnored private var reloads = 0
     @ObservationIgnored private let clock = MacClock()
 
     init(core: Core) {
@@ -67,11 +69,14 @@ import Observation
         refreshVolumeWarnings()
     }
 
-    /// Re-reads everything from disk (a file was edited or the engine wrote a value back).
+    /// Re-reads everything from disk (a file was edited or the engine wrote a value back). Edits not saved yet (one
+    /// waiting out its moment before the save, or being saved) stay, on what was read: the core rebases them.
     func reload() {
+        reloads += 1
         let s = core.settingsLoad()
+        let shown = app != lastSaved ? core.settingsRebase(base: lastSaved, mine: app, onto: s) : s
         loading = true
-        app = s
+        app = shown
         loading = false
         lastSaved = s
         rulesDoc = core.rulesLoad()
@@ -440,15 +445,22 @@ import Observation
         guard s != lastSaved, s != saving else { return }
         saving = s
         let core = self.core
-        CoreCalls.inOrder({ await catching { try await core.settingsSave(settings: s) } }) { [weak self] r in
+        // Only what was changed here since the settings were read: a change made elsewhere meanwhile (the menu's speed
+        // limit, an agent's `settings set`) is kept.
+        let base = lastSaved
+        let reloadsThen = reloads
+        CoreCalls.inOrder({ await catching { try await core.settingsSaveSince(base: base, settings: s) } }) { [weak self] r in
             guard let self else { return }
             if saving == s { saving = nil }
             switch r {
             case .failure(let error): noteSaveFailed(error)
             case .success:
                 problems = []
-                let old = lastSaved
-                lastSaved = s
+                let old = base
+                // A reload meanwhile read the file anew (with a change made elsewhere, perhaps with this save) and
+                // rebased the window's edits on it: that read stays what the edits are measured from. Set back to `s`,
+                // a change made elsewhere would count as the window's own and be written back over a later one.
+                if reloads == reloadsThen { lastSaved = s }
                 refreshVolumeWarnings()
                 applied?(s)
                 if old.network.listenPort != s.network.listenPort { watchPortChange() }
@@ -467,14 +479,15 @@ import Observation
 
     /// Quit: the settings not saved yet (`nil`: none), for the shutdown to write before the engine stops. Nothing more is
     /// saved from here.
-    func takeUnsaved() -> AppSettings? {
+    func takeUnsaved() -> (base: AppSettings, settings: AppSettings)? {
         saveTask?.cancel()
         let s = app
         // A save started from here may not have reached the core yet (the main thread no longer runs once the quit
         // waits): written again, the same file.
         guard s != lastSaved else { return nil }
+        let base = lastSaved
         lastSaved = s
-        return s
+        return (base, s)
     }
 
     // MARK: Folder sync (its own settings, in sync.toml)

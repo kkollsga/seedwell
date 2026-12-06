@@ -56,10 +56,12 @@ pub enum FetchWait {
 /// How long sessions may take to come up (after the service starts, the network changes or a session begins) before a
 /// fetch whose content no connected device has gives up (SPEC §7G.11).
 pub const FETCH_GRACE: Duration = Duration::from_secs(3);
-/// How long a fetch may get none of the content from the connected devices that have it before it gives up.
+/// How long a fetch may get none of its own bytes further before it gives up (but while all of it is here to record:
+/// the count starts anew when that ends).
 pub const FETCH_STALL: Duration = Duration::from_secs(30);
-/// A fetch nobody waited on for this long counts its [`FETCH_STALL`] anew when it is waited on again.
-const FETCH_FORGOTTEN: Duration = Duration::from_secs(2);
+/// How long a fetch may get none of its own bytes further before it gives up, whatever it waits on, counted from the
+/// host's first ask: inside the 60 s Windows' Cloud Files gives a fetch that reports nothing.
+pub const FETCH_CAP: Duration = Duration::from_secs(50);
 
 /// Where a fetch stands ([`SyncHandle::fetch_state`]).
 #[derive(Default)]
@@ -68,25 +70,16 @@ struct FetchState {
     here: bool,
     /// Something not here is still asked for.
     wanted: bool,
-    /// Files here (below a folder): one more counts as getting further.
-    here_count: u64,
     /// Every file asked for and not here has all its bytes here already, waiting for the pull round that places and
     /// records it (none from the devices that have it is to come any more).
     recording: bool,
-    /// This device, not the devices that have it, holds the whole fetch up now ([`Waits::held_here`]): no stall is
-    /// counted meanwhile.
-    held_here: bool,
-    /// How far the lanes the fetch's files are in got: for a lane its files wait their turn in, the batches it took
-    /// and the bytes of the batch it runs (from whichever devices); for the builds' lane, with a file of it queued or
-    /// running there, the local parts its builds got through ([`seedwell_sync::lazy::Streams::local_steps`]). A lane
-    /// that gets nowhere does not change it.
-    queue_mark: (u64, u64, u64),
+    /// The fetch's own bytes here: of its files here, and in the temp files of those not here yet (what their jobs
+    /// hold). The one measure of it getting further ([`crate::shared::FetchWatch::high`]).
+    bytes_here: u64,
     /// The devices that hold what is asked for and is not here.
     holders: std::collections::BTreeSet<ShortId>,
     /// Files no device can give right now.
     unavailable: Vec<String>,
-    /// What its files wait on.
-    waits: Waits,
     /// Where its files not here are, for a give-up to say.
     places: Places,
     /// The pass owed to its request when read: how many pull passes had begun when the core took it, and how many were
@@ -117,35 +110,6 @@ impl Places {
         if first.len() < 3 {
             first.push(path.to_string());
         }
-    }
-}
-
-/// What the files a fetch waits for wait on ([`SyncHandle::fetch_state`]), by where each is now. Lanes: `[builds, streams]`.
-#[derive(Clone, Copy, Debug, Default)]
-struct Waits {
-    /// A file not finished waits on the devices: its job runs in a lane's batch (its bytes asked), or it is in no lane
-    /// and no pass this device owes it is pending (a job cut off, waiting for the pull's retry; or the ignore file's).
-    on_devices: bool,
-    /// A file not finished is in no lane, and a pull pass begun after the fetch's request is not over yet: the pass
-    /// that queues its job is this device's work.
-    pass_pending: bool,
-    /// A file has all its bytes here, out of every lane's batch: it waits for the round that places it.
-    to_place: bool,
-    /// Per lane: a file not finished waits its turn there.
-    queued: [bool; 2],
-    /// Per lane: its batch has every byte and is only ending (its flushes).
-    ending: [bool; 2],
-    /// The folder is paused: nothing goes on there, nothing is this device's wait.
-    paused: bool,
-}
-
-impl Waits {
-    /// This device alone holds the fetch up: no file of it waits on the devices, and something it waits for is this
-    /// device's own work going on (a pass that queues its jobs, a file to place, a batch ending in a lane its files
-    /// wait in). A batch ending in a lane none of its files wait in, or a file to place, never hides a file that waits
-    /// on a device.
-    fn held_here(&self) -> bool {
-        !self.paused && !self.on_devices && (self.pass_pending || self.to_place || (0..2).any(|k| self.queued[k] && self.ending[k]))
     }
 }
 
@@ -339,8 +303,9 @@ impl SyncHandle {
         if !f.on_demand {
             return Ok(());
         }
-        // A request still on its way to the core is not made (the core may run it after this cancel).
-        lock(&f.fetches).requesting.remove(path);
+        // A request still on its way to the core is not made (the core may run it after this cancel), and nothing of the
+        // fetches of it, or of the paths below it, stays noted.
+        lock(&f.fetches).forget_below(path);
         let p = path.to_string();
         self.with_core(&f, move |c| c.cancel_request(&p)).await?;
         Ok(())
@@ -360,49 +325,41 @@ impl SyncHandle {
     /// Fetches `path` (a file, or every file below a folder) and waits for it at most `wait` (SPEC §7G.11): here
     /// ([`FetchWait::Here`]), or still coming from the connected devices that have it ([`FetchWait::Coming`]: ask again
     /// to wait on). The caller keeps no timer: the fetch gives up itself, with [`OnDemandError::NotHereYet`], and takes
-    /// its request back (what is pinned stays wanted), as soon as
-    /// - no connected device has the content and none may be coming up: past [`FETCH_GRACE`] after the service
-    ///   started, the network changed or the last session began (sessions come up, link their folders, send their
-    ///   index);
-    /// - or it got no further for [`FETCH_STALL`] while it was waited on. The stall clock starts again whenever
-    ///   - its mark moves: bytes from the connected devices that hold what is left of it; a file of it here; for a lane
-    ///     a file of it waits its turn in, the lane taking another batch or bytes of the batch it runs coming (from
-    ///     whichever devices); for the builds' lane with a file of it queued or running, a build getting through its
-    ///     local part (a virus scanner reading each of hundreds of files);
-    ///   - or this device alone holds it up: no file of it not yet whole runs in a lane's batch, nor is in no lane
-    ///     while no pass is owed to it; and a pull pass begun after its request is not over (its jobs are not queued
-    ///     yet), or a file of it with every byte waits for the round that places it, or a lane a file of it waits its
-    ///     turn in runs a batch that has every byte and is only ending (its flushes: seconds for many small files on a
-    ///     slow disk or under a virus scanner).
+    /// its request back (what is pinned stays wanted). The host's promise, per path, from its first ask until the
+    /// fetch is over or let go of (the gaps between the host's calls do not count it anew; a host that comes back
+    /// after longer than [`FETCH_CAP`] asks anew):
+    /// - **Getting further** is one thing only: more of the fetch's own bytes here than ever before: of its files, the
+    ///   ones below `path` seen not here and asked for since the first ask (in their temp files, and once placed).
+    ///   Nothing else counts: no file that was here already (freed meanwhile, or written here by the host or the
+    ///   user), no lane, no other file's or folder's traffic from the same device, and no retry that fetches the same
+    ///   bytes again.
+    /// - **Stall:** none further for [`FETCH_STALL`]: it gives up ("the devices that have it sent none of it"). The
+    ///   count never pauses, but while all of it is here and waits for the pull round that places and records it (a
+    ///   stream that ended, a build with no chunk left: [`seedwell_sync::lazy::Streams::finished`]), whether the
+    ///   device it came from is still connected or not, and while its request is on its way to the folder's core: those
+    ///   waits are this device's own and their time does not count, so a recording that ends without placing it (its
+    ///   temp file gone, a placing that failed) goes on with the stall where it was before the recording.
+    /// - **Unreachable:** no connected device that shares the folder has what is left of it, this device is dialing
+    ///   none that has it (a dial counts whenever it began, until it connects or fails: a refusal ends it at once, a
+    ///   dial that hangs within `session::HANDSHAKE_TIMEOUT`; a new address learned meanwhile is a new dial), and it is
+    ///   past [`FETCH_GRACE`] after the service started, a folder opened, the network changed or the last session began
+    ///   (sessions come up, link their folders, send their index): it gives up at once ("no device that has it is
+    ///   connected").
+    /// - **Cap:** none further for [`FETCH_CAP`], counted from the first ask: it gives up whatever it waits on (its
+    ///   request still on its way to a core that a pull round holds, all of it here to record, dials, this device's
+    ///   own work), inside the 60 s Windows' Cloud Files gives a fetch that reports nothing.
     ///
-    ///   None of these hides a device that stopped sending for ever. Bytes, files here and local parts are each
-    ///   finite work, done once per job, and the pull's retries of a job come further and further apart (up to 5
-    ///   minutes, past [`FETCH_STALL`]). A file that waits on a device (its bytes asked in a running batch, or out of
-    ///   every lane and owed no pass, as a job cut off and waiting for the pull's retry) keeps the second rule off,
-    ///   so a file to place or a batch ending elsewhere never covers it; a batch ending counts only in a lane the
-    ///   fetch's files wait in, and its queue moves on once it ended. A pass owed to a request is one pass, no longer
-    ///   owed once a file of the fetch is seen in a lane (its jobs are queued: one cut off later waits on the devices),
-    ///   and passes always come (the request wakes one, a file still needed sets the retry). Local parts count only
-    ///   the builds' lane's (not the ignore file's job, which runs beside the lanes). A lane whose batch is stuck on a
-    ///   device that sends nothing moves neither mark nor ending, so a file queued behind it gives up too; that batch
-    ///   itself ends within the requests' timeout.
-    ///
-    /// The hosts rely on it: Windows' Cloud Files cancels a fetch that reports nothing for 60 s, and Explorer shows a
-    /// give-up as an error; a folder of many small files fetched in batches must answer coming while its later batches
-    /// wait their turn.
-    ///
-    /// Never while all of it is here and waits for the pull round that places and records it (a stream that ended, a
-    /// build with no chunk left: [`seedwell_sync::lazy::Streams::finished`]): that answers coming until the record is
-    /// committed, then here, whether the device it came from is still connected or not. A paused folder places nothing,
-    /// so there the usual rules apply.
+    /// A network change forgets the dials begun before it (they may hang until they time out): the devices are
+    /// dialed again at once. Explorer shows a give-up as an error; a fetch that keeps getting bytes (a folder of many
+    /// files in batches, in both lanes, from several devices) answers coming for as long as it does.
     ///
     /// A version no device can give at all is [`OnDemandError::Unavailable`] at once.
     ///
     /// Returns within about `wait` whatever the folder's core is doing: the core is needed only to make the request,
     /// and a pull round holds it while it downloads (a whole window of files, minutes on a slow link). A request that
     /// stands already (every file not here is wanted) is not made again; one that has to be made is waited for until
-    /// `wait` ends and then left to go in by itself ([`FetchWait::Coming`]; the next call waits on it without giving
-    /// up). How far the file is meanwhile: [`Self::od_progress`].
+    /// `wait` ends (a `wait` past the cap gives up at the cap, as the next call would) and then left to go in by itself ([`FetchWait::Coming`]; the next call waits on it up to the cap,
+    /// and a give-up takes it back on its way). How far the file is meanwhile: [`Self::od_progress`].
     pub async fn od_fetch_wait(&self, id: &FolderId, path: &str, wait: Duration) -> Result<FetchWait, SyncError> {
         let end = Instant::now() + wait;
         // A full folder: here at its place, at once; never asked of a device, never waited for.
@@ -415,11 +372,16 @@ impl SyncHandle {
             return Err(super::on_demand(OnDemandError::Unavailable, format!("{path}: {}", seedwell_sync::ondemand::UNAVAILABLE)));
         }
         let f = self.on_demand_folder(id)?;
-        let (ask, requesting, stands) = {
+        let cap = *lock(&self.inner.ctx.fetch_cap);
+        let (ask, requesting, stands, capped_at) = {
             let mut x = lock(&f.fetches);
+            // Nothing of the fetches let go of stays noted.
+            x.sweep(Instant::now(), cap);
             x.asked += 1;
             let n = x.asked;
             x.asks.insert(path.to_string(), n);
+            // The fetch's clock starts at the host's first ask, its request still on its way to the core included.
+            let capped_at = x.look(path, Instant::now(), cap).0.since + cap;
             let requesting = x.requesting.contains_key(path);
             if !requesting {
                 // (A failure nobody waited on: this call makes the request again and finds out itself.)
@@ -428,7 +390,11 @@ impl SyncHandle {
             // Read with this ask noted, under the same lock a give-up's take-back holds while it takes the request back:
             // a request seen standing here is never taken back for an earlier ask after all.
             let stands = requesting || self.request_stands(&f, path)?;
-            (n, requesting, stands)
+            // A request on its way to the core: this device's own wait, not the devices' silence (the cap still counts).
+            if let Some(e) = x.watch.get_mut(path) {
+                e.held |= requesting || !stands;
+            }
+            (n, requesting, stands, capped_at)
         };
         if !requesting && !stands {
             lock(&f.fetches).requesting.insert(path.to_string(), ask);
@@ -445,7 +411,8 @@ impl SyncHandle {
                 }
                 r
             });
-            match tokio::time::timeout_at(end.into(), made).await {
+            // Waited for until `wait` ends, but never past the cap: there the wait below gives up on it.
+            match tokio::time::timeout_at(end.min(capped_at).into(), made).await {
                 Ok(r) => match r.map_err(io::Error::other)?.inspect_err(|_| {
                     let mut x = lock(&f.fetches);
                     x.request_failed.remove(path);
@@ -462,11 +429,18 @@ impl SyncHandle {
                     }
                 },
                 // The core is busy (a pull round): the request goes in when it is free.
-                Err(_) => return Ok(FetchWait::Coming { from: Vec::new(), unavailable: Vec::new() }),
+                Err(_) if Instant::now() >= end => return Ok(FetchWait::Coming { from: Vec::new(), unavailable: Vec::new() }),
+                // The cap is reached first: the wait on the pending request gives up (and takes it back).
+                Err(_) => {}
             }
         }
         loop {
-            let st = self.fetch_state(&f, path)?;
+            // (Its own files, out of the shared note while they are read: a call at the same time finds none and
+            // counts less, never more.)
+            let mut own = lock(&f.fetches).own.remove(path).unwrap_or_default();
+            let st = self.fetch_state(&f, path, &mut own);
+            lock(&f.fetches).put_own_back(path, own);
+            let st = st?;
             // A file that became one no device can give meanwhile says so at once.
             if st.unavailable.iter().any(|p| p == path) {
                 Self::fetch_over(&f, path);
@@ -476,14 +450,47 @@ impl SyncHandle {
                 Self::fetch_over(&f, path);
                 return Ok(FetchWait::Here(Fetched { path: abs(&f.root, path), unavailable: st.unavailable }));
             }
-            // Its request is still on its way to the core (an earlier call made it): waited for, never given up on; and
-            // one that failed says why.
+            // Its request is still on its way to the core (an earlier call made it): waited for up to the cap, counted
+            // from the first ask (a core held for longer, by a pull round that does not end, is a fetch that got no
+            // further); and one that failed says why.
             let pending = {
                 let mut x = lock(&f.fetches);
                 let pending = x.requesting.contains_key(path);
                 if !pending && let Some(e) = x.request_failed.remove(path) {
                     Self::fetch_left(&mut x, path, ask);
                     return Err(e);
+                }
+                let now = Instant::now();
+                let capped = pending && {
+                    let (e, gap) = x.look(path, now, cap);
+                    // (On its way to the core: none of it counts toward the stall.)
+                    e.quiet = (e.quiet + gap).min(now);
+                    e.held = true;
+                    now.duration_since(e.since) >= cap
+                };
+                if capped {
+                    // Taken back with the folder's core, off the answer's way, as the stall's give-up does: it runs after
+                    // a request that took the core first (and cancels what that made), or before it (and the request,
+                    // no longer noted, is not made). Not if the path was asked for again meanwhile.
+                    let (h, f2, p) = (self.clone(), f.clone(), path.to_string());
+                    tokio::spawn(async move {
+                        let f3 = f2.clone();
+                        let _ = h
+                            .with_core(&f2, move |c| {
+                                let mut x = lock(&f3.fetches);
+                                if x.asks.get(&p) == Some(&ask) {
+                                    x.requesting.remove(&p);
+                                    Self::fetch_left(&mut x, &p, ask);
+                                    drop(x);
+                                    c.cancel_request(&p)?;
+                                }
+                                Ok(())
+                            })
+                            .await;
+                    });
+                    let why = "it got no further for too long";
+                    eprintln!("seedwell sync: {path}: the fetch gave up ({why}): its request never reached the folder");
+                    return Err(super::on_demand(OnDemandError::NotHereYet, format!("{path}: not here yet ({why})")));
                 }
                 pending
             };
@@ -497,39 +504,29 @@ impl SyncHandle {
             // Who can give it: the connected devices that hold it and share the folder on their session.
             let asked: Vec<Arc<crate::shared::PeerHandle>> =
                 self.inner.ctx.registry.peers().into_iter().filter(|p| st.holders.contains(&p.device.short()) && p.access(&f.id).is_some()).collect();
-            let data: u64 = asked.iter().map(|p| p.rx_bytes.load(std::sync::atomic::Ordering::Relaxed)).sum();
             let now = Instant::now();
-            let mark = (data, st.here_count, st.queue_mark);
-            let (stalled, watched) = {
+            let (stalled, capped, watched) = {
                 let stall = *lock(&self.inner.ctx.fetch_stall);
                 let mut w = lock(&f.fetches);
-                let e = w.watch.entry(path.to_string()).or_insert(FetchWatch { mark, since: now, seen: now, restarted: "the wait began" });
-                // Nobody waited on it for a while (a fetch let go of, a host that came back later): counted anew. And all
-                // of it is here, waiting for its record: nothing more is to come from the devices, so none is stalling;
-                // nor while this device holds it up (a file of it to place, a batch ending ahead of it in its lane).
-                let restarted = if now.duration_since(e.seen) > FETCH_FORGOTTEN {
-                    Some("nobody waited on it for a while")
-                } else if e.mark != mark {
-                    Some("it got further")
-                } else if st.recording {
-                    Some("all of it was here, to record")
-                } else if st.held_here {
-                    Some("this device held it up")
-                } else {
-                    None
-                };
-                if let Some(restarted) = restarted {
-                    *e = FetchWatch { mark, since: now, seen: now, restarted };
+                let (e, gap) = w.look(path, now, cap);
+                if st.bytes_here > e.high {
+                    (e.high, e.since, e.quiet, e.restarted) = (st.bytes_here, now, now, "it got further");
+                } else if e.held || st.recording {
+                    // All of it here to record (or its request on its way, before): this device's own wait, which does
+                    // not count toward the stall (the cap does not stop).
+                    e.quiet = (e.quiet + gap).min(now);
                 }
-                e.seen = now;
-                (!asked.is_empty() && now.duration_since(e.since) >= stall, *e)
+                e.held = st.recording;
+                (now.duration_since(e.quiet) >= stall, now.duration_since(e.since) >= cap, *e)
             };
             let settling = now < *lock(&self.inner.ctx.settling);
             // All of it is here and waits for the round that records it (a round late under load, a slow flush): coming,
-            // whoever is connected now.
-            let why = if st.recording {
+            // whoever is connected now, up to the cap.
+            let why = if capped {
+                Some("it got no further for too long")
+            } else if st.recording {
                 None
-            } else if asked.is_empty() && !settling {
+            } else if asked.is_empty() && !settling && !self.inner.ctx.reaching_any(&st.holders) {
                 Some("no device that has it is connected")
             } else if stalled {
                 Some("the devices that have it sent none of it for a while")
@@ -539,8 +536,9 @@ impl SyncHandle {
             if let Some(why) = why {
                 // Where its files were, so a give-up that should not have come explains itself (stderr: a test's output,
                 // the app's log).
-                let names: Vec<&str> = asked.iter().map(|p| p.name.as_str()).collect();
-                eprintln!("seedwell sync: {path}: the fetch gave up ({why}): {}", Self::fetch_explained(&f, &st, &watched, now, mark, &names));
+                let explained = Self::fetch_explained(&f, &st, &watched, now, &asked);
+                eprintln!("seedwell sync: {path}: the fetch gave up ({why}): {explained}");
+                *lock(&self.inner.ctx.last_give_up) = Some(explained);
                 // Taken back, so nothing is fetched for nobody; off the answer's way (the folder's core may be busy), and
                 // not if the path was asked for again meanwhile.
                 let (h, f2, p) = (self.clone(), f.clone(), path.to_string());
@@ -581,16 +579,28 @@ impl SyncHandle {
         // Kept in place, and asked for again: its placeholder lost the content behind the core's back.
         self.od_lost_in_place(f, path).await?;
         let (f2, p) = (f.clone(), path.to_string());
+        let pause = *lock(&self.inner.ctx.request_pause);
         let r = self
             .with_core(f, move |c| {
+                // The fetches are not held while the core makes it (in a big folder that takes seconds, and every other
+                // call and lane of the folder would wait on them). A give-up at the cap meanwhile takes it back through
+                // the core, so after this: nothing is made for nobody.
                 if lock(&f2.fetches).requesting.get(&p) != Some(&ask) {
                     return Ok(None);
                 }
+                if !pause.is_zero() {
+                    std::thread::sleep(pause);
+                }
                 let r = c.request(&p)?;
-                if matches!(r, Requested::Fetching(_)) {
-                    // (With the core held: a pass that begins after this count sees the request.)
-                    let begun = f2.pulls_begun.load(std::sync::atomic::Ordering::SeqCst);
-                    lock(&f2.fetches).passes.insert(p.clone(), begun);
+                let mut x = lock(&f2.fetches);
+                // In the core now: no longer on its way (a give-up from here on takes it back from the core).
+                if x.requesting.get(&p) == Some(&ask) {
+                    x.requesting.remove(&p);
+                    if matches!(r, Requested::Fetching(_)) {
+                        // (With the core held: a pass that begins after this count sees the request.)
+                        let begun = f2.pulls_begun.load(std::sync::atomic::Ordering::SeqCst);
+                        x.passes.insert(p.clone(), begun);
+                    }
                 }
                 Ok(Some(r))
             })
@@ -641,39 +651,29 @@ impl SyncHandle {
     /// noted of it goes, unless the path was asked for again since (that fetch goes on with it).
     fn fetch_left(x: &mut crate::shared::Fetches, path: &str, ask: u64) {
         if x.asks.get(path) == Some(&ask) {
-            x.asks.remove(path);
-            x.watch.remove(path);
-            x.passes.remove(path);
+            x.forget(path);
         }
     }
 
     /// The fetch of `path` is over (here, or not to be waited for).
     fn fetch_over(f: &FolderShared, path: &str) {
-        let mut x = lock(&f.fetches);
-        x.watch.remove(path);
-        x.asks.remove(path);
-        x.passes.remove(path);
+        lock(&f.fetches).forget(path);
     }
 
     /// Where a fetch of `path` (a file, or every file below a folder) stands: a file no device can give counts as
     /// neither here nor waited for, and is listed. Read from one committed state: a file's record and what it needs
     /// read apart could straddle the commit of the round that places it (its record from before, not here; its need
     /// from after, none), and the fetch would find no device that has it just as it arrives.
-    fn fetch_state(&self, f: &FolderShared, path: &str) -> io::Result<FetchState> {
+    fn fetch_state(&self, f: &FolderShared, path: &str, own: &mut std::collections::HashSet<String>) -> io::Result<FetchState> {
         let view = f.index.snapshot()?;
         let mut st = FetchState { here: true, ..FetchState::default() };
-        // The batches the folder's lanes (builds, streams) run now, and how many each took.
-        let lanes: [(Vec<String>, u64); 2] = [&f.fetcher, &f.streamer].map(|l| {
-            let l = lock(l);
-            (l.current.clone(), l.taken)
-        });
-        let running: [std::collections::HashSet<&str>; 2] = [0, 1].map(|k| lanes[k].0.iter().map(String::as_str).collect());
-        let mut w = Waits { paused: f.paused.load(std::sync::atomic::Ordering::Relaxed), ..Waits::default() };
-        // Per lane: a file not finished runs in its batch.
-        let mut in_batch = [false; 2];
-        // Files asked for and not here, how many of those have all their bytes here, and whether one not finished is
-        // in no lane.
-        let (mut left, mut finished, mut outside) = (0u64, 0u64, false);
+        // The batches the folder's lanes (builds, streams) run now.
+        let lanes: [Vec<String>; 2] = [&f.fetcher, &f.streamer].map(|l| lock(l).current.clone());
+        let running: [std::collections::HashSet<&str>; 2] = [0, 1].map(|k| lanes[k].iter().map(String::as_str).collect());
+        // A file not finished is in a lane (its batch, or queued).
+        let mut in_lane = false;
+        // Files asked for and not here, and how many of those have all their bytes here.
+        let (mut left, mut finished) = (0u64, 0u64);
         let mut after: Option<String> = None;
         loop {
             let page = view.local_paths(path, after.as_deref(), 1000)?;
@@ -683,7 +683,11 @@ impl SyncHandle {
             for p in &page {
                 let Some(r) = view.local(p)?.filter(|r| !r.file.info.deleted) else { continue };
                 if !r.dataless {
-                    st.here_count += u64::from(r.file.info.kind == seedwell_sync_proto::model::FileKind::File);
+                    // One of the fetch's own, placed: its temp bytes became its bytes here (no step back). A file that
+                    // was here before (written here, or here all along) never counts.
+                    if r.file.info.kind == seedwell_sync_proto::model::FileKind::File && own.contains(p) {
+                        st.bytes_here += r.file.info.size;
+                    }
                     continue;
                 }
                 if r.want && self.inner.ctx.fetch_read_gap.load(std::sync::atomic::Ordering::SeqCst) {
@@ -696,6 +700,9 @@ impl SyncHandle {
                 st.here = false;
                 st.wanted |= r.want;
                 if r.want {
+                    if !own.contains(p) {
+                        own.insert(p.clone());
+                    }
                     asked.push(p);
                     if let Some(n) = view.need(p)? {
                         st.holders.extend(n.holders);
@@ -705,6 +712,7 @@ impl SyncHandle {
             // Each lock once a page, none held with another: the jobs' state, then each lane's queue.
             let (done, idle): (Vec<bool>, Vec<bool>) = {
                 let jobs = seedwell_sync::lazy::lock(&f.jobs);
+                st.bytes_here += asked.iter().map(|p| jobs.here_of(p)).sum::<u64>();
                 asked
                     .iter()
                     .map(|p| {
@@ -730,67 +738,45 @@ impl SyncHandle {
                 let lane = (0..2).find(|&k| running[k].contains(p.as_str()));
                 if done[i] {
                     finished += 1;
-                    w.to_place |= lane.is_none();
                     st.places.add(if lane.is_some() { 2 } else { 3 }, p);
                 } else if placed[i] {
                     // Here now (the next read finds it so): nothing of it is to come from anyone.
                     finished += 1;
-                    st.here_count += 1;
                     st.places.add(7, p);
                 } else if let Some(k) = lane {
                     // (Its bytes are asked now, also if a later job of it waits its turn too.)
-                    in_batch[k] = true;
+                    in_lane = true;
                     st.places.add(k, p);
                 } else if let Some(k) = (0..2).find(|&k| queued[k][i]) {
-                    w.queued[k] = true;
+                    in_lane = true;
                     st.places.add(4 + k, p);
                 } else {
-                    outside = true;
                     st.places.add(6, p);
                 }
             }
             after = Some(last);
         }
-        {
-            let jobs = seedwell_sync::lazy::lock(&f.jobs);
-            for (k, (batch, taken)) in lanes.iter().enumerate() {
-                w.ending[k] = !batch.is_empty() && batch.iter().all(|p| jobs.finished(p));
-                if w.queued[k] {
-                    st.queue_mark.0 += taken;
-                    st.queue_mark.1 += batch.iter().map(|p| jobs.here_of(p)).sum::<u64>();
-                }
-            }
-            if w.queued[0] || in_batch[0] {
-                st.queue_mark.2 = jobs.local_steps();
-            }
-        }
-        // In no lane: this device's wait while the pass that queues its job may still come; else the devices'.
-        // The pass is owed until one begun after the request is over, or a file of the fetch is seen in a lane (a pass
-        // queued its jobs: one cut off later waits on the devices and the pull's retry, not on a pass owed).
+        // The pass owed to the fetch's request, for a give-up to say: until one begun after the request is over, or a
+        // file of the fetch is seen in a lane (a pass queued its jobs).
         {
             let mut x = lock(&f.fetches);
             if let Some(&s) = x.passes.get(path) {
-                let in_lane = w.queued.iter().chain(&in_batch).any(|b| *b);
                 let over = f.pulls_over.load(std::sync::atomic::Ordering::SeqCst);
                 st.pass = Some((s, over));
                 if in_lane || over > s {
                     x.passes.remove(path);
-                } else {
-                    w.pass_pending = outside;
                 }
             }
         }
-        w.on_devices = in_batch.iter().any(|b| *b) || (outside && !w.pass_pending);
         // (Not in a paused folder: no round places anything there until it goes on.)
-        st.recording = left > 0 && finished == left && !w.paused;
-        st.held_here = !st.here && w.held_here();
-        st.waits = w;
+        st.recording = left > 0 && finished == left && !f.paused.load(std::sync::atomic::Ordering::Relaxed);
         Ok(st)
     }
 
     /// A fetch's state in words, for a give-up to say: where its files not here are (with the jobs' state of those to
-    /// place or in no lane), what they wait on, the pass owed to its request, and how far it got and since when.
-    fn fetch_explained(f: &FolderShared, st: &FetchState, watched: &FetchWatch, now: Instant, mark: (u64, u64, (u64, u64, u64)), from: &[&str]) -> String {
+    /// place or in no lane), the pass owed to its request, and how far it got and since when.
+    /// `from`: the connected devices that have it, each with when its last answer came and what is asked of it.
+    fn fetch_explained(f: &FolderShared, st: &FetchState, watched: &FetchWatch, now: Instant, from: &[Arc<crate::shared::PeerHandle>]) -> String {
         let mut places = Vec::new();
         {
             let jobs = seedwell_sync::lazy::lock(&f.jobs);
@@ -809,14 +795,14 @@ impl SyncHandle {
             None => "none owed".to_string(),
         };
         format!(
-            "{places}; waits on {:?}; pass {pass}; recording {}, held here {}; {} here; nothing new for {:?} (counted from when {}); \
-             mark {mark:?}; from {from:?}",
-            st.waits,
+            "{places}; pass {pass}; recording {}; {} bytes here (most {}); nothing new for {:?} (counted from when {}); \
+             from [{}]",
             st.recording,
-            st.held_here,
-            st.here_count,
+            st.bytes_here,
+            watched.high,
             now.duration_since(watched.since),
             watched.restarted,
+            from.iter().map(|p| p.answering(now)).collect::<Vec<_>>().join(" | "),
         )
     }
 
@@ -975,7 +961,9 @@ impl SyncHandle {
     }
 
     /// The user's new or changed file at `path`, whose content the host has at `from`: copied into the cache
-    /// (written aside, then renamed), with any missing folders above it, and recorded as this device's version.
+    /// (written aside, then renamed), with any missing folders above it, and recorded as this device's version. The copy
+    /// and its read (hash) are made with the folder's core free, so the host's other calls for the folder answer while a
+    /// big file is read in; where it goes is decided before and again after (with the core).
     ///
     /// `base` is the item's `content_version` the user's edit started from, `None` for a new file. When the item moved on since (another device's version came first), or a new file's path is taken now,
     /// the content becomes a conflict copy named as a full folder names one, and the version there stays: one copy for
@@ -995,13 +983,19 @@ impl SyncHandle {
         let device = lock(&self.inner.ctx.device_name).clone();
         let placed = f.placed.clone();
         // A delete at this name a moment ago (a save by replace) waits for this write however long the file takes to
-        // read in (SPEC §7G.11): marked from here, the wait for the core included, until the closure is done or dropped.
-        let writing = f.replacing.writing(path);
+        // read in (SPEC §7G.11): marked from here, the waits for the core included, until the last step is done or
+        // dropped.
+        let writing = Arc::new(f.replacing.writing(path));
         let wait = *lock(&f.write_wait);
+        let read_hold = self.inner.ctx.write_read_hold.clone();
+        let crosses = self.inner.ctx.write_crosses.load(std::sync::atomic::Ordering::SeqCst);
+        let rename_crosses = self.inner.ctx.write_rename_crosses.load(std::sync::atomic::Ordering::SeqCst);
         let full = !f.on_demand;
-        let written = self
-            .with_core(&f, move |c| {
-                let _writing = writing;
+        // Where the content goes, decided with the core: before it is read, and again once it is (the folder may have
+        // moved on meanwhile: another device's version came first, the name was taken).
+        let decide = {
+            let (root, p, from, placed) = (root.clone(), p.clone(), from.clone(), placed.clone());
+            move |c: &mut FolderCore| -> Result<WriteTo, HostError> {
                 // A full folder's place is the user's: what is there now decides, not only what its scan recorded so far.
                 // The file at the name gone from its place while its record lives (the hub moved it to the Trash a moment
                 // ago, a save by replace or the Finder's Replace, or the user deleted it there): the new file takes the
@@ -1023,7 +1017,7 @@ impl SyncHandle {
                     && let Some(pl) = &placed
                     && adopted_already(pl, c.store(), &p, &from)?
                 {
-                    return Ok(p);
+                    return Ok(WriteTo::Done(p.clone()));
                 }
                 // Checked first: a refused write leaves the cache as it was.
                 let to = if replaces {
@@ -1051,7 +1045,7 @@ impl SyncHandle {
                     && let Some(r) = c.store().local(&p)?.filter(|r| seedwell_sync::ondemand::live(r) && r.file.info.kind == seedwell_sync_proto::model::FileKind::File)
                     && host_file_holds_version(&*core, &r, &from, same_file(&p))?
                 {
-                    return Ok(p);
+                    return Ok(WriteTo::Done(p.clone()));
                 }
                 let store = c.store();
                 let holds_copy = &mut |i: &seedwell_sync_proto::model::FileInfo| match store.local(&i.path)? {
@@ -1061,7 +1055,7 @@ impl SyncHandle {
                 if edit_moved_on && let Some(r) = seedwell_sync::ondemand::copy_holding(c.store(), &p, holds_copy)? {
                     let copy = r.file.info.path.clone();
                     if !r.dataless {
-                        return Ok(copy);
+                        return Ok(WriteTo::Done(copy));
                     }
                     // The copy's content is not here any more (freed, or another device's copy): the host's bytes,
                     // checked against its hashes once copied, are its content here again (as `od_local_change` asks:
@@ -1087,26 +1081,108 @@ impl SyncHandle {
                     if placed_copy? {
                         c.scan(&copy)?;
                         c.host_show(&p)?;
-                        return Ok(copy);
+                        return Ok(WriteTo::Done(copy));
                     }
                 }
                 make_parents(c, &root, &to)?;
-                let target = abs(&root, &to);
-                let tmp = abs(&root, &seedwell_sync::pull::temp_path(&to));
-                // The user's file, which another program may be writing: never locked against it (Windows), and a copy
-                // that overlapped a write is made again or refused for now, never recorded. On APFS a clone: the
-                // host's copy and the cache share their blocks.
-                seedwell_platform::fs::copy_shared(&from, &tmp)?;
+                Ok(WriteTo::Path(to))
+            }
+        };
+        let decide_again = decide.clone();
+        let w = writing.clone();
+        let first = self
+            .with_core(&f, move |c| {
+                let _writing = w;
+                Ok(match decide(c)? {
+                    WriteTo::Done(q) => Err(q),
+                    // (Cut as a scan there would cut it: with the tier of the record at that name.)
+                    WriteTo::Path(to) => Ok((c.store().local(&to)?.and_then(|r| r.tier), to)),
+                })
+            })
+            .await?;
+        let (memo, first_to) = match first {
+            Ok(first) => first,
+            Err(done) => {
+                taken_up(&f, &done);
+                return Ok(done);
+            }
+        };
+        // The content is copied into the cache and read (hashed) with the core free: a big file takes minutes, and the
+        // host's other calls for this folder (an eviction, a delete, a fetch's request) answer meanwhile. Aside under a
+        // name of its own in the folder's state folder (never scanned): not the pull's temp name for the file, which a
+        // download of another device's version of it writes and renames into place meanwhile. Where the folder it goes
+        // in is another volume than the state folder (a drive mounted inside the folder), beside it under a name of
+        // its own instead: renamed into place from there, it keeps what was read, where a copy across would be made
+        // and read again with the core held.
+        let (cache_root, w, at_hold) = (root.clone(), writing.clone(), self.inner.ctx.writes_at_hold.clone());
+        let inner = self.inner.clone();
+        let (aside, beside, hashed) = tokio::task::spawn_blocking(move || -> io::Result<_> {
+            let _writing = w;
+            writing_dir(&cache_root)?;
+            let beside = crosses || volumes_apart(&cache_root, &first_to);
+            let tmp_rel = if beside { written_near(&first_to) } else { written_aside() };
+            let aside = Aside(Some(abs(&cache_root, &tmp_rel)));
+            // The user's file, which another program may be writing: never locked against it (Windows), and a copy that
+            // overlapped a write is made again or refused for now, never recorded. On APFS a clone: the host's copy and
+            // the cache share their blocks.
+            seedwell_platform::fs::copy_shared(&from, aside.path())?;
+            if read_hold.load(std::sync::atomic::Ordering::SeqCst) {
+                at_hold.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                while read_hold.load(std::sync::atomic::Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                at_hold.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            let cache = seedwell_sync::fs::StdFs::new(cache_root);
+            let meta = cache.lstat(&tmp_rel)?.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "the copy went away"))?;
+            let hashed = seedwell_sync::scan::HashTask::written(&tmp_rel, &meta, memo).run(&cache);
+            Ok((aside, beside, hashed))
+        })
+        .await
+        .map_err(io::Error::other)??;
+        let written = self
+            .with_core(&f, move |c| {
+                let _writing = writing;
+                let to = match decide_again(c)? {
+                    WriteTo::Done(q) => return Ok(q),
+                    WriteTo::Path(to) => to,
+                };
                 // Kept in place: the new content is the cache's until the host fills the placeholder with it
                 // (`od_hydrated`), whose note stays as a record of what it held.
                 if let Some(pl) = &placed {
                     pl.let_go(&to)?;
                 }
-                std::fs::rename(&tmp, &target)?;
+                let target = abs(&root, &to);
+                let moved = if (crosses && !beside) || rename_crosses {
+                    Err(io::Error::from(io::ErrorKind::CrossesDevices))
+                } else {
+                    std::fs::rename(aside.path(), &target)
+                };
+                match moved {
+                    Ok(()) => aside.placed(),
+                    // Last resort, and slow: the folder it goes in is another volume than where it was read in (a drive
+                    // mounted there after the read began, or the name it lands on moved to one meanwhile). Copied beside
+                    // it with the core held, then renamed there; the new file is not the one read, so it is read again
+                    // with the core held too (a big file: minutes). The aside copy goes when this ends.
+                    Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {
+                        let near = Aside(Some(abs(&root, &written_near(&to))));
+                        seedwell_platform::fs::copy_shared(aside.path(), near.path())?;
+                        std::fs::rename(near.path(), &target)?;
+                        near.placed();
+                    }
+                    Err(e) => return Err(e.into()),
+                }
                 if !wait.is_zero() {
                     std::thread::sleep(wait);
                 }
-                if to == p { c.host_written(&to) } else { c.host_written_copy(&to, &p) }?;
+                // Recorded from what was read, as long as it is that file still and was cut as a scan would cut it at the
+                // name it landed on (a conflict copy's name has no record, nor its tier).
+                let tier_there = c.store().local(&to)?.and_then(|r| r.tier);
+                let pre = c.fs().lstat(&to)?.filter(|_| tier_there == memo).and_then(|m| hashed.renamed(&to, &m));
+                if pre.is_none() {
+                    inner.ctx.writes_read_again.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                if to == p { c.host_written_hashed(&to, pre) } else { c.host_written_copy_hashed(&to, &p, pre) }?;
                 Ok(to)
             })
             .await?;
@@ -1663,6 +1739,101 @@ pub(crate) fn check_kept(f: &FolderShared) {
     }
 }
 
+/// The folder of a host's writes being read in (`od_write`), under the folder's state folder.
+const WRITING_DIR: &str = "writing";
+
+/// This process's mark in the names of its writes aside (`<pid>-<n>`), and the next number.
+fn written_name() -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{}-{n}", std::process::id())
+}
+
+/// A name of its own for a host's write being read in, under [`WRITING_DIR`].
+fn written_aside() -> String {
+    format!("{STATE_DIR}/{WRITING_DIR}/{}.tmp", written_name())
+}
+
+/// A name of its own beside `to` (`.seedwell.writing-<pid>-<n>.tmp`: one of ours, which scans pass over, and which a
+/// scan keeps while this process runs: [`seedwell_sync::scan::is_host_write_of_this_process`]), for a write that cannot
+/// be renamed from [`WRITING_DIR`] to `to` (another volume there). Not the pull's temp name for `to`.
+fn written_near(to: &str) -> String {
+    let name = format!(".seedwell.writing-{}.tmp", written_name());
+    match to.rsplit_once('/') {
+        Some((dir, _)) => format!("{dir}/{name}"),
+        None => name,
+    }
+}
+
+/// Is the folder `to` goes in (made already) another volume than the folder's state folder (a drive mounted inside the
+/// folder)? Then a write read in under the state folder could not be renamed into place. `false` when either cannot be
+/// looked at (the rename says).
+fn volumes_apart(root: &Path, to: &str) -> bool {
+    let dir = abs(root, to);
+    let dir = dir.parent().unwrap_or(root);
+    match (seedwell_platform::fs::volume_id(&root.join(STATE_DIR)), seedwell_platform::fs::volume_id(dir)) {
+        (Ok(a), Ok(b)) => a != b,
+        _ => false,
+    }
+}
+
+/// Makes [`WRITING_DIR`] in the folder at `root`, in its state folder only: a folder whose state folder is not there
+/// (its place renamed or its drive away) is not available, and its write fails. Never the root or its state folder:
+/// that marker is what tells a folder that is missing from an empty one, and a full folder's scan would otherwise take
+/// every file away as deleted.
+fn writing_dir(root: &Path) -> io::Result<()> {
+    match std::fs::create_dir(root.join(STATE_DIR).join(WRITING_DIR)) {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Err(io::Error::new(io::ErrorKind::NotFound, "the folder is not available")),
+        r => r,
+    }
+}
+
+/// Removes what writes of an earlier run left in [`WRITING_DIR`] (the app stopped while one was read in). Called when the
+/// folder starts, before any write can run; a copy of this process is never taken (a folder started again while a write
+/// of its last start is still read in). Not by age: a copy has its source's time (a clone keeps it), so a copy of an
+/// old file looks old at once. Makes nothing.
+pub(super) fn sweep_written_aside(root: &Path) {
+    let Ok(list) = std::fs::read_dir(root.join(STATE_DIR).join(WRITING_DIR)) else { return };
+    let mine = format!("{}-", std::process::id());
+    for e in list.flatten() {
+        if !e.file_name().to_string_lossy().starts_with(&mine) {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
+/// Where a host's write goes ([`SyncHandle::od_write`]), decided with the folder's core.
+enum WriteTo {
+    /// Nothing to write: the content is at this path already (the item's, or a conflict copy's).
+    Done(String),
+    /// The content goes to this path; the folders above it are made.
+    Path(String),
+}
+
+/// A file Seedwell wrote aside in the cache: removed when dropped, unless it was put in place ([`Self::placed`]). A write
+/// that fails, or whose caller goes away, between the copy and the rename leaves nothing behind.
+struct Aside(Option<PathBuf>);
+
+impl Aside {
+    fn path(&self) -> &Path {
+        self.0.as_deref().unwrap_or(Path::new(""))
+    }
+
+    /// Renamed into place: kept.
+    fn placed(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for Aside {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
 /// Whether `from`, the host's new file at `p`, is `p`'s own placeholder, which holds the content of the item there
 /// (the host filled it and said so) and is unchanged since: an item the host adopted already.
 fn adopted_already(pl: &crate::placed::Placed, store: &dyn IndexStore, p: &str, from: &Path) -> io::Result<bool> {
@@ -1772,27 +1943,25 @@ fn hold_askee(f: &FolderShared, d: ShortId, peers: &[Arc<crate::shared::PeerHand
 
 #[cfg(test)]
 mod tests {
-    use super::Waits;
+    use super::*;
 
-    /// The failures of the rule that keeps a fetch from counting a stall while this device holds it up: a file to
-    /// place (whose placing may keep failing) or a batch ending in a lane none of its files wait in covers a file that
-    /// waits on a device that stopped sending, so the fetch never gives up; or this device's own work (a pass that
-    /// queues the jobs, a batch ending ahead of its queued files) counts as the devices' stall.
+    /// The failure: **a write is read in where it cannot be renamed into place**, or beside its name where it could
+    /// have been read in apart. The folder a write goes in is apart from the state folder only when it is another
+    /// volume: a folder of the same volume is not, one that is not there is not (the rename says), and a folder that is
+    /// another volume (here a link to `/dev`, its own file system on Unix) is.
     #[test]
-    fn only_this_devices_own_work_holds_a_fetch_up_and_never_a_file_that_waits_on_a_device() {
-        let base = Waits::default();
-        assert!(!base.held_here(), "nothing going on: the devices' wait");
-        // A file to place, or a pass to come, with nothing else left: this device's work.
-        assert!(Waits { to_place: true, ..base }.held_here());
-        assert!(Waits { pass_pending: true, ..base }.held_here());
-        // ... never while a file of it waits on a device (asked in a batch, or cut off and waiting for the retry).
-        assert!(!Waits { to_place: true, on_devices: true, ..base }.held_here(), "a placing that keeps failing hides a silent device");
-        assert!(!Waits { pass_pending: true, on_devices: true, ..base }.held_here());
-        // A batch ending holds up only the files queued behind it, in its own lane.
-        assert!(Waits { queued: [true, false], ending: [true, false], ..base }.held_here());
-        assert!(!Waits { queued: [false, true], ending: [true, false], ..base }.held_here(), "a batch ending in another lane");
-        assert!(!Waits { ending: [true, true], on_devices: true, ..base }.held_here(), "batches ending elsewhere hide a silent device");
-        // A paused folder does nothing: nothing is this device's wait there.
-        assert!(!Waits { to_place: true, paused: true, ..base }.held_here());
+    fn a_folder_is_apart_from_the_state_folder_only_on_another_volume() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path();
+        std::fs::create_dir_all(root.join(STATE_DIR)).unwrap();
+        std::fs::create_dir(root.join("docs")).unwrap();
+        assert!(!volumes_apart(root, "top.txt"), "the folder itself");
+        assert!(!volumes_apart(root, "docs/a.txt"), "a folder of the same volume");
+        assert!(!volumes_apart(root, "gone/a.txt"), "a folder that is not there");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("/dev", root.join("mounted")).unwrap();
+            assert!(volumes_apart(root, "mounted/a.txt"), "a folder of another volume");
+        }
     }
 }

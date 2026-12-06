@@ -25,6 +25,14 @@ pub enum StorageError {
     },
     /// The save root (or its volume) is missing; we refuse to re-create it silently.
     MissingRoot,
+    /// The volume of the save location (or of the incomplete folder) cannot be reached now: on Windows a
+    /// mapped network drive that is disconnected, or a share whose server is off. The same wait as
+    /// [`StorageError::MissingRoot`] (see [`StorageError::is_missing_root`]); the OS's words are kept for the
+    /// message, since some of these errors also have another cause (1326 is also a wrong password).
+    UnreachableRoot {
+        /// The OS error.
+        source: io::Error,
+    },
     /// Underlying OS error.
     Io {
         /// File the error relates to, when known.
@@ -95,10 +103,13 @@ pub enum StorageError {
 }
 
 impl StorageError {
-    /// Wraps an I/O error, mapping "does not exist" to [`StorageError::MissingData`].
+    /// Wraps an I/O error, mapping "does not exist" to [`StorageError::MissingData`] and a volume that
+    /// cannot be reached ([`is_unreachable_volume`]) to [`StorageError::MissingRoot`].
     pub(crate) fn from_io(file: u32, e: io::Error) -> Self {
         if is_not_found(&e) {
             StorageError::MissingData { file }
+        } else if is_unreachable_volume(&e) {
+            StorageError::UnreachableRoot { source: e }
         } else if e.kind() == io::ErrorKind::UnexpectedEof {
             StorageError::Truncated { file }
         } else {
@@ -109,12 +120,23 @@ impl StorageError {
         }
     }
 
-    /// Wraps an I/O error that is not tied to one file.
+    /// Wraps an I/O error that is not tied to one file; a volume that cannot be reached
+    /// ([`is_unreachable_volume`]) is [`StorageError::UnreachableRoot`].
     pub(crate) fn io(e: io::Error) -> Self {
+        if is_unreachable_volume(&e) {
+            return StorageError::UnreachableRoot { source: e };
+        }
         StorageError::Io {
             file: None,
             source: e,
         }
+    }
+
+    /// Wraps an I/O error met at the save root or a folder of the destination: "not there" (the
+    /// folder, or its volume: unplugged) is [`StorageError::MissingRoot`], a volume that cannot be
+    /// reached [`StorageError::UnreachableRoot`]; the root is never re-created.
+    pub(crate) fn at_root(e: io::Error) -> Self {
+        if is_not_found(&e) { StorageError::MissingRoot } else { StorageError::io(e) }
     }
 }
 
@@ -126,6 +148,12 @@ pub fn os_error_is_write_blocked(code: i32) -> bool {
 }
 
 impl StorageError {
+    /// The save location (or the incomplete folder) is not there: its folder or volume is missing, or the
+    /// volume cannot be reached. The torrent waits for it, as for an unplugged disk.
+    pub fn is_missing_root(&self) -> bool {
+        matches!(self, StorageError::MissingRoot | StorageError::UnreachableRoot { .. })
+    }
+
     /// A write that failed for a reason that may go away by itself (disk full, read-only,
     /// permission denied): the torrent keeps what it has and tries again later instead of
     /// failing for good.
@@ -144,12 +172,20 @@ pub(crate) fn is_not_found(e: &io::Error) -> bool {
     seedwell_platform::fs::is_not_found(e)
 }
 
+/// The volume a path is on cannot be reached now: on Windows a mapped network drive that is
+/// disconnected or a share whose server is off ([`seedwell_platform::fs::is_unreachable_volume`]).
+/// It counts as an unplugged disk ([`StorageError::MissingRoot`]), never as deleted files.
+pub(crate) fn is_unreachable_volume(e: &io::Error) -> bool {
+    seedwell_platform::fs::is_unreachable_volume(e)
+}
+
 impl fmt::Display for StorageError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::MissingData { file } => write!(f, "missing data: file #{file} not found"),
             Self::Truncated { file } => write!(f, "file #{file} is shorter than expected"),
             Self::MissingRoot => write!(f, "save location (or its volume) is missing"),
+            Self::UnreachableRoot { source } => write!(f, "save location (or its volume) is missing ({source})"),
             Self::Io {
                 file: Some(n),
                 source,
@@ -187,7 +223,7 @@ impl fmt::Display for StorageError {
 impl std::error::Error for StorageError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Io { source, .. } => Some(source),
+            Self::Io { source, .. } | Self::UnreachableRoot { source } => Some(source),
             Self::Layout(e) => Some(e),
             _ => None,
         }
@@ -221,5 +257,84 @@ mod blocked_tests {
         assert!(!StorageError::from_io(0, io::Error::from_raw_os_error(other)).is_write_blocked());
         assert!(!StorageError::MissingData { file: 0 }.is_write_blocked());
         assert!(!StorageError::MissingRoot.is_write_blocked());
+    }
+}
+
+#[cfg(test)]
+mod missing_root_tests {
+    use super::*;
+
+    /// A raw OS error no system uses, counted as an unreachable volume while a test holds
+    /// [`seedwell_platform::fs::TreatAsUnreachable`]: the same on every OS.
+    const STAND_IN: i32 = 30_583;
+
+    /// The failure: a download whose folder is on a mapped network drive that is disconnected (Windows; the NAS off)
+    /// ends with a raw I/O error when the finished files move ("The user name or password is incorrect.", os error
+    /// 1326), a hard error, instead of a missing root, which waits for the drive as for an unplugged disk. Every way
+    /// storage wraps an I/O error (a file's, one not tied to a file, the root's) must give a missing root for these.
+    /// Windows' codes count only there: elsewhere they are other errors and stay I/O errors.
+    #[test]
+    fn a_disconnected_network_drive_is_a_missing_root_not_an_io_error() {
+        // ERROR_REM_NOT_LIST, ERROR_DEV_NOT_EXIST, ERROR_UNEXP_NET_ERR, ERROR_NETNAME_DELETED, ERROR_CONNECTION_UNAVAIL,
+        // ERROR_NO_NET_OR_BAD_PATH, ERROR_NO_NETWORK, ERROR_NETWORK_UNREACHABLE, ERROR_HOST_UNREACHABLE,
+        // ERROR_LOGON_FAILURE, ERROR_NOT_CONNECTED.
+        for code in [51, 55, 59, 64, 1201, 1203, 1222, 1231, 1232, 1326, 2250] {
+            let e = || io::Error::from_raw_os_error(code);
+            for (how, got) in [("file", StorageError::from_io(3, e())), ("io", StorageError::io(e())), ("root", StorageError::at_root(e()))] {
+                if cfg!(windows) {
+                    assert!(got.is_missing_root(), "os error {code} via {how}: {got:?}");
+                } else {
+                    assert!(matches!(got, StorageError::Io { .. }), "os error {code} via {how}: {got:?}");
+                }
+            }
+        }
+        // ERROR_BAD_NETPATH and ERROR_BAD_NET_NAME are "not found" to std: a missing file, a missing root.
+        #[cfg(windows)]
+        for code in [53, 67] {
+            assert!(matches!(StorageError::from_io(3, io::Error::from_raw_os_error(code)), StorageError::MissingData { file: 3 }));
+            assert!(matches!(StorageError::at_root(io::Error::from_raw_os_error(code)), StorageError::MissingRoot));
+        }
+        // On every OS, with a stand-in code.
+        let _stand_in = seedwell_platform::fs::TreatAsUnreachable::new(STAND_IN);
+        let e = || io::Error::from_raw_os_error(STAND_IN);
+        for (how, got) in [("file", StorageError::from_io(3, e())), ("io", StorageError::io(e())), ("root", StorageError::at_root(e()))] {
+            assert!(got.is_missing_root(), "stand-in via {how}: {got:?}");
+        }
+        // A folder that is not there is a missing root; other errors stay what they are.
+        assert!(matches!(StorageError::at_root(io::Error::from(io::ErrorKind::NotFound)), StorageError::MissingRoot));
+        assert!(matches!(StorageError::at_root(io::Error::from(io::ErrorKind::PermissionDenied)), StorageError::Io { .. }));
+        assert!(matches!(StorageError::io(io::Error::from(io::ErrorKind::NotFound)), StorageError::Io { .. }));
+    }
+
+    /// The failure: the message of a drive that cannot be reached says only that the location is missing, without the
+    /// system's words. Some of these errors have a second cause the user must see to fix it: ERROR_LOGON_FAILURE (1326)
+    /// is what a disconnected mapped drive answers, and also a NAS password that is wrong.
+    #[test]
+    fn an_unreachable_volume_keeps_the_systems_words() {
+        let _stand_in = seedwell_platform::fs::TreatAsUnreachable::new(STAND_IN);
+        let os = io::Error::from_raw_os_error(STAND_IN).to_string();
+        for got in [StorageError::from_io(0, io::Error::from_raw_os_error(STAND_IN)), StorageError::io(io::Error::from_raw_os_error(STAND_IN))] {
+            let text = got.to_string();
+            assert!(text.contains("missing") && text.contains(&os), "{text}");
+        }
+        #[cfg(windows)]
+        assert!(StorageError::io(io::Error::from_raw_os_error(1326)).to_string().contains("user name or password"));
+    }
+
+    /// The failure: the stand-in for an unreachable volume outlives the test that wanted it (a process-wide switch never
+    /// turned off), so other tests of the same process (plain `cargo test` runs them on threads of one process) take
+    /// that error for a missing drive; or one test's end turns it off under another that still holds it.
+    #[test]
+    fn the_stand_in_for_an_unreachable_volume_ends_with_its_guard() {
+        const CODE: i32 = 30_587;
+        let unreachable = || StorageError::io(io::Error::from_raw_os_error(CODE)).is_missing_root();
+        assert!(!unreachable());
+        let a = seedwell_platform::fs::TreatAsUnreachable::new(CODE);
+        let b = seedwell_platform::fs::TreatAsUnreachable::new(CODE);
+        assert!(unreachable());
+        drop(a);
+        assert!(unreachable(), "still held by the other guard");
+        drop(b);
+        assert!(!unreachable(), "over once no guard holds it");
     }
 }

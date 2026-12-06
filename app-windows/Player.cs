@@ -13,23 +13,22 @@ static class Player
 {
     /// <summary>Plays <paramref name="row"/>'s video (<paramref name="fileIndex"/>: one file; null: the row's own) with
     /// <paramref name="playerId"/> (null: the setting's).</summary>
-    internal static void Play(App app, TransferRow row, uint? fileIndex = null, string? playerId = null)
+    /// <remarks>Done once the note is shown or the player is started (QA).</remarks>
+    internal static async Task Play(App app, TransferRow row, uint? fileIndex = null, string? playerId = null)
     {
         AppLog.Write($"play {row.Id[..Math.Min(8, row.Id.Length)]} file {fileIndex?.ToString() ?? "-"} with {playerId ?? "the setting's"}");
-        _ = Task.Run(() => app.Core.Play(row, fileIndex, playerId)).ContinueWith(t => app.Dispatch(() =>
+        PlayStart start;
+        try { start = await Task.Run(() => app.Core.Play(row, fileIndex, playerId)); }
+        catch (Exception e)
         {
-            if (!t.IsCompletedSuccessfully)
-            {
-                var e = t.Exception?.InnerException;
-                Note(app, e is CoreException ce ? SeedwellFfiMethods.CoreErrorMessage(ce) : e?.Message ?? "");
-                return;
-            }
-            switch (t.Result)
-            {
-                case PlayStart.Note n: Note(app, n.Text); break;
-                case PlayStart.Launch l: Launch(app, l.LaunchValue, l.Player); break;
-            }
-        }));
+            Note(app, CoreCalls.Message(e));
+            return;
+        }
+        switch (start)
+        {
+            case PlayStart.Note n: Note(app, n.Text); break;
+            case PlayStart.Launch l: Launch(app, l.LaunchValue, l.Player); break;
+        }
     }
 
     static void Note(App app, string text)

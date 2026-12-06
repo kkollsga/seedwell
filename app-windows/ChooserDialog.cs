@@ -106,10 +106,29 @@ sealed class ChooserDialog
     internal Task<string> QaWalk() => FocusKeeper.QaWalk(body, dialog.XamlRoot, Redraw);
     internal bool QaFocusFirstButton() => FocusKeeper.QaFocusFirstButton(body);
 
+    /// <summary>QA: text typed into the window's filter field.</summary>
+    internal void QaFilter(string text)
+    {
+        if (!ChooserList.QaType("window", id, text)) AppLog.Write("chooser: no filter field");
+    }
+
+    /// <summary>QA: Escape in the window's filter field (a held torrent's Cancel when there is nothing to clear: not pressed here).</summary>
+    internal bool QaFilterEscape() => ChooserList.QaEscape(id, app.Choices);
+
     internal void Close()
     {
         closing = true;
         dialog.Hide();
+    }
+
+    /// <summary>
+    /// Pause: decide later. The window closes and the notifier's block is put away; the torrent waits, held, in
+    /// Downloads and the menu.
+    /// </summary>
+    internal void Pause()
+    {
+        Close();
+        app.StartingNotifier?.Pause(id);
     }
 
     /// <summary>Escape: a running torrent's chooser closes without a change; a held one's stays (Cancel removes the torrent).</summary>
@@ -200,24 +219,22 @@ sealed class ChooserDialog
         return row;
     }
 
-    /// <summary>The rows, a thin line above each group, scrolling past about 12 rows.</summary>
+    /// <summary>The filter field (a list of more than 20 files), then the rows as a lazy list, a thin line above each group, scrolling past 12 rows.</summary>
     UIElement List(ChooserPage page)
     {
-        var rows = new StackPanel();
-        for (int n = 0; n < page.Rows.Length; n++)
+        var s = new StackPanel { Spacing = 8, Margin = new Thickness(0, 10, 0, 0) };
+        if (page.Filter is FileFilterField filter)
         {
-            var r = page.Rows[n];
-            if (n > 0 && r.Level == 0) rows.Children.Add(new Microsoft.UI.Xaml.Shapes.Rectangle { Height = 1, Fill = Res("DividerStrokeColorDefaultBrush"), Opacity = 0.5 });
-            rows.Children.Add(Choosing.Row(id, r, app.Choices, false, () => { }));
+            s.Children.Add(ChooserList.Filter("window", id, filter, app.Choices));
         }
-        return new Border
+        s.Children.Add(new Border
         {
-            Margin = new Thickness(0, 10, 0, 0),
             CornerRadius = new CornerRadius(Theme.CodeRadius),
             BorderBrush = Theme.Faint(0.10),
             BorderThickness = new Thickness(1),
-            Child = new ScrollViewer { Content = rows, MaxHeight = 12 * 30, VerticalScrollBarVisibility = ScrollBarVisibility.Auto },
-        };
+            Child = ChooserList.Rows("window", id, page, app.Choices, 12 * Choosing.RowHeight, dividers: true),
+        });
+        return s;
     }
 
     /// <summary>The totals (the warning colour and "Not enough space" when it does not fit), then Cancel and Start.</summary>
@@ -235,7 +252,7 @@ sealed class ChooserDialog
         {
             // A running torrent's Cancel closes without a change; a held one's removes the torrent.
             if (page.Awaiting) app.Choices.Cancel(id, keep); else Close();
-        }, () => app.Choices.Confirm(id));
+        }, () => app.Choices.Confirm(id), Pause);
         Grid.SetColumn(buttons, 1);
         g.Children.Add(buttons);
         return g;

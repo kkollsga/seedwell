@@ -1899,11 +1899,13 @@ async fn watch(mut c: seedwell_control::client::Client, g: &Global, me: &str, ch
     let timed_out = || CliError::plain(6, "timed out: no new mail came in time");
     // One watch of a project's mail at a time: a second would print the same mail and move the place under the first.
     let hold = crate::chat::Hold { key: format!("mail.watch\u{1f}{me}\u{1f}{}", channel.id), what: format!("the mail in {}", channel.name), agent: me.to_owned() };
+    let mut away = crate::chat::Away::new();
     loop {
         let run = async {
             crate::chat::subscribe_chat(&mut c, Some(&hold)).await?;
             loop {
                 let (pending, _) = new_mail(&mut c, &channel.id, me, "mail", true).await?;
+                away.answered();
                 if !pending.is_empty() {
                     // Settle: what comes with it (a reply and its status, a few mails at once) is printed together.
                     settle(&mut c, Duration::from_secs(3)).await?;
@@ -1938,13 +1940,13 @@ async fn watch(mut c: seedwell_control::client::Client, g: &Global, me: &str, ch
                 }
             }
         };
-        match run.await {
+        let say = match run.await {
             Ok(()) => return Ok(()),
             Err(e) if !lost(&e) || e.api_code == Some(ErrorCode::Duplicate) => return Err(e),
-            Err(_) => {}
-        }
-        if !g.json {
-            eprintln!("seedwell: the connection to Seedwell was lost; waiting for it to come back...");
+            Err(e) => away.after(e)?,
+        };
+        if let Some(line) = say.filter(|_| !g.json) {
+            eprintln!("seedwell: {line}");
         }
         c = loop {
             tokio::time::sleep(Duration::from_secs(1)).await;

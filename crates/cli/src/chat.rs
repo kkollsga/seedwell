@@ -1039,6 +1039,7 @@ pub(crate) async fn watch(mut c: seedwell_control::client::Client, g: &Global, f
     let mut first = true;
     // --unread moves the agent's place: one watch of it at a time (a second would take messages from the first).
     let hold = f.unread.as_ref().map(Unread::hold);
+    let mut away = Away::new();
     loop {
         let run = async {
             subscribe_chat(&mut c, hold.as_ref()).await?;
@@ -1047,6 +1048,7 @@ pub(crate) async fn watch(mut c: seedwell_control::client::Client, g: &Global, f
                 if out.unread(&mut c, u).await? || (f.batch && out.seen > 0) {
                     return Ok(true);
                 }
+                away.answered();
             } else if !first {
                 for (channel, id) in out.last.clone() {
                     let r: Result<(Value, ChatMessagesDto), _> = ask(&mut c, Request::ChatRead(ChatReadParams { channel, since: Some(id), ..Default::default() })).await;
@@ -1085,14 +1087,14 @@ pub(crate) async fn watch(mut c: seedwell_control::client::Client, g: &Global, f
                 }
             }
         };
-        match run.await {
+        let say = match run.await {
             Ok(_) => return Ok(()),
             Err(e) if !lost(&e) || e.api_code == Some(ErrorCode::Duplicate) => return Err(e),
-            Err(_) => {}
-        }
+            Err(e) => away.after(e)?,
+        };
         first = false;
-        if !g.json && !f.lean {
-            eprintln!("seedwell: the connection to Seedwell was lost; waiting for it to come back...");
+        if let Some(line) = say.filter(|_| !g.json && !f.lean) {
+            eprintln!("seedwell: {line}");
         }
         c = loop {
             tokio::time::sleep(Duration::from_secs(1)).await;
@@ -1106,9 +1108,76 @@ pub(crate) async fn watch(mut c: seedwell_control::client::Client, g: &Global, f
     }
 }
 
-/// The connection went away (rather than a refusal or a bad answer).
+/// How long a watch waits through Seedwell answering that its folder sync is not running, from the first such answer:
+/// longer than an app takes to start its folder sync, so a restart passes. Past it, folder sync did not start (the app
+/// runs on without it, and tries again only when it starts again), and the watch ends with that answer instead of
+/// asking again every second until its `--timeout` ends it as "no new message came".
+pub(crate) const SYNC_DOWN_WAIT: Duration = Duration::from_secs(45);
+
+/// A watch waiting for Seedwell to come back ([`lost`]): the line to say when it starts waiting, and how long it waits
+/// through "folder sync is not running" ([`SYNC_DOWN_WAIT`]).
+pub(crate) struct Away {
+    /// Since when every answer was "not running" (none: it answered since, or never said so).
+    since: Option<std::time::Instant>,
+    /// The last kind of wait said (`Some(true)`: for folder sync), so a wait is said once, not every second.
+    said: Option<bool>,
+    limit: Duration,
+    /// Folder sync answered during the run that just ended.
+    answered: std::cell::Cell<bool>,
+}
+
+impl Away {
+    pub(crate) fn new() -> Away {
+        // Debug builds (the tests): a shorter wait, so a test of it takes seconds.
+        let test = cfg!(debug_assertions)
+            .then(|| std::env::var("SEEDWELL_TEST_SYNC_DOWN_WAIT_MS").ok()?.parse().ok().map(Duration::from_millis))
+            .flatten();
+        Away { since: None, said: None, limit: test.unwrap_or(SYNC_DOWN_WAIT), answered: std::cell::Cell::new(false) }
+    }
+
+    /// The run got its answers from folder sync (its catch-up read went through): a later "not running" is counted anew.
+    pub(crate) fn answered(&self) {
+        self.answered.set(true);
+    }
+
+    /// A run ended with `e`, which [`lost`] takes for Seedwell being away. The line to say about waiting, when the wait
+    /// is new; `Err` (`e`, saying how long) once folder sync has not been running for [`SYNC_DOWN_WAIT`].
+    pub(crate) fn after(&mut self, mut e: CliError) -> Result<Option<&'static str>, CliError> {
+        if self.answered.replace(false) {
+            self.since = None;
+        }
+        let sync = e.api_code == Some(ErrorCode::Unsupported) && e.message == seedwell_control::proto::SYNC_NOT_RUNNING;
+        if sync {
+            let since = *self.since.get_or_insert_with(std::time::Instant::now);
+            if since.elapsed() >= self.limit {
+                e.message = format!("{} (Seedwell has answered so for {} s; it starts folder sync again when it starts again)", e.message, self.limit.as_secs());
+                return Err(e);
+            }
+        } else {
+            self.since = None;
+        }
+        if self.said == Some(sync) {
+            return Ok(None);
+        }
+        self.said = Some(sync);
+        Ok(Some(if sync {
+            "Seedwell's folder sync is not running yet; waiting for it..."
+        } else {
+            "the connection to Seedwell was lost; waiting for it to come back..."
+        }))
+    }
+}
+
+/// Seedwell is away for now, rather than refusing or answering badly: the connection went away, the app is shutting
+/// down, or it has started and its folder sync is not up yet (the control socket comes first). A watch waits for it;
+/// "Seedwell restarts" (an update, `install.sh`) goes through all three.
 pub(crate) fn lost(e: &CliError) -> bool {
-    e.code == 5 || e.message.contains("connection") || e.message.contains("closed") || e.message.contains("Broken pipe")
+    e.code == 5
+        || e.message.contains("connection")
+        || e.message.contains("closed")
+        || e.message.contains("Broken pipe")
+        || e.api_code == Some(ErrorCode::ShuttingDown)
+        || (e.api_code == Some(ErrorCode::Unsupported) && e.message == seedwell_control::proto::SYNC_NOT_RUNNING)
 }
 
 /// A watch's output: the messages shown (ids, so none is shown twice), the last one per channel.
@@ -1703,6 +1772,31 @@ mod tests {
 
     fn w(s: &str) -> Vec<String> {
         s.split_whitespace().map(str::to_owned).collect()
+    }
+
+    /// The bound on waiting through "folder sync is not running" that `chat watch`, `dm watch` and `mail watch` share.
+    /// The failures: an answer from folder sync between two such spells does not count the wait anew (a watch that
+    /// ran for an hour gives up at the next restart's first "not running"), a lost connection is counted as folder sync
+    /// being down, or the wait is said again every second.
+    #[test]
+    fn folder_sync_down_is_waited_through_for_a_while_counted_from_its_first_answer() {
+        let down = || CliError { code: 1, message: seedwell_control::proto::SYNC_NOT_RUNNING.into(), api_code: Some(ErrorCode::Unsupported), data: None };
+        let gone = || CliError::plain(5, "Seedwell is not running");
+        let mut a = Away { since: None, said: None, limit: Duration::from_millis(200), answered: std::cell::Cell::new(false) };
+        assert!(a.after(down()).unwrap().is_some_and(|l| l.contains("folder sync is not running yet")));
+        assert_eq!(a.after(down()).unwrap(), None, "said once");
+        std::thread::sleep(Duration::from_millis(120));
+        // Folder sync answered in between: counted anew.
+        a.answered();
+        assert_eq!(a.after(down()).unwrap(), None);
+        std::thread::sleep(Duration::from_millis(120));
+        assert!(a.after(down()).is_ok(), "120 ms since the answer, not 240");
+        // A lost connection is the app away, not folder sync down: counted anew too.
+        assert!(a.after(gone()).unwrap().is_some_and(|l| l.contains("connection")));
+        assert!(a.after(down()).unwrap().is_some());
+        std::thread::sleep(Duration::from_millis(250));
+        let e = a.after(down()).unwrap_err();
+        assert!(e.message.starts_with(seedwell_control::proto::SYNC_NOT_RUNNING) && e.code != 6, "{e:?}");
     }
 
     /// What Windows PowerShell pipes into `seedwell chat send -`: a byte order mark first (UTF-8), or UTF-16 with its

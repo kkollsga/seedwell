@@ -1395,7 +1395,7 @@ sealed class ChatPage
         if (model?.Members is not ChatMembersPanel panel) return "no panel";
         var sheet = new Border { Child = Members(panel), Padding = new Thickness(16), Background = Res("SolidBackgroundFillColorBaseBrush") };
         var host = new Microsoft.UI.Xaml.Controls.Primitives.Popup { XamlRoot = root.XamlRoot, Child = sheet, IsOpen = true };
-        await Task.Delay(300);
+        await Quiet.Settle(sheet);
         await SnapshotRenderer.SaveImage(sheet, path, true);
         host.IsOpen = false;
         return File.Exists(path) ? "panel saved" : "panel not saved";

@@ -693,7 +693,7 @@ fn the_app_serves_the_extension_from_the_real_core() {
     st.folders.watch.clear();
     st.network.port_mapping = false;
     st.network.dht = false;
-    store.save_settings(&st).unwrap();
+    store.save_settings_since(&store.load_settings(), &st).unwrap();
     let c = crate::Core::new(crate::CoreOptions { config_dir: state.display().to_string(), mock: false, allow_loopback_trackers: false, forbidden_root: None }).unwrap();
     let t0 = Instant::now();
     while !c.sync_snapshot().running {
@@ -766,7 +766,7 @@ fn a_save_by_replace_through_the_extension_keeps_the_item() {
     st.folders.watch.clear();
     st.network.port_mapping = false;
     st.network.dht = false;
-    store.save_settings(&st).unwrap();
+    store.save_settings_since(&store.load_settings(), &st).unwrap();
     let c = crate::Core::new(crate::CoreOptions { config_dir: state.display().to_string(), mock: false, allow_loopback_trackers: false, forbidden_root: None }).unwrap();
     let t0 = Instant::now();
     while !c.sync_snapshot().running {
@@ -1187,7 +1187,7 @@ fn the_core_asks_the_host_to_let_go_first() {
     st.folders.watch.clear();
     st.network.port_mapping = false;
     st.network.dht = false;
-    store.save_settings(&st).unwrap();
+    store.save_settings_since(&store.load_settings(), &st).unwrap();
     let c = crate::Core::new(crate::CoreOptions { config_dir: state.display().to_string(), mock: false, allow_loopback_trackers: false, forbidden_root: None }).unwrap();
     let t0 = Instant::now();
     while !c.sync_snapshot().running {
@@ -1307,7 +1307,7 @@ fn a_folder_emptied_here_is_deleted_with_its_new_version() {
     st.folders.watch.clear();
     st.network.port_mapping = false;
     st.network.dht = false;
-    store.save_settings(&st).unwrap();
+    store.save_settings_since(&store.load_settings(), &st).unwrap();
     let c = crate::Core::new(crate::CoreOptions { config_dir: state.display().to_string(), mock: false, allow_loopback_trackers: false, forbidden_root: None }).unwrap();
     let t0 = Instant::now();
     while !c.sync_snapshot().running {

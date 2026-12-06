@@ -79,6 +79,8 @@ impl SyncHandle {
             let mut book = lock(&self.inner.book);
             book.tried.clear();
             book.refused.clear();
+            // A dial begun on the old network may hang until its handshake times out: the new one starts now.
+            book.dialing.clear();
         }
         self.inner.net.clear_backoffs();
         // Whether devices could reach this one was about the old network.

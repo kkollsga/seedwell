@@ -240,6 +240,12 @@ impl Session {
             }
             Cmd::SetExtraMappedPort(port) => self.set_extra_mapped_port(port),
             Cmd::TestStall(d) => std::thread::sleep(d),
+            Cmd::TestHold(held, reached) => {
+                reached.store(true, std::sync::atomic::Ordering::SeqCst);
+                while held.load(std::sync::atomic::Ordering::SeqCst) {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+            }
         }
     }
 
@@ -474,12 +480,15 @@ impl Session {
     }
 
     /// `(may run, needs an actor)`: a torrent that is verifying, fetching metadata or downloading
-    /// needs one; a finished one does not (Cold) until a peer shows up.
+    /// needs one, and so does a finished one whose files have not left the incomplete folder yet
+    /// (its move failed, say its drive was away, or the app quit before it); a finished one whose
+    /// files are in place does not (Cold) until a peer shows up.
     pub(crate) fn actor_need(&self, id: &TorrentId) -> (bool, bool) {
         let Some(e) = self.table.get(id) else { return (false, false) };
         let c = &e.cold;
         let run_ok = c.want == Want::Active && !c.has(F_QUEUED) && !c.awaiting() && !self.mover_blocks(id);
-        let need = run_ok && (!c.has_metadata() || c.has2(G_UNVERIFIED) || c.has2(G_RECHECK) || (!c.complete() && !c.has(F_WANTED_DONE)));
+        let unmoved = c.has(F_STAGED) && c.finished();
+        let need = run_ok && (!c.has_metadata() || c.has2(G_UNVERIFIED) || c.has2(G_RECHECK) || (!c.complete() && !c.has(F_WANTED_DONE)) || unmoved);
         (run_ok, need)
     }
 
@@ -543,10 +552,11 @@ impl Session {
         let epoch = self.next_epoch();
         let staging = self.table.get(&id).and_then(|e| self.staging_for(&e.cold));
         let tracker_pex = self.table.get(&id).is_some_and(|e| e.cold.private() && self.tracker_pex_of(&e.cold));
-        let Some(e) = self.table.get_mut(&id) else { return };
-        if e.live.is_some() {
+        if self.table.get(&id).is_none_or(|e| e.live.is_some()) {
             return;
         }
+        let newest = if self.table.get(&id).is_some_and(|e| e.cold.has2(G_UNVERIFIED)) { None } else { self.newest_resume(&id) };
+        let Some(e) = self.table.get_mut(&id) else { return };
         self.sh.diag.actors_spawned.fetch_add(1, Ordering::Relaxed);
         let c = &mut e.cold;
         let placement = if c.has2(G_PLACED) { self.sh.store.load_placement(&id).ok().flatten() } else { None };
@@ -556,7 +566,7 @@ impl Session {
         let fresh = c.has2(G_UNVERIFIED);
         let force = c.has2(G_RECHECK) || !edge_conflicts.is_empty();
         c.set2(G_RECHECK, false);
-        let resume = if fresh { None } else { self.sh.store.load_resume(&id).ok().flatten() };
+        let resume = newest;
         let mut peers = peers;
         if let Some(p) = self.paused_peers.remove(&id) {
             peers.extend(p);
@@ -621,9 +631,7 @@ impl Session {
         let Some(e) = self.table.get_mut(&id) else { return };
         let Some(l) = e.live.as_mut() else { return };
         if l.stopping {
-            if after != After::Nothing {
-                l.after = after;
-            }
+            l.after = l.after.then(after);
             return;
         }
         l.stopping = true;
@@ -672,7 +680,9 @@ impl Session {
         // A download whose files are about to move was waiting for its actor to stop.
         self.on_actor_gone_for_move(id);
         match live.after {
-            After::Nothing => {}
+            // What the torrent should be doing may have changed while its actor stopped: `reconcile` does nothing
+            // while an actor is stopping, so a resume (or a slot given back) in that window starts one only here.
+            After::Nothing => self.reconcile(id),
             After::Respawn { force_recheck } => {
                 if let Some(e) = self.table.get_mut(&id) {
                     e.cold.set2(G_RECHECK, force_recheck);
@@ -812,7 +822,7 @@ impl Session {
 
     /// Bytes of the wanted pieces the resume data does not have, padding aside (`None` = no resume data).
     pub(super) fn wanted_missing_bytes(&self, id: &TorrentId, mi: &Metainfo, prios: &[u8]) -> Option<u64> {
-        let r = self.sh.store.load_resume(id).ok().flatten()?;
+        let r = self.newest_resume(id)?;
         if r.complete {
             return Some(0);
         }
@@ -1109,6 +1119,63 @@ mod tests {
         // It does not fit: held for room (at its start, or while it was downloading).
         s.space_held.insert(id, Shortfall { need: 1 << 20, room: Room { free: 0, others: 0 } });
         s
+    }
+
+    /// A download paused and resumed while its actor stops gets an actor again once the old one has gone, also one
+    /// that was held for room at its start (the pause forgets the hold, so the resume gives it its slot back). The
+    /// failure: `reconcile` does nothing while an actor stops and an exit with nothing to do after it did not call it,
+    /// so the download stayed Active, not queued and with no actor, and nothing ever started one.
+    #[tokio::test]
+    async fn a_download_resumed_while_its_actor_stops_gets_an_actor_again() {
+        for held in [false, true] {
+            let id = [3; 20];
+            let mut s = session_with(id, held, After::Nothing);
+            if !held {
+                s.space_held.clear();
+            }
+            s.set_want_inner(id, Want::Paused, true, false);
+            s.set_want_inner(id, Want::Active, true, false);
+            assert!(s.table[&id].live.as_ref().is_some_and(|l| l.stopping), "the old actor is still stopping");
+            let before = s.sh.diag.actors_spawned.load(Ordering::Relaxed);
+            s.on_exited(id, 1, None);
+            let e = &s.table[&id];
+            assert!(!e.cold.has(F_QUEUED), "held {held}: the resumed download is queued");
+            assert_eq!(s.sh.diag.actors_spawned.load(Ordering::Relaxed), before + 1, "held {held}: no actor was started");
+            assert!(e.live.is_some(), "held {held}: no actor");
+        }
+    }
+
+    /// A removal asked for while the actor stops for it is not undone by a restart asked for in that window (the
+    /// user's recheck, a magnet's metadata): once the actor has gone the torrent is removed and the `remove` call
+    /// returns. The failure: the restart replaced the removal, so the torrent stayed in the list, paused, after its
+    /// tracker had been told it was removed, and the call that waited for the removal never returned.
+    #[tokio::test]
+    async fn a_removal_is_not_undone_by_a_restart_asked_for_while_the_actor_stops() {
+        for restart in [After::Respawn { force_recheck: true }, After::Respawn { force_recheck: false }] {
+            let id = [4; 20];
+            let mut s = session_with(id, false, After::Nothing);
+            s.space_held.clear();
+            // The actor is running (not stopping) when the removal comes.
+            s.table.get_mut(&id).unwrap().live.as_mut().unwrap().stopping = false;
+            let (tx, mut rx) = oneshot::channel();
+            s.remove_waiting(id, false, Some(RemoveWait::new(1, tx)));
+            assert!(s.table[&id].live.as_ref().is_some_and(|l| l.stopping), "the removal stops the actor");
+            s.stop_live(id, restart);
+            s.on_exited(id, 1, None);
+            assert!(!s.table.contains_key(&id), "{restart:?}: the torrent is still there");
+            assert!(rx.try_recv().is_ok(), "{restart:?}: the remove call still waits");
+        }
+        // The order of strength, whichever comes first.
+        let (nothing, again, check) = (After::Nothing, After::Respawn { force_recheck: false }, After::Respawn { force_recheck: true });
+        let (remove, delete) = (After::Remove { delete_files: false }, After::Remove { delete_files: true });
+        assert_eq!(nothing.then(again), again);
+        assert_eq!(again.then(nothing), again);
+        assert_eq!(check.then(again), check);
+        assert_eq!(again.then(check), check);
+        assert_eq!(check.then(remove), remove);
+        assert_eq!(remove.then(check), remove);
+        assert_eq!(remove.then(delete), delete);
+        assert_eq!(delete.then(remove), delete);
     }
 
     /// A download held for room at its start is queued and its actor stopped; a queue plan before that actor has

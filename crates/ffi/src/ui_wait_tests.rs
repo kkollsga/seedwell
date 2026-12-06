@@ -1,7 +1,12 @@
 //! The calls the app makes on its main thread never wait for long work: a first scan of a big folder, a folder's core
 //! held (as a long pull holds it), a rescan, a move, a chat message whose big file is being read, an engine whose
-//! actor is busy, saves of folder sync's state to a slow disk. Each call is timed while that work runs. The FFI's `async` calls (`async_calls`) are timed to their
+//! actor is busy, saves of folder sync's state to a slow disk. The FFI's `async` calls (`async_calls`) are timed to their
 //! first poll, which is what a host's UI thread waits for: they must say "pending" at once.
+//!
+//! Where the work can be held at a gate (chat's saves, the engine's actor), the calls must answer while it is still
+//! held: a call that waits for it never does, however fast or slow the machine is, and nothing is timed. Elsewhere
+//! each call is timed, round by round, against a bound that allows for how late the machine ran timers in that round;
+//! a round whose timers were too late to tell a wait from a busy machine counts for nothing ([`Calls::settle`]).
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -37,22 +42,6 @@ const _: () = assert!(SLOW_SAVE.as_millis() >= 2 * BOUND.as_millis(), "a call th
 /// that waited for one of folder sync's saves (or a held core, a scan, a busy engine) still fails.
 const OFF_UI_THREAD: &[&str] = &["rule_preview", "rule_counts"];
 
-/// How late this process's timers fire: the latest of a few plain 40 ms waits that nothing ends early. Said when a
-/// call was slow, so that a runner that delays timers shows as one.
-fn timer_lateness() -> Duration {
-    let (m, cv) = (std::sync::Mutex::new(()), std::sync::Condvar::new());
-    let wait = Duration::from_millis(40);
-    (0..5)
-        .map(|_| {
-            let at = Instant::now();
-            let g = m.lock().unwrap();
-            drop(cv.wait_timeout(g, wait).unwrap());
-            at.elapsed().saturating_sub(wait)
-        })
-        .max()
-        .unwrap_or_default()
-}
-
 struct Clock;
 
 impl LocalClock for Clock {
@@ -86,7 +75,7 @@ fn real_core() -> (Arc<Core>, PathBuf, [tempfile::TempDir; 2]) {
     st.folders.incomplete_dir = work.path().join("incomplete").display().to_string();
     st.folders.watch.clear();
     st.network.port_mapping = false;
-    store.save_settings(&st).unwrap();
+    store.save_settings_since(&store.load_settings(), &st).unwrap();
     let options = CoreOptions { config_dir: dir.display().to_string(), mock: false, allow_loopback_trackers: false, forbidden_root: None };
     let core = Core::new(options).unwrap();
     let end = Instant::now() + Duration::from_secs(30);
@@ -118,6 +107,7 @@ struct Calls {
     core: Arc<Core>,
     library: Arc<Library>,
     favorites: Arc<FavoriteEditor>,
+    /// The slowest of each call in the rounds that counted (said when one was too slow).
     slowest: BTreeMap<&'static str, Duration>,
     /// For a call slower than [`BOUND`]: the longest it waited for one of folder sync's locks, and where (debug
     /// builds). None there means it waited for something else, or was not run (a busy machine).
@@ -125,36 +115,58 @@ struct Calls {
     rounds: u32,
     /// How late this process's timers fired while the calls ran ([`Lateness`]).
     late: Lateness,
+    /// The calls of the round under way, timed: judged together when it ends ([`Self::settle`]).
+    this_round: Vec<(&'static str, Duration)>,
+    /// Rounds that counted, and rounds whose timers were too late to tell.
+    conclusive: u32,
+    inconclusive: u32,
+    /// The calls that took longer than their round allowed.
+    slow: Vec<String>,
+    /// The call under way (said when a call never answers while work is held at its gate).
+    current: Arc<std::sync::Mutex<&'static str>>,
 }
 
 /// How late this process runs a thread, measured all the while the calls run: a thread that waits 40 ms again and
 /// again, and the latest it woke. A call starved by a busy machine (a load average of 125: calls that waited for
 /// nothing took 415 ms) is that late at the same time; measured only after the calls, the machine had calmed down.
 struct Lateness {
+    /// The latest it woke since the last [`Self::take`].
     max_us: Arc<std::sync::atomic::AtomicU64>,
+    /// When its wait under way began (from `base`).
+    began_us: Arc<std::sync::atomic::AtomicU64>,
+    base: Instant,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
+/// The wait [`Lateness`] makes again and again.
+const LATENESS_WAIT: Duration = Duration::from_millis(40);
+
 impl Lateness {
     fn start() -> Self {
         let (max_us, stop) = (Arc::new(std::sync::atomic::AtomicU64::new(0)), Arc::new(AtomicBool::new(false)));
-        let (m, st) = (max_us.clone(), stop.clone());
+        let began_us = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let base = Instant::now();
+        let (m, b, st) = (max_us.clone(), began_us.clone(), stop.clone());
         let thread = std::thread::spawn(move || {
             let (lock, cv) = (std::sync::Mutex::new(()), std::sync::Condvar::new());
-            let wait = Duration::from_millis(40);
             while !st.load(Ordering::Relaxed) {
                 let at = Instant::now();
-                drop(cv.wait_timeout(lock.lock().unwrap(), wait).unwrap());
-                m.fetch_max(at.elapsed().saturating_sub(wait).as_micros() as u64, Ordering::Relaxed);
+                b.store(at.duration_since(base).as_micros() as u64, Ordering::SeqCst);
+                drop(cv.wait_timeout(lock.lock().unwrap(), LATENESS_WAIT).unwrap());
+                m.fetch_max(at.elapsed().saturating_sub(LATENESS_WAIT).as_micros() as u64, Ordering::SeqCst);
             }
         });
-        Lateness { max_us, stop, thread: Some(thread) }
+        Lateness { max_us, began_us, base, stop, thread: Some(thread) }
     }
 
-    /// The latest a timer fired so far.
-    fn max(&self) -> Duration {
-        Duration::from_micros(self.max_us.load(Ordering::Relaxed))
+    /// The latest a timer fired since the last take, the wait under way included (a thread not woken at all while a
+    /// round ran is as late as that).
+    fn take(&self) -> Duration {
+        let woke = Duration::from_micros(self.max_us.swap(0, Ordering::SeqCst));
+        let began = Duration::from_micros(self.began_us.load(Ordering::SeqCst));
+        let waiting = self.base.elapsed().saturating_sub(began).saturating_sub(LATENESS_WAIT);
+        woke.max(waiting)
     }
 }
 
@@ -170,10 +182,24 @@ impl Drop for Lateness {
 impl Calls {
     fn new(core: &Arc<Core>) -> Self {
         let library = Library::new(core.clone(), Vec::new(), Arc::new(Clock));
-        Calls { core: core.clone(), library, favorites: FavoriteEditor::new(core.clone()), slowest: BTreeMap::new(), waits: BTreeMap::new(), rounds: 0, late: Lateness::start() }
+        Calls {
+            core: core.clone(),
+            library,
+            favorites: FavoriteEditor::new(core.clone()),
+            slowest: BTreeMap::new(),
+            waits: BTreeMap::new(),
+            rounds: 0,
+            late: Lateness::start(),
+            this_round: Vec::new(),
+            conclusive: 0,
+            inconclusive: 0,
+            slow: Vec::new(),
+            current: Arc::new(std::sync::Mutex::new("")),
+        }
     }
 
     fn time<T>(&mut self, name: &'static str, f: impl FnOnce(&Core) -> T) -> T {
+        *self.current.lock().unwrap() = name;
         seedwell_sync_net::shared::take_longest_lock_wait();
         let at = Instant::now();
         let out = f(&self.core);
@@ -188,13 +214,81 @@ impl Calls {
     }
 
     fn note(&mut self, name: &'static str, took: Duration) {
-        let e = self.slowest.entry(name).or_default();
-        *e = (*e).max(took);
+        self.this_round.push((name, took));
+    }
+
+    /// Judges the round that just ended: each call against [`BOUND`] plus how late this machine ran a thread in that
+    /// round ([`Lateness`]: a starved test thread ran the pure `chat_page_model` in 451 ms while timers fired 546 ms
+    /// late), the calls of [`OFF_UI_THREAD`] against a little under [`SLOW_SAVE`]. A round whose timers were so late
+    /// that its bound would reach that (where a call that waited for a save, a held core, a scan or a busy engine could
+    /// no longer be told from one starved) counts for nothing: it is neither passed nor failed, and more rounds are
+    /// made ([`Self::assert_quick`] wants 5 that count).
+    fn settle(&mut self) {
+        let late = self.late.take();
+        let calls = std::mem::take(&mut self.this_round);
+        if calls.is_empty() {
+            return;
+        }
+        let most = SLOW_SAVE - Duration::from_millis(50);
+        if BOUND + late > most {
+            self.inconclusive += 1;
+            return;
+        }
+        self.conclusive += 1;
+        let bound = BOUND + late;
+        for (name, took) in calls {
+            let e = self.slowest.entry(name).or_default();
+            *e = (*e).max(took);
+            if took > if OFF_UI_THREAD.contains(&name) { most } else { bound } {
+                self.slow.push(format!("{name}: {took:?} in a round whose timers fired up to {late:?} late"));
+            }
+        }
+    }
+
+    /// Runs `round` up to `n` times (until `enough`) while long work is held at a gate that `release` opens. A call that waits for that work
+    /// never answers while it is held; after 20 s a watchdog opens the gate (so the test ends) and the call under way
+    /// then is the error. Nothing is timed: this holds however fast or slow the machine is.
+    fn rounds_held(
+        &mut self,
+        n: u32,
+        enough: impl Fn(&Self) -> bool,
+        mut round: impl FnMut(&mut Self),
+        release: impl Fn() + Send + 'static,
+    ) -> Result<(), &'static str> {
+        let (done, stuck) = (Arc::new(AtomicBool::new(false)), Arc::new(std::sync::Mutex::new(None)));
+        let watchdog = {
+            let (done, stuck, current) = (done.clone(), stuck.clone(), self.current.clone());
+            std::thread::spawn(move || {
+                let end = Instant::now() + Duration::from_secs(20);
+                while !done.load(Ordering::SeqCst) {
+                    if Instant::now() > end {
+                        *stuck.lock().unwrap() = Some(*current.lock().unwrap());
+                        release();
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            })
+        };
+        for _ in 0..n {
+            if enough(self) {
+                break;
+            }
+            round(self);
+        }
+        done.store(true, Ordering::SeqCst);
+        watchdog.join().unwrap();
+        self.this_round.clear();
+        match stuck.lock().unwrap().take() {
+            Some(call) => Err(call),
+            None => Ok(()),
+        }
     }
 
     /// An `async` call, timed to its first poll (what the host's UI thread waits for). It runs on and its result is
     /// dropped.
     fn time_async<F: Future>(&mut self, name: &'static str, f: impl FnOnce(Arc<Core>) -> F) {
+        *self.current.lock().unwrap() = name;
         let fut = f(self.core.clone());
         let mut fut = std::pin::pin!(fut);
         let (took, _) = first_poll(fut.as_mut());
@@ -245,6 +339,7 @@ impl Calls {
         self.time_async("async FavoriteEditor.tracker_info_run", |_| f.tracker_info_run_async("public".into(), TrackerInfoCommand::SaveFolders));
         let f = self.favorites.clone();
         self.time("FavoriteEditor.view", move |_| f.view());
+        self.settle();
     }
 
     /// One round of the app's polls (the menu, the library window, Finder's badges, the chat tick, Settings).
@@ -275,10 +370,10 @@ impl Calls {
         self.time("sync_add_window", |c| c.sync_add_window(add, crate::host::host_features_all()));
         self.time_async("async sync_add_places", |c| c.sync_add_places_async(String::new()));
         let lib = self.library.clone();
+        *self.current.lock().unwrap() = "Library.model";
         let at = Instant::now();
         lib.model(1_792_938_725_000);
-        let e = self.slowest.entry("Library.model").or_default();
-        *e = (*e).max(at.elapsed());
+        self.note("Library.model", at.elapsed());
         if let Some(id) = folder {
             let id = id.to_string();
             self.time("sync_activity", |c| c.sync_activity(id.clone()));
@@ -315,36 +410,37 @@ impl Calls {
             let place = LibraryPlace::Chat { channel_id: p.clone(), topic_id: None };
             let read = self.time("chat_page_read", |c| c.chat_page_read(place.clone()));
             let input = ChatPageInput { place, title: String::new(), channel, topic: None, direct: None, read, members: Vec::new(), now_unix_s: 1_792_938_725 };
+            *self.current.lock().unwrap() = "chat_page_model";
             let at = Instant::now();
             chat_page_model(input, Arc::new(Clock), Vec::new());
             self.note("chat_page_model", at.elapsed());
         }
+        self.settle();
     }
 
-    /// Rounds for `d`, or until `done` says the work ended (after `min_rounds` at least).
+    /// Rounds for `d`, or until `done` says the work ended (after 5 rounds that count at least: [`Self::settle`]).
     fn rounds_while(&mut self, d: Duration, folder: Option<&str>, place: Option<&str>, done: impl Fn(&Core) -> bool) {
         let end = Instant::now() + d;
-        while Instant::now() < end && !(self.rounds >= 5 && done(&self.core)) {
+        while Instant::now() < end && !(self.conclusive >= 5 && done(&self.core)) {
             self.round(folder, place);
             std::thread::sleep(Duration::from_millis(10));
         }
     }
 
-    /// No call waited: none took longer than [`BOUND`] (the calls of [`OFF_UI_THREAD`]: a little under [`SLOW_SAVE`])
-    /// plus how late this machine ran a thread while the calls ran
-    /// ([`Lateness`]: a starved test thread ran the pure `chat_page_model` in 252 ms while timers fired 150 ms late, at
-    /// utility priority with the Mac swapping), and never more than a little under [`SLOW_SAVE`], so a call that
-    /// waited for a save (or a held core, a scan, a busy engine: longer still) fails whatever the machine.
+    /// No call waited: in every round that counted ([`Self::settle`]), none took longer than its round allowed, and 5
+    /// rounds or more counted. A machine so busy that fewer did fails as such, never as passed.
     fn assert_quick(&self, what: &str) {
-        assert!(self.rounds >= 5, "{what}: only {} rounds", self.rounds);
-        let late = timer_lateness().max(self.late.max());
-        let most = SLOW_SAVE - Duration::from_millis(50);
-        let bound = (BOUND + late).min(most);
-        let slow: Vec<_> =
-            self.slowest.iter().filter(|(name, d)| **d > if OFF_UI_THREAD.contains(name) { most } else { bound }).collect();
         assert!(
-            slow.is_empty(),
-            "{what}: calls of the app's main thread waited: {slow:?} ({:?}; all: {:?}; a plain 40 ms timer fires up to {late:?} late here)",
+            self.conclusive >= 5,
+            "{what}: only {} of {} rounds could tell a wait from a busy machine (in the others, timers fired more than {:?} late)",
+            self.conclusive,
+            self.conclusive + self.inconclusive,
+            SLOW_SAVE - Duration::from_millis(50) - BOUND,
+        );
+        assert!(
+            self.slow.is_empty(),
+            "{what}: calls of the app's main thread waited: {:?} ({:?}; slowest in the rounds that counted: {:?})",
+            self.slow,
             self.waits,
             self.slowest,
         );
@@ -412,8 +508,15 @@ fn the_apps_calls_never_wait_for_a_first_scan_a_held_folder_a_rescan_or_a_busy_e
     let (h, _) = core.backend.sync().service().unwrap();
     let fid: seedwell_sync_proto::ids::FolderId = id.parse().unwrap();
     let mut calls = Calls::new(&core);
-    h.test_lock_core(&fid, Duration::from_secs(3));
-    calls.rounds_while(Duration::from_millis(2500), Some(&id), None, |_| false);
+    for _ in 0..4 {
+        if calls.conclusive >= 5 {
+            break;
+        }
+        h.test_lock_core(&fid, Duration::from_secs(3));
+        calls.rounds_while(Duration::from_millis(2500), Some(&id), None, |_| false);
+        // (Let go before it is held again.)
+        std::thread::sleep(Duration::from_millis(600));
+    }
     calls.assert_quick("while the folder's core is held");
 
     // A rescan with new files to hash.
@@ -425,33 +528,47 @@ fn the_apps_calls_never_wait_for_a_first_scan_a_held_folder_a_rescan_or_a_busy_e
     core.shutdown(5);
 }
 
-/// The engine busy from the start: the app's first library read waits for it (there is nothing to show meanwhile),
-/// but once that wait ran out, the calls after it do not wait again while that read is still under way.
+/// The engine held busy (at a gate) from the start, as a commit or a stat of a hung disk holds it.
+fn engine_held(core: &Core) -> Arc<AtomicBool> {
+    let (held, reached) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicBool::new(false)));
+    core.backend.test_hold_engine(held.clone(), reached.clone());
+    let end = Instant::now() + Duration::from_secs(20);
+    while !reached.load(Ordering::SeqCst) {
+        assert!(Instant::now() < end, "the engine's actor did not take the hold");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    held
+}
+
+/// The failure: **the calls after a first library read that ran out wait for it again** (each its own wait of a
+/// second or more for the busy engine). The engine busy from the start: the app's first library read waits for it
+/// (there is nothing to show meanwhile), but once that wait ran out, the calls after it do not wait again while that
+/// read is still under way. The engine is held at a gate until the rounds are done, however long a busy machine takes.
 #[test]
 fn a_first_library_read_that_ran_out_is_not_waited_for_again() {
     let (core, _work, _tmp) = real_core();
-    core.backend.test_stall_engine(Duration::from_secs(7));
-    std::thread::sleep(Duration::from_millis(50));
+    let held = engine_held(&core);
     let at = Instant::now();
     core.snapshot();
     let first = at.elapsed();
     assert!(first >= Duration::from_secs(1), "the first read waited {first:?}: a read was made before it (this test needs none)");
     let mut calls = Calls::new(&core);
-    for _ in 0..5 {
-        calls.round(None, None);
-    }
+    let h = held.clone();
+    let r = calls.rounds_held(60, |c| c.conclusive >= 5, |c| c.round(None, None), move || h.store(false, Ordering::SeqCst));
+    held.store(false, Ordering::SeqCst);
+    r.unwrap_or_else(|call| panic!("after a first read that ran out: `{call}` waited for the busy engine (under way when its rounds ran 20 s)"));
     calls.assert_quick("after a first read that ran out");
     core.shutdown(5);
 }
 
-/// The host makes the first library read off its UI thread at start (it may wait for a busy engine). A menu or a window
-/// opened while that read is still awaited never waits for it: it is bounded as every later read is (an empty library
-/// meanwhile), and only the start's read waits.
+/// The failure: **a menu or window opened at start waits for the first library read**. The host makes that read off
+/// its UI thread at start (it may wait for a busy engine). A menu or a window opened while that read is still awaited
+/// never waits for it: it is bounded as every later read is (an empty library meanwhile), and only the start's read
+/// waits. The engine is held at a gate until the rounds are done, however long a busy machine takes.
 #[test]
 fn calls_made_while_the_first_library_read_is_awaited_do_not_wait_for_it() {
     let (core, _work, _tmp) = real_core();
-    core.backend.test_stall_engine(Duration::from_secs(7));
-    std::thread::sleep(Duration::from_millis(50));
+    let held = engine_held(&core);
     let c = core.clone();
     let first = std::thread::spawn(move || {
         let at = Instant::now();
@@ -461,11 +578,18 @@ fn calls_made_while_the_first_library_read_is_awaited_do_not_wait_for_it() {
     std::thread::sleep(Duration::from_millis(100));
     assert!(!first.is_finished(), "the start's first read waits for the busy engine");
     let mut calls = Calls::new(&core);
-    for _ in 0..5 {
-        calls.round(None, None);
+    let h = held.clone();
+    let r = calls.rounds_held(60, |c| c.conclusive >= 5, |c| c.round(None, None), move || h.store(false, Ordering::SeqCst));
+    let empty = core.snapshot().downloading.is_empty();
+    // The engine stays busy until the start's read has given up on it (its own wait runs out).
+    let end = Instant::now() + Duration::from_secs(20);
+    while !first.is_finished() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(10));
     }
+    held.store(false, Ordering::SeqCst);
+    r.unwrap_or_else(|call| panic!("while the first read is awaited: `{call}` waited for the busy engine (under way when its rounds ran 20 s)"));
     calls.assert_quick("while the first read is awaited");
-    assert!(core.snapshot().downloading.is_empty(), "nothing read yet: an empty library");
+    assert!(empty, "nothing read yet: an empty library");
     let waited = first.join().unwrap();
     assert!(waited >= Duration::from_secs(1), "the start's read waited {waited:?}");
     core.shutdown(5);
@@ -523,16 +647,19 @@ fn the_apps_calls_never_wait_for_a_folder_move_or_a_big_file_being_sent() {
 /// The failure these target: **a read the app makes on its UI thread waits for a disk write** of chat (a channel's
 /// messages file, a room's files and images, the configuration with a read mark). On Windows CI the UI thread hung
 /// 2 s in `qa chatpage send`: Defender slows each new file, and the reads waited for a lock held across the write.
-/// `act` (the `n`th time) runs `times` times on a thread of its own, every save made [`SLOW_SAVE`] slow, while every
-/// read of the app's main thread is timed (the chat page's included, as on screen: it marks what it shows read).
-/// Returns the core, the channel's id and the temporary folders.
+/// `act` (the `n`th time) runs `times` times on a thread of its own. Each save it makes is held at a gate
+/// (`test_hold_saves`) while rounds of every read of the app's main thread run (the chat page's included, as on screen:
+/// it marks what it shows read); then it goes, and the next is held. A read that waits for a save never answers while
+/// it is held: nothing is timed, so a busy machine neither fails nor passes it. Returns the core, the channel's id and
+/// the temporary folders.
 fn chat_reads_while(what: &str, times: u32, act: impl Fn(&Core, &str, &Path, u32) + Send + 'static) -> (Arc<Core>, String, [tempfile::TempDir; 2]) {
+    use seedwell_sync_net::shared::{test_hold_saves, test_saves_at_gate};
     let (core, work, tmp) = real_core();
     let (h, rt) = core.backend.sync().service().unwrap();
     let channel = rt.block_on(h.chat_new("Saves", false)).unwrap().id;
     // Primed as the app is.
     Calls::new(&core).round(None, Some(&channel));
-    seedwell_sync_net::shared::test_slow_saves(SLOW_SAVE);
+    test_hold_saves(true);
     let worker = {
         let (core, channel) = (core.clone(), channel.clone());
         std::thread::spawn(move || {
@@ -542,15 +669,27 @@ fn chat_reads_while(what: &str, times: u32, act: impl Fn(&Core, &str, &Path, u32
         })
     };
     let mut calls = Calls::new(&core);
+    let mut held = 0;
     let end = Instant::now() + Duration::from_secs(90);
-    while !worker.is_finished() && Instant::now() < end {
-        calls.round(None, Some(&channel));
-        std::thread::sleep(Duration::from_millis(10));
+    while !worker.is_finished() {
+        assert!(Instant::now() < end, "{what}: not done in 90 s");
+        if test_saves_at_gate().0 == 0 {
+            std::thread::sleep(Duration::from_millis(5));
+            continue;
+        }
+        let r = calls.rounds_held(2, |_| false, |c| c.round(None, Some(&channel)), || test_hold_saves(false));
+        if let Err(call) = r {
+            test_hold_saves(false);
+            panic!("{what}: `{call}` waited for a save held at the gate (under way when its rounds ran 20 s)");
+        }
+        held += 1;
+        // The saves held go on; the next ones are held.
+        test_hold_saves(false);
+        test_hold_saves(true);
     }
-    seedwell_sync_net::shared::test_slow_saves(Duration::ZERO);
-    assert!(worker.is_finished(), "{what}: not done in 90 s");
+    test_hold_saves(false);
     worker.join().unwrap();
-    calls.assert_quick(what);
+    assert!(held >= 2, "{what}: the reads ran while {held} saves were held");
     (core, channel, tmp)
 }
 
@@ -662,6 +801,8 @@ fn torrent_file(dir: &Path, name: &str, seed: u8) -> String {
     f.display().to_string()
 }
 
+/// The failure: **a poll of the notifier, a menu or a page waits for the engine's actor** while it is busy (a commit,
+/// a stat of a hung disk): the host's UI thread hangs as long. Each call must answer while the actor is held.
 #[test]
 fn the_notifier_the_menus_and_the_pages_never_wait_for_a_busy_engine() {
     let (core, work, _tmp) = real_core();
@@ -675,17 +816,22 @@ fn the_notifier_the_menus_and_the_pages_never_wait_for_a_busy_engine() {
     calls.held_round(&id, &choices, &starting);
     calls.round(None, None);
 
-    // The engine's actor busy for seconds (a commit, a stat of a hung disk).
-    core.backend.test_stall_engine(Duration::from_secs(3));
-    std::thread::sleep(Duration::from_millis(50));
+    // The engine's actor busy (a commit, a stat of a hung disk), held at a gate until the rounds are done: a call that
+    // waits for it never answers meanwhile, however fast or slow the machine is.
+    let held = engine_held(&core);
     let mut calls = Calls::new(&core);
-    let end = Instant::now() + Duration::from_millis(2500);
-    while Instant::now() < end {
-        calls.round(None, None);
-        calls.held_round(&id, &choices, &starting);
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    calls.assert_quick("while the engine is busy");
+    let h = held.clone();
+    let r = calls.rounds_held(
+        5,
+        |_| false,
+        |c| {
+            c.round(None, None);
+            c.held_round(&id, &choices, &starting);
+        },
+        move || h.store(false, Ordering::SeqCst),
+    );
+    held.store(false, Ordering::SeqCst);
+    r.unwrap_or_else(|call| panic!("while the engine is busy: `{call}` waited for it (under way when its rounds ran 20 s)"));
     core.shutdown(5);
 }
 
@@ -795,19 +941,25 @@ fn the_proxy_icon_never_waits_for_a_key_test_or_a_busy_engine() {
     let mut test = Box::pin(core.clone().proxy_set_nordvpn_key_async("svc-user".into(), "svc-pass".into()));
     let (took, p) = first_poll(test.as_mut());
     assert!(took < BOUND && p.is_pending(), "the key test held the host for {took:?}");
-    core.backend.test_stall_engine(Duration::from_secs(2));
-    let end = Instant::now() + Duration::from_millis(2000);
-    let mut slowest = Duration::ZERO;
+    let mut calls = Calls::new(&core);
     let mut saw_progress = false;
-    while Instant::now() < end {
-        let at = Instant::now();
-        let m = core.proxy_model();
-        let w = core.proxy_open_modal_model();
-        slowest = slowest.max(at.elapsed());
-        saw_progress |= !w.progress.is_empty() && m.refresh_ms <= crate::torrent_proxy::REFRESH_BUSY_MS;
-        std::thread::sleep(Duration::from_millis(20));
+    // Repeated (the engine busy again) until 5 rounds could tell a wait from a busy machine; the key is tested in the
+    // first.
+    for _ in 0..4 {
+        if calls.conclusive >= 5 && saw_progress {
+            break;
+        }
+        core.backend.test_stall_engine(Duration::from_secs(2));
+        let end = Instant::now() + Duration::from_millis(2000);
+        while Instant::now() < end {
+            let m = calls.time("proxy_model", |c| c.proxy_model());
+            let w = calls.time("proxy_open_modal_model", |c| c.proxy_open_modal_model());
+            calls.settle();
+            saw_progress |= !w.progress.is_empty() && m.refresh_ms <= crate::torrent_proxy::REFRESH_BUSY_MS;
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
-    assert!(slowest < BOUND, "a proxy model took {slowest:?} (timers late by {:?})", timer_lateness());
+    calls.assert_quick("the proxy's models while a key is tested and the engine is busy");
     assert!(saw_progress, "the window says the key is being tested, and the icon asks again soon");
     assert!(wait(test).is_ok());
     core.shutdown(5);
@@ -1050,18 +1202,38 @@ fn a_download_stopped_for_room_reaches_the_listener_and_becomes_a_notice() {
     core.set_listener(heard.clone());
     let id = core.add_source(torrent_file(&work, "Sintel.2010.1080p.BluRay.x264-GRP.mkv", 6)).unwrap();
     core.pending_start_now(id.clone()).unwrap();
-    // It runs (checked and admitted: nothing is on disk, so it fits), then the disk runs down to the reserve.
-    let end = Instant::now() + Duration::from_secs(20);
-    while !core.snapshot().downloading.iter().any(|r| r.id == id && r.state == TransferState::Downloading) {
-        assert!(Instant::now() < end, "the download did not start");
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    core.backend.test_free_space(Some(seedwell_engine::space::RESERVE));
-    // The engine looks every 5 s.
-    let end = Instant::now() + Duration::from_secs(30);
-    while heard.0.lock().unwrap().is_empty() {
-        assert!(Instant::now() < end, "the listener was not told");
-        std::thread::sleep(Duration::from_millis(50));
+    // It runs (checked and admitted: nothing is on disk, so it fits), then the disk runs down to the reserve. A row says
+    // Downloading before the session admits it, and room that goes then holds it at its start, which its row says and
+    // no event does (by design; the engine's `space.rs` tests wait for blocks for that reason, and a full check's load
+    // once made this test wait 30 s for an event that was never to come). This one has no peer to get blocks from: held
+    // at its start (its row says why, and no event came), the room comes back and it goes again once it runs.
+    let row = || core.snapshot().downloading.iter().find(|r| r.id == id).cloned();
+    // (Held for room: the engine's words on its row. Without a peer it also says it stalls, which is no hold.)
+    let held = |r: &crate::types::TransferRow| r.waiting_note.as_deref().is_some_and(|n| n.starts_with("Not enough space"));
+    let end = Instant::now() + Duration::from_secs(90);
+    'told: loop {
+        while !row().is_some_and(|r| r.state == TransferState::Downloading && !held(&r)) {
+            assert!(Instant::now() < end, "the download did not start: {:?}", row().map(|r| (r.state, r.waiting_note)));
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        core.backend.test_free_space(Some(seedwell_engine::space::RESERVE));
+        // The engine looks every 5 s; the event comes with the stop that its row shows.
+        let mut held_since = None;
+        loop {
+            if !heard.0.lock().unwrap().is_empty() {
+                break 'told;
+            }
+            assert!(Instant::now() < end, "the listener was not told");
+            if row().is_some_and(|r| held(&r)) {
+                let since = *held_since.get_or_insert_with(Instant::now);
+                if since.elapsed() > Duration::from_secs(6) {
+                    // Held at its start: no event is said for that.
+                    core.backend.test_free_space(None);
+                    continue 'told;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
     let (volume, free, waiting) = heard.0.lock().unwrap()[0].clone();
     assert_eq!((free, waiting), (seedwell_engine::space::RESERVE, 1));

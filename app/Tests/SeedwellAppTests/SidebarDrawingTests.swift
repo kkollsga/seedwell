@@ -11,14 +11,16 @@ import Testing
 @MainActor @Suite(.serialized, .timeLimit(.minutes(1))) struct SidebarDrawingTests {
     final class Selection: ObservableObject {
         @Published var rows: Set<String> = []
+        /// The rows show their marks (off: the same rows without them, in the same window).
+        @Published var marks = true
     }
 
     /// Four sidebar rows made of the real views; without `marks` the same rows without their marks (the difference
     /// of the two pictures is where the marks are).
     struct Sidebar: View {
         @ObservedObject var selection: Selection
-        let marks: Bool
         @State private var text = ""
+        var marks: Bool { selection.marks }
 
         var body: some View {
             NavigationSplitView {
@@ -77,53 +79,80 @@ import Testing
 
     static let rows = ["tag", "unread", "flag", "star"]
 
-    /// A sidebar in a window off the screens, in `state`, drawn as a QA shot draws it; its rows, and for each the
-    /// layers drawn in it (what a failure on another Mac reports, as each macOS builds them its own way). With `keep`
-    /// (a path without its extension) it also writes the window drawn in-process without the pass (`-raw.png`) and its
-    /// whole layer tree (`-layers.txt`): what CI keeps of a failure, to see what another macOS drew.
-    static func picture(dark: Bool, state: RowState, marks: Bool, keep: String? = nil) async throws -> (NSBitmapImageRep, [CGRect], [String]) {
+    /// The window: wide enough for the sidebar's rows with their marks (at the trailing edge) and tall enough for its six
+    /// rows, no more: each state is drawn at 2x until it settles, 16 times, and the vibrancy pass of a debug build
+    /// (40 to 100 ms a drawing on a quiet Mac) grows with the area drawn.
+    static let size = NSSize(width: 320, height: 240)
+
+    /// A sidebar in a window off the screens, in `state`, drawn as a QA shot draws it, with its marks (`on`) and then,
+    /// in the same window and state, without them (`off`); its rows, and for each the layers drawn in it with the marks
+    /// (what a failure on another Mac reports, as each macOS builds them its own way). With `keep` (a path without its
+    /// extension; `-no-marks` added for `off`) it also writes the window drawn in-process without the pass (`-raw.png`)
+    /// and its whole layer tree (`-layers.txt`): what CI keeps of a failure, to see what another macOS drew.
+    static func pictures(dark: Bool, state: RowState, keep: String? = nil)
+        async throws -> (on: NSBitmapImageRep, off: NSBitmapImageRep, bands: [CGRect], layers: [String]) {
         let selection = Selection()
-        let w = Window(contentRect: NSRect(x: 0, y: 0, width: 640, height: 360),
+        let w = Window(contentRect: NSRect(x: 0, y: 0, width: Self.size.width, height: Self.size.height),
                        styleMask: [.titled, .closable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
         w.isReleasedWhenClosed = false
         w.animationBehavior = .none
         w.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
         w.titlebarAppearsTransparent = true
         w.titleVisibility = .hidden
-        w.contentViewController = NSHostingController(rootView: Sidebar(selection: selection, marks: marks))
-        w.setContentSize(NSSize(width: 640, height: 360))
+        w.contentViewController = NSHostingController(rootView: Sidebar(selection: selection))
+        w.setContentSize(Self.size)
         w.setFrameOrigin(NSPoint(x: -30_000, y: -30_000))
         w.orderFront(nil)
         defer { w.contentViewController = nil; w.close() }
         let frame = try #require(w.contentView?.superview)
-        for _ in 0..<6 { spinRunLoop(0.02); frame.layoutSubtreeIfNeeded() }
+        // Laid out once the table has its rows (a loaded Mac takes longer, and gets it).
+        var found: NSTableView?
+        for _ in 0..<400 {
+            spinRunLoop(0.005)
+            frame.layoutSubtreeIfNeeded()
+            found = all(frame).first { $0 is NSTableView } as? NSTableView
+            if let t = found, t.numberOfRows == 6 { break }
+        }
         let views = all(frame)
-        let table = try #require(views.first { $0 is NSTableView } as? NSTableView)
+        let table = try #require(found)
         let field = views.first { ($0 as? NSTextField)?.isEditable == true }
         if state != .unselected { selection.rows = Set(rows) }
+        // Another window took the keys: what NSTableView does when its window resigns key (its rows drop the accent),
+        // done here because this window is never really key (again after the marks go: the rows are drawn anew).
+        let resignKey = { table.enumerateAvailableRowViews { row, _ in row.isEmphasized = false } }
         switch state {
         case .unselected, .accent: w.makeFirstResponder(table)
         case .grey: w.makeFirstResponder(field)
         case .inactive:
-            // Another window took the keys: what NSTableView does when its window resigns key (its rows drop the
-            // accent), done here because this window is never really key.
             w.makeFirstResponder(table)
             w.key = false
             spinRunLoop(0.05)
-            table.enumerateAvailableRowViews { row, _ in row.isEmphasized = false }
+            resignKey()
         }
-        let rep = try #require(await SnapshotWindow.settled(limit: .seconds(2)) {
-            frame.layoutSubtreeIfNeeded()
-            return VibrancyPass.image(of: frame)
-        })
+        let root = try #require(frame.layer)
+        func drawn(_ keep: String?) async throws -> NSBitmapImageRep {
+            let rep = try #require(await SnapshotWindow.settled(limit: .seconds(2)) {
+                frame.layoutSubtreeIfNeeded()
+                return VibrancyPass.image(of: frame)
+            })
+            if let keep {
+                try SnapshotWindow.image(of: frame)?.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: "\(keep)-raw.png"))
+                try tree(root).write(toFile: "\(keep)-layers.txt", atomically: true, encoding: .utf8)
+            }
+            return rep
+        }
+        let on = try await drawn(keep)
         // The rows, in the picture's points (y up).
         let bands = (0..<table.numberOfRows).map { frame.convert(table.rect(ofRow: $0), from: table) }
-        let root = try #require(frame.layer)
-        if let keep {
-            try SnapshotWindow.image(of: frame)?.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: "\(keep)-raw.png"))
-            try tree(root).write(toFile: "\(keep)-layers.txt", atomically: true, encoding: .utf8)
+        let layers = bands.map { layers(in: $0, of: root) }
+        selection.marks = false
+        for _ in 0..<6 {
+            spinRunLoop(0.005)
+            frame.layoutSubtreeIfNeeded()
         }
-        return (rep, bands, bands.map { layers(in: $0, of: root) })
+        if state == .inactive { resignKey() }
+        let off = try await drawn(keep.map { "\($0)-no-marks" })
+        return (on, off, bands, layers)
     }
 
     /// Every layer under `root`, one a line and indented by depth: its kind, place (the root's points), opacity,
@@ -254,7 +283,7 @@ import Testing
     @Test func theRenderersWindowPictureDrawsTheSidebar() async throws {
         QuietRun.drawMaterialsInApp(true)
         defer { QuietRun.drawMaterialsInApp(false) }
-        let w = SnapshotWindow(contentViewController: NSHostingController(rootView: Sidebar(selection: Selection(), marks: true)))
+        let w = SnapshotWindow(contentViewController: NSHostingController(rootView: Sidebar(selection: Selection())))
         w.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
         w.appearance = NSAppearance(named: .darkAqua)
         w.titlebarAppearsTransparent = true
@@ -286,8 +315,7 @@ import Testing
         for dark in [true, false] {
             for state in RowState.allCases {
                 let name = "\(state.rawValue)-\(dark ? "dark" : "light")"
-                let (on, bands, layers) = try await Self.picture(dark: dark, state: state, marks: true, keep: out.map { "\($0)/sidebar-\(name)" })
-                let (off, _, _) = try await Self.picture(dark: dark, state: state, marks: false, keep: out.map { "\($0)/sidebar-\(name)-no-marks" })
+                let (on, off, bands, layers) = try await Self.pictures(dark: dark, state: state, keep: out.map { "\($0)/sidebar-\(name)" })
                 if let out {
                     try on.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: "\(out)/sidebar-\(name).png"))
                     try off.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: "\(out)/sidebar-\(name)-no-marks.png"))
@@ -352,7 +380,7 @@ import Testing
                 w.isReleasedWhenClosed = false
                 w.animationBehavior = .none
                 w.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
-                w.contentViewController = NSHostingController(rootView: Sidebar(selection: selection, marks: true))
+                w.contentViewController = NSHostingController(rootView: Sidebar(selection: selection))
                 w.setFrameOrigin(NSPoint(x: -30_000, y: -30_000))
                 w.orderFront(nil)
                 defer { w.contentViewController = nil; w.close() }

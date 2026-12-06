@@ -266,7 +266,7 @@ mod ondemand;
 mod placed_api;
 pub use placed_api::LocalChange;
 pub(crate) use ondemand::check_kept;
-pub use ondemand::{FETCH_GRACE, FETCH_STALL, FetchProgress, FetchWait, Fetched};
+pub use ondemand::{FETCH_CAP, FETCH_GRACE, FETCH_STALL, FetchProgress, FetchWait, Fetched};
 
 pub(crate) fn invalid(why: impl Into<String>) -> SyncError {
     SyncError::Invalid(why.into())
@@ -364,6 +364,10 @@ pub(crate) struct AddressBook {
     /// Addresses whose dial connected and whose session is being set up: not dialed again meanwhile, and not failing
     /// (no relay or hole punch for a device that answered).
     pub(crate) in_setup: BTreeSet<SocketAddr>,
+    /// Addresses being dialed now (until it connects or fails, at most `session::HANDSHAKE_TIMEOUT`), with the dial's
+    /// number: not dialed again meanwhile (a backoff shorter than a dial that hangs started a second dial there, and a
+    /// third). A network change forgets them: a dial begun on the old network holds back no new one.
+    pub(crate) dialing: BTreeMap<SocketAddr, u64>,
     /// The newest signed address record of each device (passed on to other members).
     pub(crate) records: HashMap<DeviceId, AddressRecord>,
 }
@@ -407,6 +411,9 @@ pub(crate) struct Inner {
     pub(crate) reopen_wait: Mutex<Duration>,
     /// **Tests:** how many more direct dials this device makes (`None`: no limit).
     pub(crate) dials_left: Mutex<Option<u32>>,
+    /// **Tests:** dials go over TCP and uTP at once whatever the address, and a refused TCP connect says so this much
+    /// later ([`SyncHandle::test_dial_as_internet`]).
+    pub(crate) dial_as_internet: Mutex<Option<Duration>>,
     /// **Tests:** direct dials made so far.
     pub(crate) dials_made: AtomicU64,
     /// How long a member that is not connected stays away before it counts as gone ([`crate::absence::GONE_AFTER_S`];
@@ -573,6 +580,7 @@ impl SyncHandle {
             hold_wait: Mutex::new(Duration::from_secs(10)),
             scan_step_wait: Mutex::new(Duration::ZERO),
             fetch_wait: Mutex::new(Duration::ZERO),
+            window_last: Mutex::new(None),
             stream_wait: Mutex::new(Duration::ZERO),
             serve_wait: Mutex::new(Duration::ZERO),
             serves_running: std::sync::atomic::AtomicUsize::new(0),
@@ -582,9 +590,13 @@ impl SyncHandle {
             serve_budget_kib: std::sync::atomic::AtomicUsize::new(crate::peer::SERVE_BUDGET_KIB),
             scan_hold: Mutex::new(Duration::ZERO),
             job_hold: Mutex::new(Duration::ZERO),
+            build_file_wait: Mutex::new(Duration::ZERO),
             jobs_held: std::sync::atomic::AtomicUsize::new(0),
             fetch_read_gap: AtomicBool::new(false),
             place_wait: Mutex::new(Duration::ZERO),
+            need_pause: Mutex::new(Duration::ZERO),
+            record_watch_scans: AtomicBool::new(false),
+            build_fail: AtomicBool::new(false),
             place_gate: AtomicBool::new(false),
             silent_ondemand: AtomicBool::new(false),
             folder_gen: std::sync::atomic::AtomicU64::new(0),
@@ -600,6 +612,15 @@ impl SyncHandle {
             writes_filled: AtomicBool::new(true),
             chat_answers: AtomicU64::new(0),
             write_pause: Mutex::new(Duration::ZERO),
+            session_up_pause: Mutex::new(Duration::ZERO),
+            request_pause: Mutex::new(Duration::ZERO),
+            last_give_up: Mutex::new(None),
+            write_read_hold: Arc::new(AtomicBool::new(false)),
+            write_crosses: AtomicBool::new(false),
+            write_rename_crosses: AtomicBool::new(false),
+            writes_at_hold: Arc::new(AtomicU64::new(0)),
+            writes_read_again: AtomicU64::new(0),
+            sessions_paused: AtomicU64::new(0),
             relay_ids_max: std::sync::atomic::AtomicUsize::new(crate::chat::RELAY_IDS_MAX),
             relay_dropped: AtomicU64::new(0),
             chat_before_recheck: Mutex::new(None),
@@ -616,6 +637,8 @@ impl SyncHandle {
             hold_round: AtomicBool::new(false),
             rounds_waiting: std::sync::atomic::AtomicUsize::new(0),
             settling: Mutex::new(std::time::Instant::now() + FETCH_GRACE),
+            reaching: Mutex::new(BTreeMap::new()),
+            fetch_cap: Mutex::new(FETCH_CAP),
             fetch_grace: Mutex::new(FETCH_GRACE),
             fetch_stall: Mutex::new(FETCH_STALL),
             reach: crate::inbound::Reach::default(),
@@ -653,6 +676,7 @@ impl SyncHandle {
             stop_wait: Mutex::new(STOP_WAIT),
             reopen_wait: Mutex::new(Duration::ZERO),
             dials_left: Mutex::new(opts.dials),
+            dial_as_internet: Mutex::new(None),
             dials_made: AtomicU64::new(0),
             gone_after_s: AtomicU64::new(crate::absence::GONE_AFTER_S),
             held: Mutex::new(BTreeMap::new()),
@@ -896,6 +920,34 @@ impl SyncHandle {
         self.inner.ctx.registry.folder(id).is_some_and(|f| lock(&f.live).watching)
     }
 
+    /// **Tests only:** while on, every build of peers' chunks ends with its temp file gone: the next round fetches all
+    /// of it again from the devices, and it ends so again (a retry that fetches the same bytes for ever).
+    #[doc(hidden)]
+    pub fn test_build_fail(&self, on: bool) {
+        self.inner.ctx.build_fail.store(on, Ordering::SeqCst);
+    }
+
+    /// **Tests only:** from now on each folder notes the scopes of the scans its watcher's events start
+    /// ([`Self::test_watch_scans`]); off, nothing is noted (a running app never notes them).
+    #[doc(hidden)]
+    pub fn test_record_watch_scans(&self, on: bool) {
+        self.inner.ctx.record_watch_scans.store(on, Ordering::SeqCst);
+    }
+
+    /// **Tests only:** the scopes of the scans folder `id`'s watcher events started while
+    /// [`Self::test_record_watch_scans`] was on, `None` for a scan of everything (the watcher lost track of what changed).
+    #[doc(hidden)]
+    pub fn test_watch_scans(&self, id: &FolderId) -> Vec<Option<String>> {
+        self.inner.ctx.registry.folder(id).map(|f| lock(&f.watch_scans).clone()).unwrap_or_default()
+    }
+
+    /// **Tests only:** the bytes of `path`'s download in folder `id` that are here so far, as its job last said (the
+    /// pieces that came, whatever the watcher or a scan made of them).
+    #[doc(hidden)]
+    pub fn test_here_of(&self, id: &FolderId, path: &str) -> u64 {
+        self.inner.ctx.registry.folder(id).map_or(0, |f| seedwell_sync::lazy::lock(&f.jobs).here_of(path))
+    }
+
     /// **Tests only:** a save of the configuration is queued and not taken yet.
     #[doc(hidden)]
     pub fn test_save_queued(&self) -> bool {
@@ -1010,6 +1062,8 @@ impl SyncHandle {
         let index_turn = crate::shared::IndexTurn::default();
         let round_end = index_turn.round_end();
         let core = tokio::task::spawn_blocking(move || -> Result<(FolderCore, RedbReader, seedwell_sync::ignore::Current, seedwell_sync::ondemand::Replacing), SyncError> {
+            // Before any host's write can run.
+            ondemand::sweep_written_aside(&root);
             let fs = StdFs::new(root.clone());
             let (case_insensitive, exec_bits) = match fs.lstat(STATE_DIR) {
                 Ok(Some(_)) => (
@@ -1105,6 +1159,7 @@ impl SyncHandle {
             pulls_begun: std::sync::atomic::AtomicU64::new(0),
             pulls_over: std::sync::atomic::AtomicU64::new(0),
             loop_turns: std::sync::atomic::AtomicU64::new(0),
+            watch_scans: Mutex::new(Vec::new()),
             retry_step_ms: std::sync::atomic::AtomicU64::new(0),
             pulls_fresh: std::sync::atomic::AtomicU64::new(0),
             pins: Mutex::new(e.pins.iter().cloned().collect()),
@@ -1164,6 +1219,9 @@ impl SyncHandle {
         self.inner.wake_dialer.notify_one();
         // Announced on the LAN now, not at the next round.
         self.inner.lan.wake.notify_one();
+        // Its sessions come up or link it now (a folder opened again starts its sessions anew): a fetch asked at once
+        // waits for them.
+        self.inner.ctx.settle();
         // Peers already connected learn about the new folder.
         self.offer_folder(id).await;
         Ok(())
@@ -2992,10 +3050,9 @@ impl SyncHandle {
         let scanning = state == FolderState::Scanning;
         let share_until = f.membership.read().unwrap_or_else(|e| e.into_inner()).share_until();
         let (need_files, need_bytes) = live.need;
-        // The time left: what was needed when the last pull settled, less what the downloads of those versions have
-        // in their temp files by now.
+        // The time left: see `bytes_left`.
         let fetched = f.fetched.total();
-        let remaining = need_bytes.saturating_sub(seedwell_sync::lazy::lock(&f.jobs).here_total());
+        let remaining = bytes_left(f, need_bytes, live.need_gen);
         let eta_secs = lock(&f.eta).sample(std::time::Instant::now(), fetched, remaining, state == FolderState::Syncing);
         let connected = self.inner.ctx.registry.peers().iter().filter(|p| p.access(&f.id).is_some()).count() as u32;
         let members = f.members.read().unwrap_or_else(|e| e.into_inner()).len() as u32;
@@ -3592,6 +3649,19 @@ impl SyncHandle {
         *lock(&self.inner.ctx.settling) = std::time::Instant::now() + grace;
     }
 
+    /// **Tests only:** the longest a fetch may get none of its bytes further, whatever it waits on ([`FETCH_CAP`]).
+    #[doc(hidden)]
+    pub fn test_fetch_cap(&self, cap: Duration) {
+        *lock(&self.inner.ctx.fetch_cap) = cap;
+    }
+
+    /// **Tests only:** `device` can be reached at `addr` too, as a LAN announcement or a rendezvous says (dialed at once).
+    #[doc(hidden)]
+    pub fn test_learn_address(&self, device: DeviceId, addr: SocketAddr) {
+        self.learn_address(Some(device), None, addr);
+        self.inner.wake_dialer.notify_one();
+    }
+
     /// **Tests only:** each batch folder `id`'s index sessions announce starts with a pause this long (a slow link: a
     /// session is still at it when the next change comes).
     #[doc(hidden)]
@@ -3650,6 +3720,13 @@ impl SyncHandle {
         *lock(&self.inner.ctx.job_hold) = hold;
     }
 
+    /// **Tests only:** each file of a lane's batch, once whole, holds the batch this much before it goes on to the next
+    /// file (a loaded machine writing a batch whose bytes all came).
+    #[doc(hidden)]
+    pub fn test_build_file_wait(&self, wait: Duration) {
+        *lock(&self.inner.ctx.build_file_wait) = wait;
+    }
+
     /// **Tests only:** the job of `path` in folder `id` waits its turn in one of the folder's lanes now.
     #[doc(hidden)]
     pub fn test_lane_queued(&self, id: &FolderId, path: &str) -> bool {
@@ -3665,12 +3742,6 @@ impl SyncHandle {
             let paths: std::collections::HashSet<&String> = x.asks.keys().chain(x.watch.keys()).chain(x.passes.keys()).collect();
             (paths.len(), x.passes.contains_key(path))
         })
-    }
-
-    /// **Tests only:** how many builds of folder `id`'s builds' lane got through their local part so far.
-    #[doc(hidden)]
-    pub fn test_local_steps(&self, id: &FolderId) -> u64 {
-        self.inner.ctx.registry.folder(id).map_or(0, |f| seedwell_sync::lazy::lock(&f.jobs).local_steps())
     }
 
     /// **Tests only:** how many pulls of folder `id` that a change asked for are over so far, and the step of the pull's
@@ -3764,6 +3835,24 @@ impl SyncHandle {
     #[doc(hidden)]
     pub fn test_fetch_read_gap(&self, on: bool) {
         self.inner.ctx.fetch_read_gap.store(on, Ordering::SeqCst);
+    }
+
+    /// **Tests only:** each pull round that placed something pauses this long, the folder's core held, before it works
+    /// out the bytes needed it left (a slow disk under load).
+    #[doc(hidden)]
+    pub fn test_need_pause(&self, pause: Duration) {
+        *lock(&self.inner.ctx.need_pause) = pause;
+    }
+
+    /// **Tests only:** the bytes the time left of folder `id` counts as still to come, worked out as its status does.
+    #[doc(hidden)]
+    pub fn test_bytes_left(&self, id: &FolderId) -> Option<u64> {
+        let f = self.inner.ctx.registry.folder(id)?;
+        let (need, era) = {
+            let live = lock(&f.live);
+            (live.need.1, live.need_gen)
+        };
+        Some(bytes_left(&f, need, era))
     }
 
     /// **Tests only:** each pull round that has a finished download to place (a stream's or a build's end) starts after
@@ -3865,6 +3954,20 @@ impl SyncHandle {
         self.inner.dials_made.load(Ordering::SeqCst)
     }
 
+    /// **Tests only:** with `Some(refused_after)`, this device dials every address over TCP and uTP at once, as it dials
+    /// an Internet address (devices on one loopback), and a refused TCP connect says so `refused_after` later (as on
+    /// Windows, which tries a refused SYN again for about 2 s). `None`: as usual.
+    #[doc(hidden)]
+    pub fn test_dial_as_internet(&self, refused_after: Option<Duration>) {
+        *lock(&self.inner.dial_as_internet) = refused_after;
+    }
+
+    /// **Tests only:** what the last fetch that gave up said of itself (as it went to standard error).
+    #[doc(hidden)]
+    pub fn test_last_give_up(&self) -> Option<String> {
+        lock(&self.inner.ctx.last_give_up).clone()
+    }
+
     /// **Tests only:** this device makes at most `n` more direct dials (`None`: as many as it wants).
     #[doc(hidden)]
     pub fn test_dials_left(&self, n: Option<u32>) {
@@ -3949,6 +4052,74 @@ impl SyncHandle {
     #[doc(hidden)]
     pub fn test_chat_linked(&self, device: &DeviceId, id: &FolderId) -> bool {
         self.inner.ctx.registry.peer(device).is_some_and(|p| p.members_went(id))
+    }
+
+    /// **Tests only:** a session that comes up pauses `pause` right after its dial stops counting as connecting, before
+    /// its folders link (a busy machine between the two).
+    #[doc(hidden)]
+    pub fn test_session_up_pause(&self, pause: Duration) {
+        *lock(&self.inner.ctx.session_up_pause) = pause;
+    }
+
+    /// **Tests only:** the bytes this device has fetched from others for folder `id` so far (chunks and stream pieces
+    /// that came; one fetched twice counts twice).
+    #[doc(hidden)]
+    pub fn test_bytes_fetched(&self, id: &FolderId) -> u64 {
+        self.inner.ctx.registry.folder(id).map_or(0, |f| f.fetched.total())
+    }
+
+    /// **Tests only:** the last window (bytes asked in one go) the puller was given, with the links' rates (bytes a
+    /// second; `None`: not measured yet) and the download limit it was sized from.
+    #[doc(hidden)]
+    pub fn test_window_last(&self) -> Option<crate::limit::WindowSized> {
+        lock(&self.inner.ctx.window_last).clone()
+    }
+
+    /// **Tests only:** a fetch's request, with the folder's core held, waits `pause` after it found itself still wanted
+    /// and before the core takes it.
+    #[doc(hidden)]
+    pub fn test_request_pause(&self, pause: Duration) {
+        *lock(&self.inner.ctx.request_pause) = pause;
+    }
+
+    /// **Tests only:** while `held`, each host's write (`od_write`) waits with the user's content copied aside, before it
+    /// is read in (as a big file's read and hash takes).
+    #[doc(hidden)]
+    pub fn test_write_read_hold(&self, held: bool) {
+        self.inner.ctx.write_read_hold.store(held, Ordering::SeqCst);
+    }
+
+    /// **Tests only:** the folder a host's write goes in is another volume than the folder's state folder: it is read in
+    /// beside its name, and a rename from the state folder to its name fails (`EXDEV`).
+    #[doc(hidden)]
+    pub fn test_write_crosses(&self, on: bool) {
+        self.inner.ctx.write_crosses.store(on, Ordering::SeqCst);
+    }
+
+    /// **Tests only:** a host's write cannot be renamed into place from where it was read in (`EXDEV`), wherever that
+    /// was decided: as when a drive was mounted at the folder it goes in after its read began.
+    #[doc(hidden)]
+    pub fn test_write_rename_crosses(&self, on: bool) {
+        self.inner.ctx.write_rename_crosses.store(on, Ordering::SeqCst);
+    }
+
+    /// **Tests only:** host's writes waiting at [`Self::test_write_read_hold`] now.
+    #[doc(hidden)]
+    pub fn test_writes_at_hold(&self) -> u64 {
+        self.inner.ctx.writes_at_hold.load(Ordering::SeqCst)
+    }
+
+    /// **Tests only:** host's writes recorded so far without what was read of them with the core free (the file at its
+    /// name is not the one read, or changed since): each was read again with the folder's core held.
+    #[doc(hidden)]
+    pub fn test_writes_read_again(&self) -> u64 {
+        self.inner.ctx.writes_read_again.load(Ordering::SeqCst)
+    }
+
+    /// **Tests only:** sessions in the pause [`Self::test_session_up_pause`] makes, now.
+    #[doc(hidden)]
+    pub fn test_sessions_paused(&self) -> u64 {
+        self.inner.ctx.sessions_paused.load(Ordering::SeqCst)
     }
 
     /// **Tests only:** each frame a session started after this writes waits `pause` first (a slow link).
@@ -4136,10 +4307,10 @@ impl SyncHandle {
             }
             *left -= 1;
         }
-        {
+        let n = {
             let mut book = lock(&self.inner.book);
-            // Connected, its session being set up: the end of the setup wakes the dial loop.
-            if book.in_setup.contains(&addr) {
+            // Being dialed, or connected and its session being set up: the end of either wakes the dial loop.
+            if book.in_setup.contains(&addr) || book.dialing.contains_key(&addr) {
                 return None;
             }
             let now = Instant::now();
@@ -4148,20 +4319,51 @@ impl SyncHandle {
             }
             let fails = book.tried.get(&addr).map_or(0, |t| t.1);
             book.tried.insert(addr, (now, fails + 1));
+            let n = self.inner.dials_made.fetch_add(1, Ordering::SeqCst);
+            book.dialing.insert(addr, n);
+            n
+        };
+        // Being dialed until it connects or fails (or the task goes): then the dial loop learns its wait. Its mark only,
+        // never a later dial's (one begun after a network change forgot this one).
+        struct Dialing(SyncHandle, SocketAddr, u64);
+        impl Dialing {
+            fn ours(&self, book: &AddressBook) -> bool {
+                book.dialing.get(&self.1) == Some(&self.2)
+            }
         }
-        self.inner.dials_made.fetch_add(1, Ordering::SeqCst);
+        impl Drop for Dialing {
+            fn drop(&mut self) {
+                let mut book = lock(&self.0.inner.book);
+                if self.ours(&book) {
+                    book.dialing.remove(&self.1);
+                }
+                drop(book);
+                self.0.inner.wake_dialer.notify_one();
+            }
+        }
+        let dialing = Dialing(self.clone(), addr, n);
         let h = self.clone();
         tokio::spawn(async move {
+            let dialing = dialing;
             // A failed dial is retried with backoff by the dial loop.
             if device.is_some_and(|d| h.is_blocked(d)) {
                 return;
             }
+            // Connecting to the device from now until its session is up or the attempt fails: a fetch whose file only
+            // it has waits meanwhile.
+            let mut reaching = device.map(|d| h.inner.ctx.reaching(d));
             // The folders and channels this dial is for that are joining show it while it runs.
             let joining = h.joining_spaces(&candidates);
             for f in &joining {
                 lock(&f.notes).join.trying = Some(addr);
             }
-            let plan = session::DialPlan { utp: h.inner.utp.as_ref(), tcp: h.inner.dial_tcp };
+            let as_internet = *lock(&h.inner.dial_as_internet);
+            let plan = session::DialPlan {
+                utp: h.inner.utp.as_ref(),
+                tcp: h.inner.dial_tcp,
+                both: as_internet.is_some(),
+                refused_after: as_internet.unwrap_or_default(),
+            };
             let dialed = session::dial(&h.inner.ctx.tls, plan, addr, device).await;
             for f in &joining {
                 let mut n = lock(&f.notes);
@@ -4175,9 +4377,14 @@ impl SyncHandle {
                         return;
                     }
                     let dev = conn.device();
-                    // Marked before anything wakes the dial loop (learning the address does): while the session is
-                    // set up the address is neither dialed again nor failing.
+                    if reaching.is_none() {
+                        reaching = Some(h.inner.ctx.reaching(dev));
+                    }
+                    let reaching = Mutex::new(reaching);
+                    // Marked before anything wakes the dial loop (learning the address does, and the dial's end): while
+                    // the session is set up the address is neither dialed again nor failing.
                     lock(&h.inner.book).in_setup.insert(addr);
+                    drop(dialing);
                     h.learn_address(Some(dev), None, addr);
                     h.remember_device(dev, None, None, Some(addr));
                     // The backoff goes once the session is up: one that ends after that is dialed again at once. A
@@ -4186,12 +4393,14 @@ impl SyncHandle {
                     // forever (hundreds of times a second, each successful dial waking the dial loop).
                     let up = Arc::new(AtomicBool::new(false));
                     let (h2, up2) = (h.clone(), up.clone());
-                    h.run_session_then(conn, candidates, move || {
+                    h.run_session_then(conn, candidates, || {
                         let mut book = lock(&h2.inner.book);
                         book.tried.remove(&addr);
                         book.refused.remove(&addr);
                         book.in_setup.remove(&addr);
                         up2.store(true, Ordering::SeqCst);
+                        // Up: connected, no longer connecting.
+                        lock(&reaching).take();
                     })
                     .await;
                     {
@@ -4208,7 +4417,20 @@ impl SyncHandle {
                     // The dial loop skipped the address during the setup: it learns its wait now.
                     h.inner.wake_dialer.notify_one();
                 }
-                Err(e) => h.note_dial_failed(addr, device, &joining, &e),
+                Err(e) => {
+                    // Its wait counts from when the dial gave up (a dial that hangs is tried again a wait after it ends,
+                    // not at once).
+                    {
+                        let mut book = lock(&h.inner.book);
+                        if dialing.ours(&book)
+                            && let Some(t) = book.tried.get_mut(&addr)
+                        {
+                            t.0 = Instant::now();
+                        }
+                    }
+                    drop(dialing);
+                    h.note_dial_failed(addr, device, &joining, &e);
+                }
             }
         });
         None
@@ -5455,6 +5677,14 @@ async fn dht_loop(h: SyncHandle) {
     }
 }
 
+/// The bytes the time left of `f` counts as still to come: `need` bytes needed (of generation `era`, as its status
+/// read them) when the last pull settled or a round moved them, less what the downloads of those versions have in their
+/// temp files by now, and less what they had and that stopped counting as here since (placed: `need` still counts it).
+fn bytes_left(f: &FolderShared, need: u64, era: u64) -> u64 {
+    let jobs = seedwell_sync::lazy::lock(&f.jobs);
+    need.saturating_sub(jobs.here_total() + jobs.left_since(era))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5892,3 +6122,4 @@ mod tests {
         }
     }
 }
+

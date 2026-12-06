@@ -33,7 +33,8 @@ pub fn expand_tilde(s: &str) -> PathBuf {
 /// Device id of the volume `path` is (or would be) on: the nearest existing ancestor's `st_dev`.
 ///
 /// Errors: `NotFound` when the path is below `/Volumes/<name>` and that volume is not mounted,
-/// or when no ancestor can be read at all.
+/// when its volume cannot be reached (Windows: a mapped network drive that is disconnected, a share
+/// whose server is off), or when no ancestor can be read at all.
 pub fn volume_id(path: &Path) -> io::Result<u64> {
     for root in seedwell_platform::dirs::mount_roots() {
         if let Ok(rest) = path.strip_prefix(root)
@@ -43,11 +44,21 @@ pub fn volume_id(path: &Path) -> io::Result<u64> {
             return Err(io::Error::new(io::ErrorKind::NotFound, "volume is not mounted"));
         }
     }
+    nearest_volume_id(path, seedwell_platform::fs::volume_id)
+}
+
+/// `probe` of `path`'s nearest ancestor that answers. A volume that cannot be reached ends the walk
+/// as "not mounted": the folder above it may be on another volume (a link to a share that is
+/// disconnected, `C:\nas` -> `\\nas\Media`), whose id would make the pair look like one volume.
+fn nearest_volume_id(path: &Path, probe: impl Fn(&Path) -> io::Result<u64>) -> io::Result<u64> {
     let mut last = io::Error::new(io::ErrorKind::NotFound, "no existing folder");
     for dir in path.ancestors() {
-        let probe = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
-        match seedwell_platform::fs::volume_id(probe) {
+        let at = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+        match probe(at) {
             Ok(id) => return Ok(id),
+            Err(e) if seedwell_platform::fs::is_unreachable_volume(&e) => {
+                return Err(io::Error::new(io::ErrorKind::NotFound, format!("volume is not mounted ({e})")));
+            }
             Err(e) => last = e,
         }
     }
@@ -185,6 +196,26 @@ mod tests {
         let e = volume_id(Path::new(&unmounted("Media"))).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::NotFound);
         assert!(same_volume(&std::env::temp_dir(), Path::new(&unmounted("x"))).is_err());
+    }
+
+    /// The failure: a location on a network share that cannot be reached (Windows: a mapped drive that is
+    /// disconnected, or a link `C:\nas` to `\\nas\Media` with the NAS off) takes the volume id of a folder above it on
+    /// another disk, so a pair across disks reads as one volume (no warning; a move planned as a rename). Such a
+    /// share answers with network errors (here ERROR_LOGON_FAILURE, 1326), which must end the walk as "not mounted",
+    /// as an unplugged disk does. The code is Windows' own: elsewhere it is another error and the walk goes on.
+    #[test]
+    fn an_unreachable_network_volume_is_not_mounted_not_the_disk_above_it() {
+        let share = Path::new("nas").join("Media").join("Movies");
+        let probe = |p: &Path| if p.starts_with("nas") { Err(io::Error::from_raw_os_error(1326)) } else { Ok(7) };
+        let got = nearest_volume_id(&share, probe);
+        if cfg!(windows) {
+            assert_eq!(got.unwrap_err().kind(), io::ErrorKind::NotFound);
+        } else {
+            assert_eq!(got.unwrap(), 7);
+        }
+        // A folder that does not exist yet still lives on the volume of the one above it.
+        let missing = |p: &Path| if p.starts_with("nas") { Err(io::Error::from(io::ErrorKind::NotFound)) } else { Ok(7) };
+        assert_eq!(nearest_volume_id(&share, missing).unwrap(), 7);
     }
 
     #[test]

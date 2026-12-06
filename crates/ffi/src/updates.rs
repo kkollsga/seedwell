@@ -978,11 +978,9 @@ impl Updates {
     /// checks GitHub at once and installs the latest release). The core's own part happens here at once, so the
     /// answer and `update.status` already say it: the watched folder followed or let go, the way back noted.
     fn set_dev_builds(&self, on: bool, now_ms: u64) -> Result<String, String> {
-        let mut s = self.core.settings_load();
-        let was = s.updates.dev_builds;
+        let was = self.core.settings_load().updates.dev_builds;
         if was != on {
-            s.updates.dev_builds = on;
-            self.core.settings_save(s).map_err(|e| e.to_string())?;
+            self.core.save_updates(|u| u.dev_builds = on).map_err(|e| e.to_string())?;
         }
         self.sync_watch();
         let back = {
@@ -1009,9 +1007,8 @@ impl Updates {
         {
             return Err(format!("no such folder: {}", f.display()));
         }
-        let mut s = self.core.settings_load();
-        s.updates.dev_folder = folder.map(|f| f.display().to_string()).unwrap_or_default();
-        self.core.settings_save(s).map_err(|e| e.to_string())?;
+        let to = folder.map(|f| f.display().to_string()).unwrap_or_default();
+        self.core.save_updates(|u| u.dev_folder = to).map_err(|e| e.to_string())?;
         {
             let mut st = self.lock();
             st.folder_build = None;

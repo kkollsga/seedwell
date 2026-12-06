@@ -204,7 +204,7 @@ sealed class ProxyUi
     /// "No preference" first, a check at the current one, which is in view as it opens. Arrows move, Return or a click
     /// chooses, a letter goes to the first country with it.
     /// </summary>
-    internal void ShowCountries(FrameworkElement at)
+    internal Flyout ShowCountries(FrameworkElement at)
     {
         const double RowHeight = 36;
         var m = Model;
@@ -267,6 +267,7 @@ sealed class ProxyUi
         };
         QaCountries = (list, k => Key(k), Choose);
         flyout.ShowAt(at);
+        return flyout;
     }
 
     /// <summary>The Country list open now, what a key does in it and what a click does (QA).</summary>

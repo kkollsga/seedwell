@@ -924,7 +924,7 @@ fn the_hub_is_served_from_the_real_core() {
     st.folders.watch.clear();
     st.network.port_mapping = false;
     st.network.dht = false;
-    store.save_settings(&st).unwrap();
+    store.save_settings_since(&store.load_settings(), &st).unwrap();
     let c = crate::Core::new(crate::CoreOptions { config_dir: state.display().to_string(), mock: false, allow_loopback_trackers: false, forbidden_root: None }).unwrap();
     let t0 = Instant::now();
     while !c.sync_snapshot().running {
@@ -1544,7 +1544,7 @@ fn real_core(home: &Path, work: &Path) -> Arc<crate::Core> {
     st.folders.watch.clear();
     st.network.port_mapping = false;
     st.network.dht = false;
-    store.save_settings(&st).unwrap();
+    store.save_settings_since(&store.load_settings(), &st).unwrap();
     let c = crate::Core::new(crate::CoreOptions { config_dir: state.display().to_string(), mock: false, allow_loopback_trackers: false, forbidden_root: None }).unwrap();
     let t0 = Instant::now();
     while !c.sync_snapshot().running {

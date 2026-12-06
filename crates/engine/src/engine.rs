@@ -1287,6 +1287,7 @@ impl EngineHandle {
             mse_dialed: g(&d.mse_dialed),
             mse_fallbacks: g(&d.mse_fallbacks),
             actors_spawned: g(&d.actors_spawned),
+            retries_run: g(&d.retries_run),
             boot_waiting: g(&d.boot_waiting),
             verify_peak: g(&d.verify_peak),
             replans: g(&d.replans),
@@ -1314,6 +1315,14 @@ impl EngineHandle {
     #[doc(hidden)]
     pub fn test_stall(&self, d: Duration) {
         self.send(Cmd::TestStall(d));
+    }
+
+    /// **Tests only:** the session's actor is busy while `held` is set (as [`Self::test_stall`], for as long as the
+    /// test likes), and sets `reached` once it is: a call that waits for the actor never answers meanwhile, however
+    /// fast or slow the machine is.
+    #[doc(hidden)]
+    pub fn test_hold(&self, held: std::sync::Arc<std::sync::atomic::AtomicBool>, reached: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        self.send(Cmd::TestHold(held, reached));
     }
 
     /// Write pending state to the store now (tests, "quit soon").

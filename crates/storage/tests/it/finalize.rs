@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use common::*;
 use seedwell_storage::{
-    DiskConfig, DiskIo, FilePath, FinalizeOptions, Location, Mode, StorageError, TorrentConfig,
+    DiskConfig, DiskIo, FilePath, FinalizeOptions, Location, Mode, StagedFile, StorageError, TorrentConfig,
     TorrentHandle, WriteAck,
 };
 
@@ -182,6 +182,7 @@ fn crash_and_resume(force_copy: bool, big: u64) -> u32 {
                 c2.fetch_add(1, Ordering::Relaxed);
                 step < k
             })),
+            ..FinalizeOptions::default()
         };
         let first = h.finalize(journal.clone(), opts).unwrap().wait();
         match first {
@@ -192,10 +193,7 @@ fn crash_and_resume(force_copy: bool, big: u64) -> u32 {
                 let io2 = disk();
                 let h2 = io2.add_torrent(s.layout.clone(), cfg());
                 assert_eq!(h2.location(), Location::Staging);
-                let opts = FinalizeOptions {
-                    force_copy,
-                    fault: None,
-                };
+                let opts = FinalizeOptions { force_copy, ..FinalizeOptions::default() };
                 h2.finalize(journal.clone(), opts)
                     .unwrap()
                     .wait()
@@ -399,7 +397,7 @@ fn finalize_cut_off_before_the_rename_resumes_after_the_update() {
         let io = disk();
         let h = io.add_torrent(s.layout.clone(), cfg());
         populate_staging(&h, &s);
-        let opts = FinalizeOptions { force_copy: true, fault: Some(Arc::new(move |step| step < k)) };
+        let opts = FinalizeOptions { force_copy: true, fault: Some(Arc::new(move |step| step < k)), ..FinalizeOptions::default() };
         let r = h.finalize(journal.clone(), opts).unwrap().wait();
         assert!(matches!(r, Err(StorageError::Interrupted)), "no crash point left a partial copy: {r:?}");
         let parts: Vec<PathBuf> =
@@ -419,7 +417,7 @@ fn finalize_cut_off_before_the_rename_resumes_after_the_update() {
 
         let io2 = disk();
         let h2 = io2.add_torrent(s.layout.clone(), cfg());
-        h2.finalize(journal.clone(), FinalizeOptions { force_copy: true, fault: None })
+        h2.finalize(journal.clone(), FinalizeOptions { force_copy: true, ..FinalizeOptions::default() })
             .unwrap()
             .wait()
             .unwrap_or_else(|e| panic!("a journal from before the rename was not resumed: {e}"));
@@ -430,4 +428,229 @@ fn finalize_cut_off_before_the_rename_resumes_after_the_update() {
         return;
     }
     panic!("no crash point left a partial copy");
+}
+
+/// The failure: a move that has to copy (another volume) and does not fit starts anyway, fills the disk, fails in the
+/// middle with half a copy, and every retry does the same (the engine retries a full disk by itself). Fails when the
+/// move copies anything before it knows the copies fit with the reserve left, or does not say the bytes it needs.
+#[test]
+fn a_move_that_cannot_fit_fails_before_it_copies_anything() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("dl");
+    let (s, _) = staged_torrent(dir.path(), 200_000);
+    let io = disk();
+    let h = io.add_torrent(s.layout.clone(), TorrentConfig::seed(&root).with_default_staging());
+    populate_staging(&h, &s);
+    let journal = root.join(".incomplete").join("t.journal");
+    let total: u64 = (0..s.layout.file_count()).map(|i| s.layout.file_len(i)).sum();
+    let tight = FinalizeOptions { force_copy: true, reserve_bytes: 1_000, free_space: Some(total), ..FinalizeOptions::default() };
+    match h.finalize(journal.clone(), tight).unwrap().wait() {
+        Err(StorageError::InsufficientSpace { needed, available }) => {
+            assert_eq!((needed, available), (total + 1_000, total));
+        }
+        r => panic!("{r:?}"),
+    }
+    for i in 0..s.layout.file_count() {
+        if s.layout.file_len(i) > 0 {
+            assert!(h.file_path(i as u32, Location::Staging).unwrap().exists(), "file {i} stays staged");
+        }
+        assert!(!final_path(&h, i).exists(), "nothing copied for file {i}");
+    }
+    assert!(walk(dir.path()).iter().all(|p| !p.to_string_lossy().ends_with(".seedwell-part")));
+    assert_eq!(h.location(), Location::Staging);
+    // Room again: the same move goes through.
+    let roomy = FinalizeOptions { force_copy: true, reserve_bytes: 1_000, free_space: Some(total + 1_000), ..FinalizeOptions::default() };
+    h.finalize(journal, roomy).unwrap().wait().unwrap();
+    assert_finalized(&h, &s, &root);
+}
+
+/// The failure: a torrent whose move was cut off (its drive went away, the disk filled, a folder refused) keeps serving
+/// from the incomplete folder while it waits, but the files the move already placed are gone from there: every request
+/// for them fails as missing data, which stops the torrent as "Missing data" although nothing is missing. Also fails
+/// when that holds only while seeding (a torrent with skipped files stays in download mode), or only for the handle
+/// that ran the move (the next start must find them through the move's journal).
+#[test]
+fn a_torrent_reads_the_files_its_cut_off_move_placed_in_either_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("dl");
+    let (s, _) = staged_torrent(dir.path(), 90_000);
+    let journal = root.join(".incomplete").join("t.journal");
+    let io = disk();
+    let h = io.add_torrent(s.layout.clone(), TorrentConfig::download(&root).with_default_staging());
+    populate_staging(&h, &s);
+    // The move places the first file, then stops (the next call after the one that records it).
+    let fin = final_path(&h, 0);
+    let (f2, after) = (fin.clone(), Arc::new(AtomicU32::new(0)));
+    let opts = FinalizeOptions {
+        fault: Some(Arc::new(move |_| !(f2.exists() && after.fetch_add(1, Ordering::Relaxed) >= 1))),
+        ..FinalizeOptions::default()
+    };
+    assert!(matches!(h.finalize(journal.clone(), opts).unwrap().wait(), Err(StorageError::Interrupted)));
+    assert!(fin.exists() && !h.file_path(0, Location::Staging).unwrap().exists(), "the first file moved");
+    assert!(h.file_path(1, Location::Staging).unwrap().exists(), "the second did not");
+    assert_eq!((h.location(), h.mode()), (Location::Staging, Mode::Download));
+    let n = (s.layout.piece_size(0) as usize).min(16_384);
+    let read = |h: &TorrentHandle| h.read_block(0, 0, n, Vec::new()).unwrap().wait();
+    assert_eq!(&read(&h).unwrap()[..], &s.stream[..n]);
+
+    // The next start finds it through the journal.
+    let h2 = io.add_torrent(s.layout.clone(), TorrentConfig::download(&root).with_default_staging());
+    let look = h2.look_staged(journal.clone(), None).unwrap().wait().unwrap();
+    assert_eq!(&look.files[..2], &[StagedFile::Placed, StagedFile::Staged]);
+    assert_eq!(&read(&h2).unwrap()[..], &s.stream[..n]);
+    // A file that is in neither place is still missing data.
+    std::fs::remove_file(&fin).unwrap();
+    let h3 = io.add_torrent(s.layout.clone(), TorrentConfig::download(&root).with_default_staging());
+    assert!(matches!(read(&h3), Err(StorageError::MissingData { file: 0 })));
+}
+
+/// The failure (review): a partial move's journal left from a run for other final paths (the torrent's files renamed
+/// since) was trusted as this layout's: its header's digest was taken as it came, so a file of the same index the old
+/// move had placed counted as placed at the new final path, and someone else's file there was served as the torrent's
+/// without a recheck. A journal says only where the layout it was written for put its files.
+#[test]
+fn a_partial_move_journal_left_for_other_final_paths_is_not_trusted() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("dl");
+    let (s, custom) = staged_torrent(dir.path(), 90_000);
+    let (journal, partial) = (root.join(".incomplete").join("t.journal"), root.join(".incomplete").join("t.p.journal"));
+    let io = disk();
+    let h = io.add_torrent(s.layout.clone(), TorrentConfig::download(&root).with_default_staging());
+    populate_staging(&h, &s);
+    // The partial move places the first file, then stops.
+    let fin = final_path(&h, 0);
+    let (f2, after) = (fin.clone(), Arc::new(AtomicU32::new(0)));
+    let opts = FinalizeOptions {
+        fault: Some(Arc::new(move |_| !(f2.exists() && after.fetch_add(1, Ordering::Relaxed) >= 1))),
+        ..FinalizeOptions::default()
+    };
+    assert!(matches!(h.finalize(partial.clone(), opts).unwrap().wait(), Err(StorageError::Interrupted)));
+    assert!(fin.exists(), "the first file moved");
+    // The same torrent with its first file renamed: someone else's file of that length is at the new final place.
+    let renamed = vec![
+        (FilePath::Relative(vec!["Show".into(), "a2.bin".into()]), 70_000, false),
+        (FilePath::Relative(vec!["Show".into(), "sub".into(), "b.bin".into()]), 90_000, false),
+        (FilePath::Absolute(custom.join("Movie (2020).mkv")), 40_000, false),
+        (FilePath::Relative(vec!["Show".into(), "empty.txt".into()]), 0, false),
+    ];
+    let s2 = synth_with_paths(32_768, renamed, 31);
+    let h2 = io.add_torrent(s2.layout.clone(), TorrentConfig::download(&root).with_default_staging());
+    let fin2 = final_path(&h2, 0);
+    std::fs::write(&fin2, vec![7u8; 70_000]).unwrap();
+    let look = h2.look_staged(journal.clone(), Some(partial.clone())).unwrap().wait().unwrap();
+    assert_eq!(look.files[0], StagedFile::Unsure, "the other layout's journal does not vouch for {fin2:?}");
+    // The layout it was written for still trusts it.
+    let look = h.look_staged(journal, Some(partial)).unwrap().wait().unwrap();
+    assert_eq!(look.files[0], StagedFile::Placed);
+}
+
+/// The failure (review): a partial move's journal written by an earlier build carries the layout's full digest, which a
+/// start cannot check (it knows only the placement digest of a partial move): the files it placed are rechecked. The
+/// move went on appending under that old header, so after an upgrade every start and every retry (a drive away, a
+/// full disk) rechecked them again until the move ended. The move's next run writes the journal under the placement
+/// digest: from then on a start trusts what it placed.
+#[test]
+fn a_partial_move_journal_of_an_earlier_build_is_trusted_once_the_move_runs_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("dl");
+    let (s, _) = staged_torrent(dir.path(), 90_000);
+    let (journal, partial) = (root.join(".incomplete").join("t.journal"), root.join(".incomplete").join("t.p.journal"));
+    let io = disk();
+    let h = io.add_torrent(s.layout.clone(), TorrentConfig::download(&root).with_default_staging());
+    populate_staging(&h, &s);
+    // The partial move places the first file, then stops.
+    let fin = final_path(&h, 0);
+    let (f2, after) = (fin.clone(), Arc::new(AtomicU32::new(0)));
+    let opts = FinalizeOptions {
+        fault: Some(Arc::new(move |_| !(f2.exists() && after.fetch_add(1, Ordering::Relaxed) >= 1))),
+        ..FinalizeOptions::default()
+    };
+    assert!(matches!(h.finalize(partial.clone(), opts).unwrap().wait(), Err(StorageError::Interrupted)));
+    assert!(fin.exists(), "the first file moved");
+    // As an earlier build wrote it: the layout's full digest in its header.
+    let mut b = std::fs::read(&partial).unwrap();
+    b[9..17].copy_from_slice(&s.layout.digest().to_le_bytes());
+    std::fs::write(&partial, &b).unwrap();
+    let look = h.look_staged(journal.clone(), Some(partial.clone())).unwrap().wait().unwrap();
+    assert_eq!(look.files[0], StagedFile::Unsure, "an earlier build's partial journal is not trusted by itself");
+    // The move runs again and stops at once (the drive went away again, the disk is full).
+    let opts = FinalizeOptions { fault: Some(Arc::new(|_| false)), ..FinalizeOptions::default() };
+    let _ = h.finalize(partial.clone(), opts).unwrap().wait();
+    // The next start trusts what it placed: no recheck.
+    let look = h.look_staged(journal, Some(partial)).unwrap().wait().unwrap();
+    assert_eq!(look.files[0], StagedFile::Placed);
+    assert!(!look.adopting[0]);
+}
+
+/// The failure: a finished download whose move did not finish is started again without a rehash although one of its
+/// files is not what it was: a staged file cut short (every retry trusts it again, its reads fail, the torrent waits as
+/// "Missing data" for good), or a staged file gone while a file of the same name, someone else's, sits at the final
+/// place (counted as moved: its bytes are served as this torrent's and the move adopts it). Only a file at its full
+/// length is trusted, at the final place only when the move's journal says the move put it there; a file only found
+/// there is to be rechecked there before it is kept.
+#[test]
+fn look_staged_trusts_only_full_files_the_move_accounts_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("dl");
+    let (s, _) = staged_torrent(dir.path(), 90_000);
+    let journal = root.join(".incomplete").join("t.journal");
+    let io = disk();
+    let h = io.add_torrent(s.layout.clone(), TorrentConfig::seed(&root).with_default_staging());
+    populate_staging(&h, &s);
+    // File 0: gone from the incomplete folder; someone else's file of the same length at its final place.
+    std::fs::remove_file(h.file_path(0, Location::Staging).unwrap()).unwrap();
+    let fin = final_path(&h, 0);
+    std::fs::create_dir_all(fin.parent().unwrap()).unwrap();
+    std::fs::write(&fin, vec![7u8; s.layout.file_len(0) as usize]).unwrap();
+    // File 1: cut short in the incomplete folder.
+    let st1 = h.file_path(1, Location::Staging).unwrap();
+    std::fs::OpenOptions::new().write(true).open(&st1).unwrap().set_len(1_000).unwrap();
+    let look = h.look_staged(journal, None).unwrap().wait().unwrap();
+    assert_eq!(look.files, vec![StagedFile::Unsure, StagedFile::Unsure, StagedFile::Staged, StagedFile::Staged]);
+    assert_eq!(look.adopting, vec![true, false, false, false]);
+    // Until a recheck says otherwise, file 0 is looked at where it is; file 1 where it was cut short.
+    assert_eq!(h.placed(), vec![true, false, false, false]);
+    // Both gone: missing.
+    std::fs::remove_file(&fin).unwrap();
+    std::fs::remove_file(&st1).unwrap();
+    let journal = root.join(".incomplete").join("t.journal");
+    let look = h.look_staged(journal, None).unwrap().wait().unwrap();
+    assert_eq!(&look.files[..2], &[StagedFile::Missing, StagedFile::Missing]);
+}
+
+/// The failure: a copy to another volume cut off near its end (the disk unplugged at 49 of 50 GB) leaves its partial
+/// copy on the destination, and the retry's check of the room counts that space as taken: with 60 GB free before, the
+/// disk shows 11 GB, and every retry waits for room for good, although the partial copy is the move's own and goes
+/// before the copy starts again. Also fails when a move that does not fit even so keeps the partial copy on the
+/// user's disk while it waits.
+#[test]
+fn a_copy_cut_off_earlier_does_not_hold_the_room_its_retry_needs() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("dl");
+    let big = 200_000u64;
+    let (s, _) = staged_torrent(dir.path(), big);
+    let io = disk();
+    let h = io.add_torrent(s.layout.clone(), TorrentConfig::seed(&root).with_default_staging());
+    populate_staging(&h, &s);
+    let journal = root.join(".incomplete").join("t.journal");
+    let total: u64 = (0..s.layout.file_count()).map(|i| s.layout.file_len(i)).sum();
+    let mut part = final_path(&h, 1).into_os_string();
+    part.push(".seedwell-part");
+    let part = PathBuf::from(part);
+    let leave_part = || {
+        std::fs::create_dir_all(part.parent().unwrap()).unwrap();
+        std::fs::write(&part, vec![1u8; big as usize - 1]).unwrap();
+    };
+    let opts = |free| FinalizeOptions { force_copy: true, reserve_bytes: 1_000, free_space: Some(free), ..FinalizeOptions::default() };
+    // Too little room even counting the partial copy: it goes at once, and nothing is copied.
+    leave_part();
+    match h.finalize(journal.clone(), opts(total - big)).unwrap().wait() {
+        Err(StorageError::InsufficientSpace { needed, available }) => assert_eq!((needed, available), (total + 1_000, total - 1)),
+        r => panic!("{r:?}"),
+    }
+    assert!(!part.exists(), "the partial copy does not hold the user's space while the move waits");
+    // Enough room once the partial copy goes: the move goes through.
+    leave_part();
+    h.finalize(journal, opts(total + 1_000 - (big - 1))).unwrap().wait().unwrap();
+    assert_finalized(&h, &s, &root);
 }

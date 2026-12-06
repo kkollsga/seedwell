@@ -288,6 +288,27 @@ async fn the_hubs_changes_never_follow_a_link_where_a_folder_was() {
     d.h.shutdown().await;
 }
 
+/// The failure: a write through the hub to a full folder whose place is gone (renamed, or its drive away) made the place
+/// again with its state folder, as a write made the folder it reads writes in (`.seedwell/writing`) with every folder
+/// above it. That marker is what tells a folder that is missing from an empty one: with it back, the folder's scan took
+/// every other file away as deleted, on every device. The write fails, and nothing is made where the folder was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_to_a_full_folder_whose_place_is_gone_makes_nothing_there() {
+    let d = device().await;
+    let place = tempfile::tempdir().unwrap();
+    let id = full_folder(&d, place.path()).await;
+    let seen = d.h.od_item_at(&id, "b.txt").unwrap().unwrap();
+    let away = place.path().with_extension("away");
+    std::fs::rename(place.path(), &away).unwrap();
+    let host = tempfile::tempdir().unwrap();
+    std::fs::write(host.path().join("up"), b"edited").unwrap();
+    let r = d.h.od_write(&id, "b.txt", &host.path().join("up"), Some(&seen.content_version)).await;
+    assert!(r.is_err(), "{r:?}");
+    assert!(!place.path().exists(), "the folder's place was made again");
+    d.h.shutdown().await;
+    std::fs::rename(&away, place.path()).unwrap();
+}
+
 /// The mass-delete guard (SPEC §7G.2) holds the deletes of a full folder whose files went from its place at once (as
 /// the hub's Trash takes them): fails if a host's new file at a held path does not take it out of the hold (the puller
 /// leaves held paths alone, so the file would never sync), if a new folder there stays held, or if a rename onto a held

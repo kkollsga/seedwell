@@ -10,3 +10,4 @@ mod cli;
 mod e2e;
 mod mail;
 mod sync;
+mod watch;

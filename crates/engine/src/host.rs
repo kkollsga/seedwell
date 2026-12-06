@@ -68,6 +68,22 @@ pub struct Host {
     pub warnings: Vec<String>,
 }
 
+/// Stamps the watch folders of `value` (read by the poller) that are new since `prev` (or switched on again) with `now`,
+/// and saves the stamps so they survive a restart: on the file as it is now (a save since the poller read it is kept),
+/// which is then what applies. Not into a file that is not as it was read (a bad value since, salvaged, or broken), as
+/// at start: that save would write the salvaged values over the user's; the stamps apply until the next start then.
+fn stamp_watch_baselines_saved(docs: &DocStore<Config>, prev: &Config, now: u64, value: &mut Config) {
+    if !value.clone().stamp_watch_baselines(Some(prev), now) {
+        return;
+    }
+    match docs.update_if_clean(|c| Ok::<_, ()>(c.stamp_watch_baselines(Some(prev), now)), |_| ()) {
+        Ok(Some(c)) => *value = c,
+        _ => {
+            value.stamp_watch_baselines(Some(prev), now);
+        }
+    }
+}
+
 /// The baseline stamp for "now": rounded *up* to the next whole second, so that a file that was
 /// in the folder a moment ago is never newer than the baseline because of the rounding.
 fn baseline_now() -> u64 {
@@ -169,9 +185,7 @@ impl Host {
                         // A watch folder that is new (or was switched on again) starts its baseline
                         // now; the stamped file is saved so the baseline survives a restart.
                         let prev = shared.lock().map(|d| d.cfg.clone()).unwrap_or_default();
-                        if parsed.value.stamp_watch_baselines(Some(&prev), baseline_now()) {
-                            let _ = cfg_save.save(&parsed.value);
-                        }
+                        stamp_watch_baselines_saved(&cfg_save, &prev, baseline_now(), &mut parsed.value);
                         rt.spawn(async move {
                             let (warnings, policy) = {
                                 let mut d = shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -303,5 +317,55 @@ impl Host {
             rt.shutdown_background();
         }
         r
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The failure: **the poller's watch-folder stamps write a salvaged file over the user's**. The file changed again
+    /// after the poller read it, now with a bad value: the save of the stamps read it as what is kept of it (the bad
+    /// value replaced by the last good one) and wrote that, so the user's file was gone for good. Here a new watch folder
+    /// is to be stamped while the file holds a bad value: the file is left as it is, and the stamp applies (in memory).
+    #[test]
+    fn the_watch_folder_stamps_are_never_saved_over_a_file_with_a_bad_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let docs = DocStore::<Config>::new(dir.path());
+        let mut c = Config::default();
+        c.folders.watch = vec![seedwell_state::config::WatchFolder { path: dir.path().join("watch").to_string_lossy().into_owned(), ..Default::default() }];
+        docs.save(&c).unwrap();
+        // A hand edit since the poller read it: a port Seedwell cannot use.
+        let text = std::fs::read_to_string(docs.path()).unwrap();
+        let bad: String = text
+            .lines()
+            .map(|l| if l.trim_start().starts_with("listen_port") { "listen_port = 80".to_string() } else { l.to_string() })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_ne!(bad, text, "the port line");
+        std::fs::write(docs.path(), &bad).unwrap();
+        assert_eq!(docs.load().source, LoadSource::Repaired, "a file with a bad value");
+        let mut value = c.clone();
+        stamp_watch_baselines_saved(&docs, &Config::default(), 1_800_000_000, &mut value);
+        assert_eq!(std::fs::read_to_string(docs.path()).unwrap(), bad, "the user's file was written over");
+        assert_eq!(value.folders.watch[0].since, Some(1_800_000_000), "the stamp applies");
+    }
+
+    /// The stamps of a file as it was read are saved, with a change made since kept.
+    #[test]
+    fn the_watch_folder_stamps_are_saved_into_a_clean_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let docs = DocStore::<Config>::new(dir.path());
+        let mut c = Config::default();
+        c.folders.watch = vec![seedwell_state::config::WatchFolder { path: dir.path().join("watch").to_string_lossy().into_owned(), ..Default::default() }];
+        docs.save(&c).unwrap();
+        let mut value = c.clone();
+        c.transfers.download_limit = 99_000;
+        docs.save(&c).unwrap();
+        stamp_watch_baselines_saved(&docs, &Config::default(), 1_800_000_000, &mut value);
+        let saved = docs.load().value;
+        assert_eq!(saved.folders.watch[0].since, Some(1_800_000_000));
+        assert_eq!(saved.transfers.download_limit, 99_000, "the change made since was kept");
+        assert_eq!(value, saved, "what is saved applies");
     }
 }

@@ -75,6 +75,8 @@ fn the_rules_list_numbers_the_rules_and_keeps_the_default_apart() {
     assert!(!f.save.enabled && !f.revert.enabled, "nothing to save");
 }
 
+/// Failure: a rule's editor misses a group or a control, shows the wrong trackers ticked, or a content-type chip's
+/// tooltip is a template the hosts must fill in, or says the opposite of what a click does.
 #[test]
 fn a_rules_editor_shows_its_match_finish_and_place() {
     let (i, _) = with(input(), RulesChange::SelectRule { id: Some("movies".into()) });
@@ -90,6 +92,12 @@ fn a_rules_editor_shows_its_match_finish_and_place() {
     ]);
     let SettingsControl::Chips { checks, .. } = &find(&m, "rule.types").controls[0] else { panic!() };
     assert!(checks[0].checked, "Any while no type is ticked");
+    // Each chip's tooltip, ready: what a click on it does (a template left for the hosts showed "{}" when one did not
+    // fill it in).
+    for c in checks {
+        let want = if c.checked { format!("Stop matching {}", c.title) } else { format!("Match {}", c.title) };
+        assert_eq!(c.help, want, "{c:?}");
+    }
     assert_eq!(find(&m, "rule.goal").controls.len(), 1, "Same as Default: no goal fields");
     let SettingsControl::Toggle { checkbox, on, .. } = &find(&m, "rule.min-seed").controls[0] else { panic!() };
     assert!(*checkbox && !*on);
@@ -334,6 +342,7 @@ fn a_content_groups_editor_has_its_icon_grid_names_and_folders() {
     let SettingsControl::IconGrid { icons, .. } = &find(&m, "content.icon").controls[0] else { panic!() };
     assert_eq!(icons.len(), CONTENT_ICONS.len());
     assert_eq!(icons.iter().filter(|c| c.checked).map(|c| c.id.as_str()).collect::<Vec<_>>(), ["reality"]);
+    assert!(icons.iter().all(|c| c.help == c.title && !c.help.is_empty()), "each icon's tooltip is its name, ready: {icons:?}");
     assert!(!m.groups.iter().flat_map(|g| &g.rows).any(|r| r.id == "content.term.0.warning"));
     let w = find(&m, "content.term.1.warning");
     assert!(w.style == SettingsRowStyle::Warning && w.label.starts_with("“qi” is short"), "a 2-letter name is warned about: {w:?}");

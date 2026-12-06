@@ -143,7 +143,8 @@ core_async! {
     /// The user's Limit Speed toggle, kept in `config.toml`.
     in_order fn set_alt_speed_async = set_alt_speed "set_alt_speed" (on: bool);
     /// Validates and saves the settings; the engine applies the file within seconds.
-    in_order fn settings_save_async = settings_save "settings_save" (settings: AppSettings) -> Result<(), CoreError>;
+    /// Validates and saves the fields that differ from `base`; the engine applies the file within seconds.
+    in_order fn settings_save_since_async = settings_save_since "settings_save_since" (base: AppSettings, settings: AppSettings) -> Result<(), CoreError>;
     /// Validates and saves the whole rule list; returns it with ids filled in.
     in_order fn rules_save_async = rules_save "rules_save" (doc: RulesDoc) -> Result<RulesDoc, CoreError>;
     /// Run on Existing: runs a plan the user agreed to; says what was done and what was not.

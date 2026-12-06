@@ -162,6 +162,48 @@ import Testing
         #expect(got == .failure(FPFailure(.cancelled, "Cancelled.")))
     }
 
+    /// The failure: **a fake app's thread answers another test's requests** (`aCancelledRequestEnds` got another fake's
+    /// answer under load). A fake app dropped while its thread held a connection closed its listening socket under it;
+    /// the next socket opened took that number (another fake app's listener), and the thread, back at `accept` once its
+    /// connection ended, answered that fake's requests with its own lines. Here A is dropped while it holds a fetch, B
+    /// opens (with A's old number, if it was freed) and holds a fetch of its own, A's fetch ends, and a request to B:
+    /// never A's answer.
+    @Test func aDroppedFakeAppNeverAnswersForAnother() throws {
+        @Sendable func fake(_ name: String) throws -> FakeApp {
+            let asked = Counter()
+            return try FakeApp(hold: true) { _ in
+                asked.add()
+                return asked.n == 1 ? [#"{"v":1,"progress":{"done":0,"total":5}}"#] : [#"{"v":1,"ok":{"app":"\#(name)"}}"#]
+            }
+        }
+        /// A fetch from the fake at `dir` on a thread of its own, held until its connection is cancelled; returns once
+        /// the fake has answered its first line.
+        func held(_ dir: URL) -> (FPConnection, Thread) {
+            let conn = Holder2<FPConnection>(), answered = DispatchSemaphore(value: 0)
+            let t = Thread {
+                _ = FPClient(dir: dir, gate: nil).ask(FPRequest("fetch", folder: "F", item: "a"), as: FPFetched.self,
+                                                      progress: { _, _ in answered.signal() }, opened: { conn.value = $0 })
+            }
+            t.start()
+            _ = answered.wait(timeout: .now() + 20)
+            return (conn.value!, t)
+        }
+        var a: FakeApp? = try fake("A")
+        let (fetchA, _) = held(a!.dir)
+        a = nil
+        let b = try fake("B")
+        let (fetchB, _) = held(b.dir)
+        defer { fetchB.cancel() }
+        // A's fetch ends: A's thread is done with its connection (and, before, went back to `accept`).
+        fetchA.cancel()
+        Thread.sleep(forTimeInterval: 0.3)
+        var probe = FPClient(dir: b.dir, gate: nil)
+        probe.readTimeout = 2
+        if case .success(let hello) = probe.ask(FPRequest("hello", folder: ""), as: FPHello.self) {
+            #expect(hello.app != "A", "A's thread answered B's request (B's socket took A's number: \(b.listener))")
+        }
+    }
+
     /// A container whose socket path is longer than a socket path may be: reached relative to the folder.
     @Test func aSocketInADeepFolder() throws {
         let deep = try FakeApp.tempDir().appendingPathComponent(String(repeating: "a", count: 60)).appendingPathComponent(String(repeating: "b", count: 60))
@@ -894,11 +936,24 @@ final class Holder: @unchecked Sendable {
     var app: FakeApp?
 }
 
+final class Holder2<T>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var held: T?
+    var value: T? {
+        get { lock.withLock { held } }
+        set { lock.withLock { held = newValue } }
+    }
+}
+
 /// The app's side of the socket, faked: each connection reads one request and writes the lines `answer` gives (and,
 /// with `hold`, keeps the connection open until the client closes it).
 final class FakeApp: @unchecked Sendable {
     let dir: URL
-    private let fd: Int32
+    /// The listening socket. Only the fake's thread closes it, once told to stop: closed from `deinit` while that thread
+    /// still served a connection, its number went to the next socket opened (another test's fake app), and the thread,
+    /// back at `accept`, answered that one's requests with its own lines.
+    let listener: Int32
+    private let stopped = Counter()
 
     static func tempDir() throws -> URL {
         // A short folder: /tmp, not the per-user temporary folder (its path is long already).
@@ -914,7 +969,8 @@ final class FakeApp: @unchecked Sendable {
     init(dir: URL, hold: Bool = false, answer: @escaping @Sendable ([String: Any]) -> [String]) throws {
         self.dir = dir
         let s = socket(AF_UNIX, SOCK_STREAM, 0)
-        fd = s
+        listener = s
+        let stopped = stopped
         let path = dir.appendingPathComponent("fp").path
         unlink(path)
         @Sendable func bindName(_ name: String) -> Bool {
@@ -927,9 +983,15 @@ final class FakeApp: @unchecked Sendable {
         }
         // A long path is bound from a thread whose own working folder is the container, as the app does.
         let ok = path.utf8.count <= 103 ? bindName(path) : FPTestSupport.inFolder(dir.path) { bindName("fp") }
-        guard ok, listen(s, 8) == 0 else { throw POSIXError(.EADDRINUSE) }
+        guard ok, listen(s, 8) == 0 else { close(s); throw POSIXError(.EADDRINUSE) }
         Thread {
+            defer { close(s) }
             while true {
+                // A connection waiting, or a look at `stopped` every 50 ms.
+                var p = pollfd(fd: s, events: Int16(POLLIN), revents: 0)
+                let ready = poll(&p, 1, 50)
+                if stopped.n > 0 { return }
+                guard ready > 0 else { continue }
                 let c = accept(s, nil, nil)
                 if c < 0 { return }
                 var line = [UInt8]()
@@ -947,8 +1009,7 @@ final class FakeApp: @unchecked Sendable {
     }
 
     deinit {
-        shutdown(fd, SHUT_RDWR)
-        close(fd)
+        stopped.add()
         unlink(dir.appendingPathComponent("fp").path)
     }
 }

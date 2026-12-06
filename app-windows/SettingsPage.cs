@@ -47,6 +47,11 @@ sealed partial class SettingsPage
     Action? typedSend;
     SettingsTab tab = SettingsTab.General;
     SettingsState state;
+    // What the page's settings were read as or last saved as: a save writes only the fields edited since
+    // (settings_save_since), so a change made meanwhile elsewhere (the menu's speed limit, an agent's settings set) is kept.
+    AppSettings baseSettings;
+    // Reloads so far: a save that ends after one keeps the reload's read as its base (the Mac's reloads, e91567cf).
+    int reloads;
     SettingsPageModel? model;
     // The live part the host reads for the tab shown.
     VolumeWarning[] volumeWarnings = [];
@@ -58,11 +63,19 @@ sealed partial class SettingsPage
     /// <summary>How many pages this run made: one (the check interactive; each more would stay alive for good).</summary>
     internal static int Made { get; private set; }
 
+    // Made the first time their tab draws them (or QA asks): each reads the core and draws on being made, and making
+    // both with the page put that on every first visit to Settings, for tabs not shown (17 ms of its 94 on the PC).
+    RendezvousSection? rendezvous;
+    DevicesSection? devices;
+
     /// <summary>The Cloudflare rendezvous section (QA presses its buttons).</summary>
-    internal RendezvousSection Rendezvous { get; }
+    internal RendezvousSection Rendezvous => rendezvous ??= new RendezvousSection(app);
 
     /// <summary>Settings › Devices (a pairing link opens its Pair with a Link…).</summary>
-    internal DevicesSection Devices { get; }
+    internal DevicesSection Devices => devices ??= new DevicesSection(app);
+
+    /// <summary>QA: whether either section was made (not by a visit to a tab without them).</summary>
+    internal bool SectionsMade => rendezvous is not null || devices is not null;
 
     /// <summary>The model last drawn (QA).</summary>
     internal SettingsPageModel? Model => model;
@@ -70,9 +83,8 @@ sealed partial class SettingsPage
     public SettingsPage(App app)
     {
         this.app = app;
-        Devices = new DevicesSection(app);
-        Rendezvous = new RendezvousSection(app);
         state = Load();
+        baseSettings = state.Settings;
         var q = Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread();
         refresh = q.CreateTimer();
         refresh.IsRepeating = false;
@@ -115,11 +127,18 @@ sealed partial class SettingsPage
         return new SettingsState(app.Core.SettingsLoad(), app.Core.RulesLoad(), sync, SeedwellFfiMethods.SettingsViewState());
     }
 
-    /// <summary>The settings changed on disk (an agent, the CLI, a hand edit): read again, the window's own state kept.</summary>
+    /// <summary>
+    /// The settings changed on disk (an agent, the CLI, a hand edit): read again, the window's own state kept, and its edits
+    /// not saved yet put on top of what was read (settings_rebase); what was read is the next save's base.
+    /// </summary>
     internal void Reload()
     {
         var view = state.View;
-        state = Load() with { View = view };
+        var fresh = Load();
+        var shown = app.Core.SettingsRebase(baseSettings, state.Settings, fresh.Settings);
+        state = fresh with { View = view, Settings = shown };
+        baseSettings = fresh.Settings;
+        reloads++;
         ReadVolumeWarnings();
         Draw();
     }
@@ -740,12 +759,40 @@ sealed partial class SettingsPage
                         chipLines.Children.Add(cp);
                     }
                     var chip = new ToggleButton { Content = ck.Title, IsChecked = ck.Checked, Padding = new Thickness(10, 3, 10, 4), CornerRadius = new CornerRadius(12) };
-                    ToolTipService.SetToolTip(chip, (ck.Checked ? chips.HelpOn : chips.HelpOff).Replace("{}", ck.Title));
+                    // The core's words for what a click does ("Stop matching Movies" / "Match Movies"), drawn as they come.
+                    ToolTipService.SetToolTip(chip, ck.Help);
                     var id = ck.Id;
                     chip.Click += (_, _) => Deliver(rules, chips.Key, new SettingsValue.Choice(id));
                     cp.Children.Add(chip);
                 }
                 return chipLines;
+            case SettingsControl.IconGrid ig:
+                // Eight to a line; the one in force filled with the accent.
+                var grid = new StackPanel { Spacing = 4 };
+                StackPanel? iconLine = null;
+                foreach (var icon in ig.Icons)
+                {
+                    if (iconLine is null || iconLine.Children.Count == 8)
+                    {
+                        iconLine = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4 };
+                        grid.Children.Add(iconLine);
+                    }
+                    var ib = new Button
+                    {
+                        Content = new FontIcon { Glyph = ContentIcons.Glyph(icon.Id), FontSize = 14 },
+                        Width = 30,
+                        Height = 30,
+                        Padding = new Thickness(0),
+                        Tag = icon.Id,
+                    };
+                    if (icon.Checked) ib.Style = (Style)Application.Current.Resources["AccentButtonStyle"];
+                    ToolTipService.SetToolTip(ib, icon.Help);
+                    Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(ib, icon.Title);
+                    var iid = icon.Id;
+                    ib.Click += (_, _) => Deliver(rules, ig.Key, new SettingsValue.Choice(iid));
+                    iconLine.Children.Add(ib);
+                }
+                return grid;
             default:
                 return new TextBlock();
         }
@@ -923,8 +970,16 @@ sealed partial class SettingsPage
     {
         saveSettings.Stop();
         var settings = state.Settings;
+        var since = baseSettings;
+        var at = reloads;
         bool saved = true;
-        CoreCalls.InOrder("settings save", () => app.Core.SettingsSave(settings), () => { if (saved) app.Banner.Saved(); app.Updater.Schedule(); }, e => { saved = false; app.Banner.Problem(e); });
+        CoreCalls.InOrder("settings save", () => app.Core.SettingsSaveSince(since, settings), () =>
+        {
+            // Saved: the next save's base, unless a reload ran meanwhile (its read is newer than what this save began from).
+            if (saved && reloads == at) baseSettings = settings;
+            if (saved) app.Banner.Saved();
+            app.Updater.Schedule();
+        }, e => { saved = false; app.Banner.Problem(e); });
     }
 
     void SaveSync()
@@ -1072,6 +1127,33 @@ sealed partial class SettingsPage
     }
 
     /// <summary>QA: a save still waiting for its timer goes now (the commands then reach the core's lane in order).</summary>
+    /// <summary>
+    /// QA: every chip drawn on the page (the rules editor's content types), as drawn: its title, whether it is ticked, its
+    /// tooltip, and the core's Help for it in the model: "Movies on tip "Stop matching Movies" core "Stop matching Movies"".
+    /// </summary>
+    internal string QaChipTips()
+    {
+        var core = new Dictionary<string, string>();
+        foreach (var (row, _) in QaAllRows())
+        {
+            foreach (var c in row.Controls)
+            {
+                if (c is SettingsControl.Chips cs) foreach (var k in cs.Checks) core[k.Title] = k.Help;
+            }
+        }
+        var drawn = new List<string>();
+        void Walk(DependencyObject d)
+        {
+            if (d is ToggleButton { Content: string title } tb && core.ContainsKey(title))
+            {
+                drawn.Add($"{title} {(tb.IsChecked == true ? "on" : "off")} tip \"{ToolTipService.GetToolTip(tb)}\" core \"{core[title]}\"");
+            }
+            for (int i = 0; i < VisualTreeHelper.GetChildrenCount(d); i++) Walk(VisualTreeHelper.GetChild(d, i));
+        }
+        Walk(Root);
+        return $"chips [{string.Join(" | ", drawn)}]";
+    }
+
     internal void QaSaveNow()
     {
         if (saveSettings.IsRunning) SaveSettings();
@@ -1091,6 +1173,11 @@ sealed partial class SettingsPage
             {
                 case SettingsControl.Toggle t when v is "on" or "off": Deliver(rules, t.Key, new SettingsValue.Flag(v == "on")); return "set";
                 case SettingsControl.Choice ch when ch.Options.Any(o => o.Id == v): Deliver(rules, ch.Key, new SettingsValue.Choice(v)); return "set";
+                case SettingsControl.IconGrid ig when ig.Icons.Any(i => i.Id == v): Deliver(rules, ig.Key, new SettingsValue.Choice(v)); return "set";
+                // A chip's click (what its Click sends).
+                case SettingsControl.Chips cs when cs.Checks.FirstOrDefault(x => x.Id == v || x.Title == string.Join(' ', value)) is SettingsCheck k:
+                    Deliver(rules, cs.Key, new SettingsValue.Choice(k.Id));
+                    return "set";
                 case SettingsControl.Field f: Deliver(rules, f.Key, f.Units.Length > 0 ? new SettingsValue.Measure(v, value.Length > 1 ? value[1] : f.Unit) : new SettingsValue.Typed(string.Join(' ', value))); return "set";
                 case SettingsControl.Folder fo: Deliver(rules, fo.Key, new SettingsValue.Typed(string.Join(' ', value))); return "set";
                 case SettingsControl.Button b when b.Action.Title.StartsWith(v): Run(b.Action.Command, rules); return "pressed";

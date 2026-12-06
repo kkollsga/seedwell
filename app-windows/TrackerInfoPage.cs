@@ -24,7 +24,8 @@ sealed class TrackerInfoPage
     readonly Microsoft.UI.Dispatching.DispatcherQueueTimer timer;
     TrackerInfoRead? read;
     bool? typesOpen;
-    bool loading;
+    // The read under way (a second Load comes to it).
+    Task? loading;
 
     public UIElement Root => scroll;
 
@@ -61,19 +62,22 @@ sealed class TrackerInfoPage
     TrackerSummary? Tracker => app.TakeSnapshot().Trackers.FirstOrDefault(t => t.Id == trackerId);
 
     /// <summary>Reads the tracker off the UI thread, then draws; again after the page's refresh_ms.</summary>
-    internal void Load()
+    /// <remarks>Done once the read is drawn; while one is under way, that one (QA).</remarks>
+    internal Task Load()
     {
-        if (loading || Tracker is not TrackerSummary t) return;
-        loading = true;
-        _ = Task.Run(() => app.Core.TrackerInfoRead(t)).ContinueWith(task => app.Dispatch(() =>
-        {
-            loading = false;
-            if (task.IsCompletedSuccessfully) read = task.Result;
-            editing.Editor.Reload();
-            Draw();
-            timer.Interval = TimeSpan.FromMilliseconds(Model?.RefreshMs ?? 10_000);
-            timer.Start();
-        }));
+        if (loading is { IsCompleted: false }) return loading;
+        if (Tracker is not TrackerSummary t) return Task.CompletedTask;
+        return loading = Read(t);
+    }
+
+    async Task Read(TrackerSummary t)
+    {
+        try { read = await Task.Run(() => app.Core.TrackerInfoRead(t)); }
+        catch (Exception e) { AppLog.Write($"tracker info read failed: {CoreCalls.Message(e)}"); }
+        editing.Editor.Reload();
+        Draw();
+        timer.Interval = TimeSpan.FromMilliseconds(Model?.RefreshMs ?? 10_000);
+        timer.Start();
     }
 
     static Brush Res(string key) => Theme.Res(key);

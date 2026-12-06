@@ -184,6 +184,7 @@ pub(crate) struct Diag {
     pub mse_dialed: AtomicU64,
     pub mse_fallbacks: AtomicU64,
     pub actors_spawned: AtomicU64,
+    pub retries_run: AtomicU64,
     pub boot_waiting: AtomicU64,
     pub verify_peak: AtomicU64,
     pub replans: AtomicU64,
@@ -628,20 +629,19 @@ pub(crate) enum FaultKind {
 }
 
 pub(crate) fn fault_kind(e: &StorageError) -> FaultKind {
-    if matches!(e, StorageError::MissingData { .. } | StorageError::Truncated { .. } | StorageError::MissingRoot) {
+    if e.is_missing_root() || matches!(e, StorageError::MissingData { .. } | StorageError::Truncated { .. }) {
         FaultKind::Missing
-    } else if e.is_write_blocked() {
+    } else if e.is_write_blocked() || matches!(e, StorageError::InsufficientSpace { .. }) {
         FaultKind::Blocked
     } else {
         FaultKind::Other
     }
 }
 
-/// The same decision for an error that only survives as text ("... (os error 28)").
+/// The same decision for an I/O error that only survives as text ("... (os error 28)"): a disk that refuses writes
+/// is `Blocked`, anything else `Other`. A storage error is decided from the error itself ([`fault_kind`]) where it
+/// happens, never from its words: they name no variant ("save location (or its volume) is missing").
 pub(crate) fn fault_kind_of_text(e: &str) -> FaultKind {
-    if e.contains("MissingData") || e.contains("Truncated") || e.contains("MissingRoot") {
-        return FaultKind::Missing;
-    }
     let code = e
         .rsplit_once("(os error ")
         .and_then(|(_, rest)| rest.split_once(')'))

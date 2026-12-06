@@ -386,6 +386,28 @@ impl Layout {
         h
     }
 
+    /// Fingerprint of where the files go: [`Self::digest`] without the padding flags. A partial move's layout (the
+    /// skipped files, never written, left out as padding) has the same value as the whole torrent's, whatever is
+    /// skipped; any change of a final path changes it. Move journals carry it, so one written for other final paths is
+    /// never trusted.
+    pub fn placement_digest(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ 0x7c7c;
+        let mut feed = |b: &[u8]| {
+            for &x in b {
+                h = (h ^ u64::from(x)).wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        };
+        feed(&self.piece_length.to_le_bytes());
+        feed(&self.total_length.to_le_bytes());
+        for r in self.files.iter() {
+            feed(&r.start.to_le_bytes());
+            feed(&[r.flags & FLAG_ABSOLUTE]);
+            feed(&r.path_end.to_le_bytes());
+        }
+        feed(&self.paths);
+        h
+    }
+
     /// Fingerprint of the *geometry* only: piece length, total length and every file's offset and
     /// padding flag. Paths (and whether they are relative or absolute) are not part of it, so a
     /// layout whose files were moved has the same value. Relocation journals and

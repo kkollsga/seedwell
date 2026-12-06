@@ -208,6 +208,10 @@ pub trait Backend: Send + Sync {
     #[cfg(test)]
     fn test_stall_engine(&self, _d: std::time::Duration) {}
 
+    /// Tests only: the engine's actor is busy while `held` is set, and sets `reached` once it is.
+    #[cfg(test)]
+    fn test_hold_engine(&self, _held: std::sync::Arc<std::sync::atomic::AtomicBool>, _reached: std::sync::Arc<std::sync::atomic::AtomicBool>) {}
+
     /// Tests only: the free space the engine sees at every destination (its test hook; no disk is filled).
     #[cfg(test)]
     fn test_free_space(&self, _free: Option<u64>) {}

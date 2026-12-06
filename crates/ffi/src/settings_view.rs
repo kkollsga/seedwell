@@ -232,12 +232,14 @@ pub enum SettingsButtonStyle {
     Remove,
 }
 
-/// One entry of a checklist or a row of chips: ticked or not.
+/// One entry of a checklist, a row of chips or an icon grid: ticked or not.
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
 pub struct SettingsCheck {
     pub id: String,
     pub title: String,
     pub checked: bool,
+    /// Its tooltip, ready to show (empty: none): a chip's says what a click does ("Stop matching Movies").
+    pub help: String,
 }
 
 /// A part of a line of text, bold or not ("Applies to **44 torrents**.").
@@ -419,24 +421,20 @@ pub enum SettingsControl {
         title: String,
         checks: Vec<SettingsCheck>,
     },
-    /// A row of chips that are on or off; a click sends `Choice` with the chip's id. `help_on` and `help_off` are their
-    /// tooltips, with `{}` for the chip's title.
+    /// A row of chips that are on or off; a click sends `Choice` with the chip's id. Each chip's `help` is its tooltip.
     Chips {
         key: SettingKey,
         checks: Vec<SettingsCheck>,
-        help_on: String,
-        help_off: String,
     },
     Link {
         title: String,
         url: String,
     },
     /// A grid of icons, the one in force `checked`; a click sends `Choice` with the icon's id. Each app maps the ids
-    /// to symbols of its own (`content_icons` lists them); `help` is every icon's tooltip, with `{}` for its title.
+    /// to symbols of its own (`content_icons` lists them); each icon's `help` is its tooltip.
     IconGrid {
         key: SettingKey,
         icons: Vec<SettingsCheck>,
-        help: String,
     },
     /// A line of text (a symbol before it, when it has one).
     Label {
@@ -716,7 +714,8 @@ pub enum SettingsChange {
 /// Where a change is saved.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum SettingsStore {
-    /// `Core::settings_save(state.settings)`, a moment after the last change.
+    /// `Core::settings_save_since(base, state.settings)` (`base`: the settings as read or last saved), a moment after
+    /// the last change.
     Settings,
     /// `Core::rules_save(state.rules)`, at once.
     Rules,

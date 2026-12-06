@@ -7,6 +7,11 @@ license.workspace = true
 publish = false
 description = "The one place in Seedwell's core that names an operating system (docs/CROSS-PLATFORM.md §2)"
 
+[features]
+# Test seams for other crates' tests (`fs::TreatAsUnreachable`): turned on by their dev-dependencies only, never in a
+# build of the app.
+testkit = []
+
 [dependencies]
 socket2 = { version = "0.6", default-features = false, features = ["all"] }
 # `signal::Shutdown`.

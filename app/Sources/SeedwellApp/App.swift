@@ -319,18 +319,18 @@ import os
     }
 
     /// A stall of the main thread over a second is noted (the developer log's `ui-stall`, with its length and the last UI
-    /// action; stderr in debug builds and test runs), and so is a stutter (`ui-stutter`: shorter stalls holding it up for
+    /// action, or `process-paused` when the machine stopped the whole process for it; stderr in debug builds and test runs), and so is a stutter (`ui-stutter`: shorter stalls holding it up for
     /// most of a few seconds). A snapshot render or QA run that hangs for two seconds, or stutters, fails; the renderer's
     /// own captures (`RendererCaptures`, up to `capture_excused_ms` each) are neither a stall nor a stutter.
     private func startWatchdog() {
         let testRun = options.renderSnapshots != nil || options.qaControl != nil
         let log = self.log
-        let wd = HangWatchdog(failing: testRun) { [weak self] late, action in
+        let wd = HangWatchdog(failing: testRun, fails: HangWatchdog.coresVerdict) { [weak self] late, action in
             // On the main thread (the late beat itself).
             MainActor.assumeIsolated {
                 let core: Core? = self?.core
                 let noted: String? = switch late {
-                case .stall(let ms): core?.uiStall(stalledMs: ms, lastAction: action)
+                case .stall(let ms, let paused): core?.uiStallPaused(stalledMs: ms, pausedMs: paused, lastAction: action)
                 case .stutter(let busy, let window): core?.uiStutter(busyMs: busy, windowMs: window, lastAction: action)
                 }
                 let line = noted ?? late.line(lastAction: action, failing: false)
@@ -662,7 +662,9 @@ import os
         // Threads of their own, not the system's shared worker threads: those can all be busy (a render's animations
         // once took every one of them, and a shutdown waiting for one never ran).
         Self.thread("seedwell-shutdown") {
-            if let unsaved { Self.waitFor(seconds: 3) { _ = await catching { try await core.settingsSave(settings: unsaved) } } }
+            if let unsaved {
+                Self.waitFor(seconds: 3) { _ = await catching { try await core.settingsSaveSince(base: unsaved.base, settings: unsaved.settings) } }
+            }
             let r = core.shutdown(deadlineSecs: secs)
             os_log("shutdown: confirmed %d, abandoned %d, finished %d", r.confirmed, r.abandoned, r.finished ? 1 : 0)
             reply()

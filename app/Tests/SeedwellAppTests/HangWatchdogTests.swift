@@ -63,16 +63,21 @@ private func held(_ q: DispatchQueue, seconds: Double, marking action: String, i
     }
 }
 
+/// A test's own limit for a stall, through the core's rule (`ui_stall_fails`): the app's part reaches `ms`.
+private func limit(_ ms: UInt64) -> HangDetector.Fails {
+    { uiStallFails(stalledMs: $0, pausedMs: $1, failMs: ms) }
+}
+
 @Suite("Hang watchdog", .timeLimit(.minutes(1)))
 struct HangWatchdogTests {
     @Test func aLateBeatIsAStallAndAnOnTimeOneIsNot() {
-        var d = HangDetector(report: 1.0, fail: nil)
+        var d = HangDetector(report: 1.0, fails: nil)
         #expect(d.turn(now: 0) == .ping)
         #expect(d.turn(now: 0.25) == .wait)
         #expect(d.beat(now: 0.3) == nil, "on time")
         #expect(d.turn(now: 0.5) == .ping)
         #expect(d.turn(now: 5) == .wait, "no failing outside a test run")
-        #expect(d.beat(now: 1.9) == .stall(ms: 1400), "1.4 s late")
+        #expect(d.beat(now: 1.9) == .stall(ms: 1400, pausedMs: 0), "1.4 s late")
         #expect(d.beat(now: 2) == nil, "a beat nobody asked for")
     }
 
@@ -94,7 +99,7 @@ struct HangWatchdogTests {
     /// (the Share window after adding a 914 GB folder, 2026-11-06). Beats 0.8 s late in a row are a stutter, said once
     /// for its span with how much of it was held up, never a stall.
     @Test func shortStallsInARowAreAStutter() {
-        var d = HangDetector(report: 1.0, fail: 2.0, stutterWindow: 3, busyShare: 0.6)
+        var d = HangDetector(report: 1.0, fails: limit(2_000), stutterWindow: 3, busyShare: 0.6)
         let said = beats(&d, from: 0, seconds: 3, late: 0.8)
         #expect(said.count == 1, "\(said)")
         guard case .stutter(let busy, let window) = said.first else {
@@ -110,7 +115,7 @@ struct HangWatchdogTests {
     /// The main thread busy for less than the share (beats 0.1 s late every quarter second: 40 %) or briefly is no
     /// stutter, however long it goes on; nor are on-time beats.
     @Test func shortStallsWithRoomBetweenAreNotAStutter() {
-        var d = HangDetector(report: 1.0, fail: 2.0, stutterWindow: 3, busyShare: 0.6)
+        var d = HangDetector(report: 1.0, fails: limit(2_000), stutterWindow: 3, busyShare: 0.6)
         #expect(beats(&d, from: 0, seconds: 20, late: 0.1).isEmpty)
         #expect(beats(&d, from: 20, seconds: 20, late: 0).isEmpty)
         #expect(beats(&d, from: 40, seconds: 1.2, late: 0.8).isEmpty, "1.6 s held up: under 60 % of 3 s")
@@ -119,9 +124,9 @@ struct HangWatchdogTests {
     /// A long stall is said as a stall, and its time is not said again as part of a stutter (1.5 s of stall and 0.6 s of
     /// short stalls after it would be 70 % of 3 s).
     @Test func aStallIsNotAlsoAStutter() {
-        var d = HangDetector(report: 1.0, fail: nil, stutterWindow: 3, busyShare: 0.6)
+        var d = HangDetector(report: 1.0, fails: nil, stutterWindow: 3, busyShare: 0.6)
         let said = beats(&d, from: 1, seconds: 0.25, late: 1.5) + beats(&d, from: 2.5, seconds: 0.75, late: 0.2)
-        #expect(said == [.stall(ms: 1500)], "\(said)")
+        #expect(said == [.stall(ms: 1500, pausedMs: 0)], "\(said)")
     }
 
     /// The failure this targets: **a snapshot render or QA run failing as a stutter while it does exactly what it was
@@ -130,7 +135,7 @@ struct HangWatchdogTests {
     /// not a stutter, but a stall between them still is: the app holding the main thread between two captures is
     /// counted as before.
     @Test func aRendersOwnCapturesAreNotAStutterButAStallBetweenThemStillIs() {
-        var d = HangDetector(report: 1.0, fail: 2.0, stutterWindow: 3, busyShare: 0.6)
+        var d = HangDetector(report: 1.0, fails: limit(2_000), stutterWindow: 3, busyShare: 0.6)
         var own: [(from: Double, to: Double)] = []
         var said: [HangDetector.Late] = []
         // Captures of 0.4 s with 50 ms between, for 6 s: a ping lands in each, its beat waits for the capture's end.
@@ -159,36 +164,104 @@ struct HangWatchdogTests {
     /// that runs past its allowance (a capture that hangs still fails the run).
     @Test func aCaptureUnderLoadIsNoHangButTheAppAroundItOrAHungCaptureIs() {
         // A 2.5 s capture: past the 2 s limit, all of it excused.
-        var d = HangDetector(report: 1.0, fail: 2.0, captureExcused: 4)
+        var d = HangDetector(report: 1.0, fails: limit(2_000), captureExcused: 4)
         #expect(d.turn(now: 0) == .ping)
         let capture = [(from: 0.05, to: 2.55)]
         #expect(d.turn(now: 2.5, excused: capture) == .wait, "the capture failed the run")
         #expect(d.beat(now: 2.55, excused: capture) == nil, "the capture was said as a stall")
         // The same 2.5 s held by the app: the run fails, and the stall is said.
         #expect(d.turn(now: 10) == .ping)
-        #expect(d.turn(now: 12.25) == .fail(ms: 2250))
-        #expect(d.beat(now: 12.5) == .stall(ms: 2500))
+        #expect(d.turn(now: 12.25) == .fail(ms: 2250, pausedMs: 0))
+        #expect(d.beat(now: 12.5) == .stall(ms: 2500, pausedMs: 0))
         // The app holds the main thread 1.25 s before a 0.5 s capture and 1 s after it: 2.25 s are the app's.
         #expect(d.turn(now: 20) == .ping)
         let short = [(from: 21.25, to: 21.75)]
         #expect(d.turn(now: 22.25, excused: short) == .wait, "1.75 s of the app's: under the limit")
-        #expect(d.turn(now: 22.75, excused: short) == .fail(ms: 2250))
-        #expect(d.beat(now: 22.75, excused: short) == .stall(ms: 2250))
+        #expect(d.turn(now: 22.75, excused: short) == .fail(ms: 2250, pausedMs: 0))
+        #expect(d.beat(now: 22.75, excused: short) == .stall(ms: 2250, pausedMs: 0))
         // A capture that hangs: its first 4 s are excused, the rest counts, and the run fails 2 s after that.
         #expect(d.turn(now: 30) == .ping)
         let hung = [(from: 30.0, to: 37.0)]
         #expect(d.turn(now: 35.75, excused: hung) == .wait)
-        #expect(d.turn(now: 36.0, excused: hung) == .fail(ms: 2000))
-        #expect(d.beat(now: 37.0, excused: hung) == .stall(ms: 3000))
+        #expect(d.turn(now: 36.0, excused: hung) == .fail(ms: 2000, pausedMs: 0))
+        #expect(d.beat(now: 37.0, excused: hung) == .stall(ms: 3000, pausedMs: 0))
     }
 
     @Test func aTestRunFailsOnceAStallReachesItsLimit() {
-        var d = HangDetector(report: 1.0, fail: 2.0)
+        var d = HangDetector(report: 1.0, fails: limit(2_000))
         #expect(d.turn(now: 10) == .ping)
         #expect(d.turn(now: 11.5) == .wait)
-        #expect(d.turn(now: 12.25) == .fail(ms: 2250))
+        #expect(d.turn(now: 12.25) == .fail(ms: 2250, pausedMs: 0))
         #expect(d.turn(now: 12.5) == .wait, "said once")
-        #expect(d.beat(now: 13) == .stall(ms: 3000))
+        #expect(d.beat(now: 13) == .stall(ms: 3000, pausedMs: 0))
+    }
+
+    /// The failures: **a paused process fails a run as the app's hang**, or **the excuse reaches the app's own hang**.
+    /// When the machine stops the whole process (the PC's two test apps, 2–3 s at once, no action), the watch thread's
+    /// own sleeps oversleep as much as the beat is late: that part is left out of the limit. A loaded machine's ordinary
+    /// lateness (tens of ms a sleep) excuses nothing, a pause before the ping is not this stall's, and the app's own part
+    /// of a stall during a pause still fails the run.
+    @Test func aPausedProcessIsNoHangButTheAppsOwnPartStillIs() {
+        var d = HangDetector(report: 1.0, fails: limit(2_000))
+        #expect(d.turn(now: 10) == .ping)
+        d.slept(askedMs: 250, tookMs: 2_500)
+        #expect(d.turn(now: 12.5) == .wait, "2.25 s of the 2.5 were the machine's")
+        #expect(d.beat(now: 12.5) == .stall(ms: 2500, pausedMs: 2250), "said, with its paused part, for the core's verdict")
+        // Ten sleeps 60 ms late each: no excuse, the hang fails at its limit.
+        #expect(d.turn(now: 20) == .ping)
+        for _ in 0..<10 { d.slept(askedMs: 250, tookMs: 310) }
+        #expect(d.turn(now: 22.25) == .fail(ms: 2250, pausedMs: 0))
+        _ = d.beat(now: 22.5)
+        // Paused with no beat on its way: not the next stall's.
+        d.slept(askedMs: 250, tookMs: 3_000)
+        #expect(d.turn(now: 30) == .ping)
+        #expect(d.turn(now: 32.25) == .fail(ms: 2250, pausedMs: 0))
+        _ = d.beat(now: 32.5)
+        // Paused for 1 s of a 3 s stall: the app's 2 s still fail the run.
+        #expect(d.turn(now: 40) == .ping)
+        d.slept(askedMs: 250, tookMs: 1_250)
+        #expect(d.turn(now: 42.5) == .wait, "1.5 s of its own")
+        #expect(d.turn(now: 43.0) == .fail(ms: 3000, pausedMs: 1000))
+    }
+
+    /// The failure: **the app decides apart from the core**. The app's decision (`HangWatchdog.coresVerdict`, the
+    /// watchdog's default) fails a stall exactly when the core's verdict (`ui_stall_verdict`, which the PC's host asks
+    /// too) says it fails.
+    @Test func theAppsDecisionIsTheCoresVerdict() {
+        for stalled in stride(from: UInt64(0), through: 6_000, by: 125) {
+            for paused in stride(from: UInt64(0), through: 7_000, by: 125) {
+                let core = uiStallVerdict(stalledMs: stalled, pausedMs: paused, lastAction: "", testRun: true).fails
+                #expect(HangWatchdog.coresVerdict(stalled, paused) == core, "\(stalled) ms, \(paused) ms of it paused")
+            }
+        }
+    }
+
+    /// The real watchdog in a test run, the failure: **a paused process ends the run as a hang**. Its watch thread
+    /// sleeps 0.3 s longer than asked each time, as a process the machine keeps stopping does, while the queue is held
+    /// for 1.5 s: no failure (the app's part stays under the limit), and the stall is said with its paused part. The
+    /// same hold with a watch thread on time fails the run (`aTestRunThatHangsFailsWhileItHangs`).
+    @Test func aTestRunIsNotFailedWhileTheWholeProcessIsPaused() async throws {
+        let q = DispatchQueue(label: "watched")
+        let seen = Seen(), failed = Seen(), paused = Seen()
+        let wd = HangWatchdog(policy: UiWatchdog(pingMs: 20, reportMs: 100, failMs: 250, stutterWindowMs: 3_000, stutterBusyPct: 60, captureExcusedMs: 4_000),
+                              failing: true, fails: limit(250), queue: q, sleep: { Thread.sleep(forTimeInterval: $0 + 0.3) }, lastAction: { seen.action },
+                              onLate: { late, action in
+                                  if case .stall(let ms, let p) = late { seen.add(ms, action); paused.add(p, action) }
+                              },
+                              onFail: { late, action in if case .stall(let ms, _) = late { failed.add(ms, action) } })
+        wd.start()
+        defer { wd.stop() }
+        try await Task.sleep(for: .milliseconds(400))
+        held(q, seconds: 1.5, marking: "paused hold", in: seen)
+        // Until the hold is over and its stall said (a busy machine runs both late), at most 10 s.
+        let deadline = Date().addingTimeInterval(10)
+        while (seen.lastHoldMs == 0 || seen.all.isEmpty) && Date() < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(failed.all.isEmpty, "a paused process failed the run: \(failed.all)")
+        let s = seen.all, p = paused.all
+        #expect(s.count == 1 && s.first?.action == "paused hold", "\(s)")
+        #expect((p.first?.ms ?? 0) > 0, "said with its paused part: \(s), paused \(p)")
     }
 
     /// The real watchdog (its thread, its pings): a queue held for 0.4 s is reported once, with the stall's length and
@@ -197,7 +270,7 @@ struct HangWatchdogTests {
         let q = DispatchQueue(label: "watched")
         let seen = Seen()
         let wd = HangWatchdog(policy: UiWatchdog(pingMs: 20, reportMs: 150, failMs: 400, stutterWindowMs: 3_000, stutterBusyPct: 60, captureExcusedMs: 4_000), failing: false, queue: q,
-                              lastAction: { seen.action }, onLate: { late, action in if case .stall(let ms) = late { seen.add(ms, action) } })
+                              lastAction: { seen.action }, onLate: { late, action in if case .stall(let ms, _) = late { seen.add(ms, action) } })
         wd.start()
         defer { wd.stop() }
         try await Task.sleep(for: .milliseconds(150))
@@ -228,8 +301,8 @@ struct HangWatchdogTests {
     @Test func aTestRunThatHangsFailsWhileItHangs() async throws {
         let q = DispatchQueue(label: "watched")
         let failed = Seen()
-        let wd = HangWatchdog(policy: UiWatchdog(pingMs: 20, reportMs: 100, failMs: 250, stutterWindowMs: 3_000, stutterBusyPct: 60, captureExcusedMs: 4_000), failing: true, queue: q,
-                              lastAction: { failed.action }, onLate: { _, _ in }, onFail: { late, action in if case .stall(let ms) = late { failed.add(ms, action) } })
+        let wd = HangWatchdog(policy: UiWatchdog(pingMs: 20, reportMs: 100, failMs: 250, stutterWindowMs: 3_000, stutterBusyPct: 60, captureExcusedMs: 4_000), failing: true, fails: limit(250), queue: q,
+                              lastAction: { failed.action }, onLate: { _, _ in }, onFail: { late, action in if case .stall(let ms, _) = late { failed.add(ms, action) } })
         wd.start()
         defer { wd.stop() }
         try await Task.sleep(for: .milliseconds(80))
@@ -257,8 +330,8 @@ struct HangWatchdogTests {
         let seen = Seen()
         let failed = Seen()
         let wd = HangWatchdog(policy: UiWatchdog(pingMs: 20, reportMs: 1_000, failMs: 2_000, stutterWindowMs: 1_000, stutterBusyPct: 60, captureExcusedMs: 4_000),
-                              failing: true, queue: q, lastAction: { seen.action },
-                              onLate: { late, action in if case .stall(let ms) = late { seen.add(ms, action) } },
+                              failing: true, fails: limit(2_000), queue: q, lastAction: { seen.action },
+                              onLate: { late, action in if case .stall(let ms, _) = late { seen.add(ms, action) } },
                               onFail: { late, action in if case .stutter = late { failed.add(Self.ms(late), action) } })
         wd.start()
         defer { wd.stop() }
@@ -291,7 +364,7 @@ struct HangWatchdogTests {
         let failed = Seen()
         let captures = RendererCaptures()
         let wd = HangWatchdog(policy: UiWatchdog(pingMs: 20, reportMs: 1_000, failMs: 2_000, stutterWindowMs: 1_000, stutterBusyPct: 60, captureExcusedMs: 4_000),
-                              failing: true, queue: q, captures: captures, lastAction: { seen.action },
+                              failing: true, fails: limit(2_000), queue: q, captures: captures, lastAction: { seen.action },
                               onLate: { _, _ in }, onFail: { late, action in failed.add(Self.ms(late), action) })
         wd.start()
         defer { wd.stop() }
@@ -327,7 +400,7 @@ struct HangWatchdogTests {
         let captures = RendererCaptures()
         let wd = HangWatchdog(policy: UiWatchdog(pingMs: 20, reportMs: 100, failMs: 250, stutterWindowMs: 3_000, stutterBusyPct: 90,
                                                  captureExcusedMs: 800),
-                              failing: true, queue: q, captures: captures, lastAction: { failed.action },
+                              failing: true, fails: limit(250), queue: q, captures: captures, lastAction: { failed.action },
                               onLate: { _, _ in }, onFail: { late, action in failed.add(Self.ms(late), action) })
         wd.start()
         defer { wd.stop() }
@@ -381,7 +454,7 @@ struct HangWatchdogTests {
     /// A late beat's length as `Seen` keeps it: a stall's, or a stutter's time held up.
     private static func ms(_ late: HangDetector.Late) -> UInt64 {
         switch late {
-        case .stall(let ms): ms
+        case .stall(let ms, _): ms
         case .stutter(let busy, _): busy
         }
     }
@@ -389,5 +462,9 @@ struct HangWatchdogTests {
     @Test func theLinesAreTheCores() {
         #expect(uiStallLine(stalledMs: 1_420, lastAction: "Pause", failing: false) == "the UI thread did not answer for 1.4 s (last action: Pause)")
         #expect(uiStallLine(stalledMs: 2_000, lastAction: "render x", failing: true).hasSuffix("so this run fails"))
+        // A stall with the process paused: the core's verdict, which says it was the machine (dropped, the log
+        // would blame the app).
+        let paused = HangDetector.Late.stall(ms: 2_500, pausedMs: 2_300).line(lastAction: "", failing: false)
+        #expect(paused == uiStallVerdict(stalledMs: 2_500, pausedMs: 2_300, lastAction: "", testRun: false).line && paused.contains("not the app"), "\(paused)")
     }
 }

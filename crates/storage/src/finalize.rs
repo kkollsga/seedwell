@@ -44,6 +44,9 @@ const ST_DONE: u8 = 2;
 /// `false` makes finalize stop with [`StorageError::Interrupted`], simulating a crash.
 pub type FaultHook = Arc<dyn Fn(u32) -> bool + Send + Sync>;
 
+/// Called with a file's index once a finalize run has placed it at its final place.
+pub type PlacedHook = Arc<dyn Fn(u32) + Send + Sync>;
+
 /// Options for [`TorrentHandle::finalize`].
 #[derive(Clone, Default)]
 pub struct FinalizeOptions {
@@ -51,6 +54,14 @@ pub struct FinalizeOptions {
     pub force_copy: bool,
     /// Crash simulation for tests.
     pub fault: Option<FaultHook>,
+    /// Bytes kept free on a destination volume that the move copies to: a move whose copies do not fit with this
+    /// much left fails with [`StorageError::InsufficientSpace`] before it copies anything.
+    pub reserve_bytes: u64,
+    /// Test hook: the free space of every destination volume, instead of asking the volume.
+    pub free_space: Option<u64>,
+    /// Told of every file the run places (or finds placed): another handle of the same torrent (a partial move runs on
+    /// its own handle) then reads it there ([`TorrentHandle::mark_placed`]). The run's own handle is marked anyway.
+    pub on_placed: Option<PlacedHook>,
 }
 
 /// What a finalize run did.
@@ -139,22 +150,47 @@ fn header_matches(bytes: &[u8], count: usize, digest: u64) -> bool {
         && (bytes[..4] == *MAGIC || bytes[..4] == *PRE_RENAME_MAGIC)
 }
 
+/// Whether `bytes` is a readable journal of a torrent with `count` files, written for another layout (its digest is
+/// none of this layout's): the files were to go elsewhere, so it says nothing about where they are now.
+fn header_of_another_layout(bytes: &[u8], count: usize) -> bool {
+    bytes.len() >= HEADER_LEN
+        && (bytes[..4] == *MAGIC || bytes[..4] == *PRE_RENAME_MAGIC)
+        && bytes[4] == VERSION
+        && bytes[5..9] == (count as u32).to_le_bytes()
+}
+
 struct JournalFile {
     file: File,
     state: Journal,
 }
 
 impl JournalFile {
-    fn open(path: &Path, count: usize, digest: u64) -> Result<Self> {
+    /// The journal at `path` of a layout whose [`Layout::placement_digest`] is `digest` (`legacy`: its
+    /// [`Layout::digest`], which journals carried before). One written for another layout (other final paths, such as
+    /// a leftover of a partial move before the torrent's files were renamed) is not this move's: it is started anew,
+    /// and the move looks at the files where they are. One that is not a journal of this torrent at all is an error.
+    ///
+    /// One that carries `legacy` was written by an earlier build for this very layout: it is written again under
+    /// `digest`, so a start trusts what it placed ([`TorrentHandle::look_staged`] knows only the placement digest of a
+    /// partial move); kept under `legacy`, every start and every retry rechecked those files until the move ended.
+    fn open(path: &Path, count: usize, digest: u64, legacy: u64) -> Result<Self> {
         let existing = match fs::read(path) {
-            Ok(b) if b.len() >= HEADER_LEN => Some(b),
+            Ok(b) if header_matches(&b, count, legacy) && !header_matches(&b, count, digest) => {
+                Some((b, legacy))
+            }
+            Ok(b) if header_of_another_layout(&b, count) && !header_matches(&b, count, digest) => None,
+            Ok(b) if b.len() >= HEADER_LEN => Some((b, digest)),
             Ok(_) => None, // crashed while writing the header: nothing was moved yet
             Err(e) if is_not_found(&e) => None,
             Err(e) => return Err(StorageError::io(e)),
         };
         match existing {
-            Some(bytes) => {
-                let state = Journal::decode(&bytes, count, digest)?;
+            Some((bytes, found)) => {
+                let mut state = Journal::decode(&bytes, count, found)?;
+                if found != digest {
+                    state.digest = digest;
+                    rewrite(path, &state.encode()).map_err(StorageError::io)?;
+                }
                 let file = OpenOptions::new()
                     .append(true)
                     .open(path)
@@ -194,6 +230,20 @@ impl JournalFile {
         }
         Ok(())
     }
+}
+
+/// Replaces the file at `path` with `bytes` whole: written aside and synced, then renamed over it (a crash leaves the old
+/// file or the new one, never part of either).
+fn rewrite(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut aside = path.as_os_str().to_owned();
+    aside.push(".new");
+    let aside = PathBuf::from(aside);
+    let mut f = File::create(&aside)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    drop(f);
+    fs::rename(&aside, path)?;
+    sync_parent(path)
 }
 
 fn sync_parent(path: &Path) -> io::Result<()> {
@@ -271,6 +321,8 @@ fn move_one(
 ) -> Result<Moved> {
     let (src, _) = t.resolve(layout, i, Location::Staging);
     let (dst, base) = t.resolve(layout, i, Location::Final);
+    // A destination on a network drive that is disconnected answers with a network error here: `from_io` makes it
+    // `MissingRoot` (the torrent waits for the drive), not a hard I/O error.
     let io = |e: io::Error| StorageError::from_io(i, e);
     let src_exists = exists(&src).map_err(io)?;
     let dst_exists = exists(&dst).map_err(io)?;
@@ -304,13 +356,9 @@ fn move_one(
         }
     if let Some(parent) = dst.parent() {
         ctx.step()?;
-        fsutil::create_dirs_guarded(parent).map_err(|e| {
-            if is_not_found(&e) {
-                StorageError::MissingRoot
-            } else {
-                io(e)
-            }
-        })?;
+        // Not there (the folder, or its volume: unplugged, a network drive that cannot be reached): a missing root.
+        // `io` keeps the file's index on any other error and makes an unreachable volume a missing root too.
+        fsutil::create_dirs_guarded(parent).map_err(|e| if is_not_found(&e) { StorageError::MissingRoot } else { io(e) })?;
     }
 
     if !src_exists {
@@ -367,6 +415,93 @@ fn prune_empty(dir: &Path) -> bool {
     empty && crate::fsutil::remove_dir_if_empty(dir)
 }
 
+/// Room for the copies the move still has to make: the files still in the staging tree whose destination is on
+/// another volume (every one with `force_copy`), per pool of free space ([`fsutil::space_pool_of_nearest_existing`]:
+/// on the Mac the volumes of one APFS container share theirs). Checked before anything is copied, so a move that
+/// cannot fit fails at once with the bytes it needs instead of leaving half a copy, and a retry that still cannot fit
+/// costs a few `stat` calls. A file it cannot look at is left to the move, which says what is wrong with it (a missing
+/// or unreachable volume) after moving the files before it.
+///
+/// A destination whose root is not there (its drive away) is [`StorageError::MissingRoot`] before any room is
+/// counted: the nearest folder that exists is then another volume's.
+///
+/// A copy an earlier run left cut off (`<dst>.seedwell-part`) is discarded before its copy starts again, so its bytes
+/// count as free: a 50 GB copy cut off at 49 GB on a disk with 60 GB free must not wait for room for good. When the
+/// move does not fit even so, those parts are removed at once: they would only hold the user's space while it waits.
+fn check_room(t: &TorrentShared, layout: &Layout, j: &Journal, opts: &FinalizeOptions) -> Result<()> {
+    struct Pool {
+        key: u64,
+        need: u64,
+        parts: u64,
+        sample: PathBuf,
+        with_parts: Vec<PathBuf>,
+    }
+    let mut pools: Vec<Pool> = Vec::new();
+    for i in 0..layout.file_count() as u32 {
+        if layout.file_is_padding(i as usize) || j.is_done(i as usize) {
+            continue;
+        }
+        let (src, _) = t.resolve(layout, i, Location::Staging);
+        let (dst, base) = t.resolve(layout, i, Location::Final);
+        if !matches!((exists(&src), exists(&dst)), (Ok(true), Ok(false))) {
+            continue;
+        }
+        // The destination's root is not there (its drive is away): the nearest folder that exists is on another volume
+        // (the boot disk, for `/Volumes/<drive>/...`), whose room says nothing. The move waits for the drive, as it
+        // would at its first file, never for room on a disk it does not go to.
+        if base.as_ref().is_some_and(|b| !b.is_dir()) {
+            return Err(StorageError::MissingRoot);
+        }
+        let parent = dst.parent().unwrap_or(&dst).to_path_buf();
+        let (Ok(dev), Ok(src_dev)) = (fsutil::dev_of_nearest_existing(&parent), fsutil::dev_of_nearest_existing(&src)) else {
+            continue;
+        };
+        if !opts.force_copy && src_dev == dev {
+            continue;
+        }
+        let key = fsutil::space_pool_of_nearest_existing(&parent).unwrap_or(dev);
+        let (len, part) = (layout.file_len(i as usize), fsutil::part_len(&dst));
+        let pool = match pools.iter().position(|p| p.key == key) {
+            Some(x) => &mut pools[x],
+            None => {
+                pools.push(Pool { key, need: 0, parts: 0, sample: parent, with_parts: Vec::new() });
+                pools.last_mut().expect("just pushed")
+            }
+        };
+        pool.need += len;
+        pool.parts += part;
+        if part > 0 {
+            pool.with_parts.push(dst);
+        }
+    }
+    for p in pools {
+        let needed = p.need.saturating_add(opts.reserve_bytes);
+        let free = match opts.free_space {
+            Some(f) => f,
+            None => match fsutil::available_space(&p.sample) {
+                Ok(a) => a,
+                Err(_) => continue,
+            },
+        };
+        let available = free.saturating_add(p.parts);
+        if available < needed {
+            for d in &p.with_parts {
+                let _ = fsutil::remove_part(d);
+            }
+            return Err(StorageError::InsufficientSpace { needed, available });
+        }
+    }
+    Ok(())
+}
+
+/// File `i` is at its final place: reads, checks and writes of a torrent still staged go there.
+fn placed(t: &TorrentShared, layout: &Layout, i: u32, opts: &FinalizeOptions) {
+    t.mark_placed(i, layout.file_count());
+    if let Some(f) = &opts.on_placed {
+        f(i);
+    }
+}
+
 fn run_finalize(
     t: &Arc<TorrentShared>,
     layout: &Arc<Layout>,
@@ -381,7 +516,8 @@ fn run_finalize(
         t.set_location_final();
         return Ok(report);
     }
-    let mut j = JournalFile::open(journal_path, layout.file_count(), layout.digest())?;
+    let mut j = JournalFile::open(journal_path, layout.file_count(), layout.placement_digest(), layout.digest())?;
+    check_room(t, layout, &j.state, opts)?;
     let mut ctx = Ctx { opts, step: 0 };
     // Descriptors point into the staging tree; release them before moving anything.
     t.disk.fds.invalidate_torrent(t.id);
@@ -390,8 +526,30 @@ fn run_finalize(
             continue;
         }
         if j.state.is_done(i as usize) {
-            report.already_done += 1;
-            continue;
+            let (src, _) = t.resolve(layout, i, Location::Staging);
+            let (dst, _) = t.resolve(layout, i, Location::Final);
+            let io = |e: io::Error| StorageError::from_io(i, e);
+            match (exists(&src).map_err(io)?, exists(&dst).map_err(io)?) {
+                // A second copy in the staging tree of a file this move placed already (a recheck while the move
+                // was cut off found it missing there and downloaded it again): the placed one stays, the copy goes,
+                // so that nothing is left behind.
+                (true, true) if fs::metadata(&dst).map_err(io)?.len() == layout.file_len(i as usize) => {
+                    ctx.step()?;
+                    fs::remove_file(&src).map_err(io)?;
+                    report.already_done += 1;
+                    placed(t, layout, i, opts);
+                    continue;
+                }
+                // The placed file was changed since (its length is wrong): `move_one` refuses to touch either.
+                (true, true) => {}
+                // The placed file is gone again but the staging tree has it: move it once more.
+                (true, false) => {}
+                _ => {
+                    report.already_done += 1;
+                    placed(t, layout, i, opts);
+                    continue;
+                }
+            }
         }
         ctx.step()?;
         match move_one(t, layout, i, &mut j, &mut ctx)? {
@@ -402,6 +560,7 @@ fn run_finalize(
         }
         ctx.step()?;
         j.record(i as usize, ST_DONE, false)?;
+        placed(t, layout, i, opts);
     }
     ctx.step()?;
     t.set_location_final();
@@ -419,7 +578,97 @@ fn run_finalize(
     Ok(report)
 }
 
+/// Where a staged torrent's file is, for a start that would rather not rehash ([`TorrentHandle::look_staged`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StagedFile {
+    /// In the incomplete folder at its full length (or padding, or empty: the move creates it).
+    Staged,
+    /// At its final place at its full length, and a move journal says the move put it there.
+    Placed,
+    /// Something is there that is not trusted without a recheck: a file of the wrong length, or a file at the final
+    /// place that no journal says the move put there (it may be someone else's: [`StagedLook::adopting`]).
+    Unsure,
+    /// In neither place.
+    Missing,
+}
+
+/// What [`TorrentHandle::look_staged`] found, by file index.
+#[derive(Clone, Debug, Default)]
+pub struct StagedLook {
+    /// Each file's place.
+    pub files: Vec<StagedFile>,
+    /// The files only found at their final place without a journal saying the move put them there: a recheck looks at
+    /// them there, and keeps them only when every piece of theirs verifies ([`TorrentHandle::set_placed`]); otherwise
+    /// they are someone else's, never read, written or adopted by the move.
+    pub adopting: Vec<bool>,
+}
+
+/// The files a move journal records as placed (empty when it is missing, unreadable, or written for another layout:
+/// other final paths). `digests`: the ones a journal of this layout may carry.
+fn journal_done(path: &Path, count: usize, digests: &[u64]) -> Vec<bool> {
+    let Ok(b) = fs::read(path) else { return Vec::new() };
+    let Some(&d) = digests.iter().find(|d| header_matches(&b, count, **d)) else { return Vec::new() };
+    Journal::decode(&b, count, d).map(|j| (0..count).map(|i| j.is_done(i)).collect()).unwrap_or_default()
+}
+
+fn look_staged_now(t: &TorrentShared, layout: &Layout, journal: &Path, partial: Option<&Path>) -> Result<StagedLook> {
+    let n = layout.file_count();
+    // A partial move's layout leaves the skipped files out as padding: its placement digest is the whole torrent's.
+    // (A partial journal written before journals carried it is not trusted: what it placed is rechecked once.)
+    let place = layout.placement_digest();
+    let full = journal_done(journal, n, &[place, layout.digest()]);
+    let part = partial.map(|p| journal_done(p, n, &[place])).unwrap_or_default();
+    let mut out = StagedLook { files: Vec::with_capacity(n), adopting: vec![false; n] };
+    let mut placed = vec![false; n];
+    #[allow(clippy::needless_range_loop)]
+    for i in 0..n {
+        if layout.file_is_padding(i) {
+            out.files.push(StagedFile::Staged);
+            continue;
+        }
+        let len = layout.file_len(i);
+        let size = |p: &Path| match fs::metadata(p) {
+            Ok(m) => Ok(Some(m.len())),
+            Err(e) if is_not_found(&e) => Ok(None),
+            Err(e) => Err(StorageError::from_io(i as u32, e)),
+        };
+        let staged = size(&t.resolve(layout, i as u32, Location::Staging).0)?;
+        let fin = size(&t.resolve(layout, i as u32, Location::Final).0)?;
+        let done = full.get(i).copied().unwrap_or(false) || part.get(i).copied().unwrap_or(false);
+        let f = match (staged, fin) {
+            // The move removes a placed file's staging copy (a recheck may have downloaded one again).
+            (_, Some(l)) if done && l == len => {
+                placed[i] = true;
+                StagedFile::Placed
+            }
+            (Some(l), _) if l == len => StagedFile::Staged,
+            (None, None) if len == 0 => StagedFile::Staged,
+            (None, None) => StagedFile::Missing,
+            (None, Some(_)) => {
+                placed[i] = true;
+                out.adopting[i] = true;
+                StagedFile::Unsure
+            }
+            (Some(_), _) => StagedFile::Unsure,
+        };
+        out.files.push(f);
+    }
+    t.set_placed_files(placed);
+    Ok(out)
+}
+
 impl TorrentHandle {
+    /// Where each file of a staged torrent is (a finished download whose move did not finish, or any staged torrent
+    /// that starts): in the incomplete folder, at its final place where a move journal (`journal`, and a partial
+    /// move's `partial`) says the move put it, or neither. Every file must have its full length to count; anything
+    /// else is [`StagedFile::Unsure`] and needs a recheck. Sets [`TorrentHandle::set_placed`] to the placed files and
+    /// the ones to adopt, so a recheck looks for each file where it is.
+    pub fn look_staged(&self, journal: PathBuf, partial: Option<PathBuf>) -> Result<Pending<StagedLook>> {
+        let t = self.shared().clone();
+        let layout = self.layout()?;
+        self.maint(move || look_staged_now(&t, &layout, &journal, partial.as_deref()))
+    }
+
     /// Moves every file from the staging tree to its final path (SPEC §7A.3) and then switches
     /// the torrent to [`Location::Final`].
     ///

@@ -263,11 +263,18 @@ pub async fn run(ctx: Arc<Ctx>, conn: Connected, candidates: Vec<FolderId>, on_u
         let _ = writer.send(&Message::Close(Close { reason: reason.into() })).await;
         return Ok(());
     }
+    // Its folders link and its index comes next: a fetch waits for that. Settling before the dial stops counting as
+    // connecting, so a fetch never sees a moment with neither (and gives up as no device that has it is connected).
+    ctx.settle();
     on_up();
+    let pause = *lock(&ctx.session_up_pause);
+    if !pause.is_zero() {
+        ctx.sessions_paused.fetch_add(1, Ordering::SeqCst);
+        tokio::time::sleep(pause).await;
+        ctx.sessions_paused.fetch_sub(1, Ordering::SeqCst);
+    }
     crate::inbound::session_up(&ctx, &peer);
     let _ = ctx.hub.send(HubMsg::PeerUp(device));
-    // Its folders link and its index comes next: a fetch waits for that.
-    ctx.settle();
     ctx.sessions.fetch_add(1, Ordering::SeqCst);
 
     let stall = WRITE_STALL;

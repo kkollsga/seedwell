@@ -163,6 +163,14 @@ mod tz_tests {
 }
 
 /// `1.4 GB`, `812 MB`, `3 KB`: decimal units, one decimal above 10 and none below.
+/// The line of a torrent waiting for one of its folders that cannot be reached (SPEC §5A), the same on every host: which
+/// folder (`what`: "save" or "incomplete"), and the way out. `anew`: the folder holds nothing of the torrent yet (the
+/// finished files move there), so creating it again is a way out too; else only its drive brings the files back.
+pub(crate) fn folder_away(what: &str, p: &std::path::Path, anew: bool) -> String {
+    let way = if anew { "connect its drive, or create the folder again" } else { "connect its drive" };
+    format!("the {what} folder {} is not available: {way}", p.display())
+}
+
 pub(crate) fn human_bytes(n: u64) -> String {
     const U: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
     let mut v = n as f64;

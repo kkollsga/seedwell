@@ -89,8 +89,10 @@ sealed class StartingWindow : Window
                 Draw();
                 ShowNow();
                 break;
+            // Torrents still wait, but the user put them away (Pause, the last block's or all of them): closed, not ticking.
             case StartingShow.Quiet:
                 tick.Stop();
+                if (!pinned) Hide();
                 break;
             default:
                 if (!pinned) Hide();
@@ -202,7 +204,7 @@ sealed class StartingWindow : Window
         line.Children.Add(text);
         clocks.Add((ring, text, countdown));
         s.Children.Add(line);
-        s.Children.Add(Choosing.HeldButtons(b.Actions, keep => Cancel(b.Id, keep), () => StartNow(b.Id)));
+        s.Children.Add(Choosing.HeldButtons(b.Actions, keep => Cancel(b.Id, keep), () => StartNow(b.Id), () => Pause(b.Id)));
         return s;
     }
 
@@ -214,8 +216,8 @@ sealed class StartingWindow : Window
         if (b.State is StartingBlockState.Choice choice && store.Page(b.Id) is ChooserPage chooser)
         {
             s.Children.Add(choice.Expanded
-                ? Choosing.Checklist(b.Id, chooser, store, 220, b.Actions, keep => Cancel(b.Id, keep), () => Confirm(b.Id))
-                : Choosing.HeldButtons(b.Actions, keep => Cancel(b.Id, keep), () => Confirm(b.Id)));
+                ? Choosing.Checklist("starting", b.Id, chooser, store, 220, b.Actions, keep => Cancel(b.Id, keep), () => Confirm(b.Id), () => Pause(b.Id))
+                : Choosing.HeldButtons(b.Actions, keep => Cancel(b.Id, keep), () => Confirm(b.Id), () => Pause(b.Id)));
         }
         else
         {
@@ -260,7 +262,7 @@ sealed class StartingWindow : Window
         g.Children.Add(open);
         if (b.Category is StartingCategory pill)
         {
-            var p = Choosing.CategoryMenu(pill.Title, pill.Help, pill.Choices, cat => ChangeCategory(b.Id, cat), pill: true);
+            var p = Choosing.CategoryMenu(pill.Title, pill.Help, pill.Choices, cat => ChangeCategory(b.Id, cat), pill: true, icon: pill.Icon);
             // The room of the × in the corner.
             p.Margin = new Thickness(6, 0, page.CloseHelp is null ? 0 : 14, 0);
             Grid.SetColumn(p, 2);
@@ -286,6 +288,19 @@ sealed class StartingWindow : Window
 
     // Each reaches the engine through the core's async calls, in order: it returns at once, and the notifier is drawn
     // again when the engine has answered.
+
+    /// <summary>
+    /// Pause (a block's, or the chooser window's): decide later. The torrent stays held and silent (a countdown stops),
+    /// its block is put away at once, and it waits in Downloads and the menu. The core answers on the UI thread within
+    /// 40 ms (<c>Starting.pause</c>).
+    /// </summary>
+    internal void Pause(string id)
+    {
+        AppLog.Write($"starting pause: {id[..Math.Min(8, id.Length)]}");
+        Starting.Pause(id);
+        Refresh();
+        app.Refreshed();
+    }
 
     void ChooseFiles(string id) => CoreCalls.InOrder("starting choose files", () => Starting.ChooseFiles(id), _ => Refresh());
 
@@ -349,6 +364,9 @@ sealed class StartingWindow : Window
     internal FrameworkElement RootElement => root;
     internal Task<string> QaWalk() => FocusKeeper.QaWalk(root, root.XamlRoot, Draw);
 
+    /// <summary>QA: a block is open on its files.</summary>
+    internal bool QaExpanded(string id) => page.Blocks.FirstOrDefault(b => b.Id == id) is StartingBlock { State: StartingBlockState.Choice { Expanded: true } };
+
     /// <summary>QA: the chevron in front of a block's title.</summary>
     internal void QaChevron(string id)
     {
@@ -356,13 +374,14 @@ sealed class StartingWindow : Window
         if (b.State is StartingBlockState.Choice) ToggleExpanded(id); else ChooseFiles(id);
     }
 
-    /// <summary>QA stand-ins for clicks: ok, cancel [keep], title, category &lt;name&gt;, all, none, open, toggle &lt;row&gt;, start-now.</summary>
+    /// <summary>QA stand-ins for clicks: ok, pause, cancel [keep], title, category &lt;name&gt;, all, none, open, toggle &lt;row&gt;, start-now.</summary>
     internal void QaAction(string verb, string id, string arg)
     {
         switch (verb)
         {
             case "ok": Confirm(id); break;
             case "start-now": StartNow(id); break;
+            case "pause": Pause(id); break;
             case "cancel": Cancel(id, arg == "keep"); break;
             case "title": Open(id); break;
             case "category":

@@ -2068,3 +2068,39 @@ fn under_read_only_an_unhashed_owners_version_is_asked_of_the_owner_alone() {
     pull(&mut c, &Maker::of(&a, None));
     assert_eq!(read_all(&c.disk.fs, "film.mkv").unwrap(), film);
 }
+
+/// The failure: a download that fails mid-file counted as placed. Its bytes left the bytes here and were also taken off
+/// the bytes needed in force ([`seedwell_sync::lazy::Streams::left_since`]), so the next try, reporting what its kept
+/// temp file holds, had them taken off twice: the time left fell to nothing with half the file to come. A failure that
+/// keeps the temp file, one whose temp file is gone and a stream that failed each leave the bytes left at the file less
+/// what its temp file holds now, never less; placed, the file is taken off once.
+#[test]
+fn a_download_that_fails_mid_file_is_never_taken_off_twice() {
+    use seedwell_sync::lazy::Streams;
+    use seedwell_sync_proto::model::Version;
+    const MIB: u64 = 1 << 20;
+    let (p, v, size) = ("film.bin", Version::default(), 8 * MIB);
+    let mut s = Streams::default();
+    let era = s.need_taken();
+    let left = |s: &Streams| size.saturating_sub(s.here_total() + s.left_since(era));
+    s.here(p, &v, 4 * MIB);
+    assert_eq!(left(&s), 4 * MIB);
+    // A device sent a wrong chunk: the temp file keeps its 4 MiB, which the next try reports again.
+    s.job_ended(p, JobEnd::Chunks(ChunksEnd::Failed("a wrong chunk".into())), 0);
+    assert_eq!(left(&s), size, "nothing counted until the next try says what is here");
+    s.here(p, &v, 4 * MIB);
+    assert_eq!(left(&s), 4 * MIB, "the kept bytes taken off once");
+    s.here(p, &v, 6 * MIB);
+    assert_eq!(left(&s), 2 * MIB);
+    // Its temp file gone: all of it comes again.
+    s.job_ended(p, JobEnd::Chunks(ChunksEnd::Gone), 0);
+    assert_eq!(left(&s), size);
+    // A stream that failed keeps nothing.
+    s.here(p, &v, MIB);
+    s.job_ended(p, JobEnd::Stream(StreamEnd::Failed("it changed on its maker".into())), 0);
+    assert_eq!(left(&s), size);
+    // Placed (no longer wanted, as a settling finds): taken off once, until newer bytes needed are shown.
+    s.here(p, &v, size);
+    s.keep_here(|_, _| false);
+    assert_eq!(left(&s), 0);
+}

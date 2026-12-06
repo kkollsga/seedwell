@@ -665,7 +665,10 @@ sealed class ProxyWindow
     internal void QaCopied(string text) => Copied(text);
     internal void QaClose() { dialog.Hide(); if (Open == this) Open = null; }
     internal void QaHover(bool on) => shield.Hover(on);
-    internal void QaOpenCountries() => ui.ShowCountries(country);
+    internal Flyout QaOpenCountries() => ui.ShowCountries(country);
+
+    /// <summary>QA: it is on screen (its Opened came).</summary>
+    internal bool QaShown => watching;
 
     /// <summary>The window as drawn; a password only as whether it holds one.</summary>
     /// <summary>QA: each control walked (<see cref="FocusKeeper.QaWalk"/>), each redraw the core's guide changing.</summary>
@@ -716,7 +719,7 @@ static class ProxySheet
             }
         }
         var host = new Microsoft.UI.Xaml.Controls.Primitives.Popup { XamlRoot = root, Child = sheet, IsOpen = true };
-        await Task.Delay(300);
+        await Quiet.Settle(sheet);
         await SnapshotRenderer.SaveImage(sheet, path, true);
         host.IsOpen = false;
         return File.Exists(path) ? "sheet saved" : "sheet not saved";

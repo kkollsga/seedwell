@@ -137,6 +137,15 @@ fn read_text(path: &Path) -> Result<String, ReadFail> {
     })
 }
 
+/// The lock of a document's file in this process, by its path: every [`DocStore`] of that file (the app's settings, the
+/// control server's, the engine's poller) takes the same one, so a read-change-save ([`DocStore::update`]) never has
+/// another save between its read and its save. Reads never take it.
+fn file_lock(path: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<std::collections::HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    let mut m = LOCKS.get_or_init(Default::default).lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    m.entry(path.to_path_buf()).or_default().clone()
+}
+
 /// Storage for one document in a data directory.
 #[derive(Clone, Debug)]
 pub struct DocStore<T> {
@@ -227,12 +236,19 @@ impl<T: Document> DocStore<T> {
     ///   then defaults; the reason is reported in [`Loaded::error`] and the broken file is left
     ///   alone for the user to fix.
     pub fn load(&self) -> Loaded<T> {
+        self.load_as(false)
+    }
+
+    /// [`Self::load`]; `held`: the caller holds the file's lock already ([`Self::update`]).
+    fn load_as(&self, held: bool) -> Loaded<T> {
         match self.try_read() {
             Ok((p, outdated)) => {
                 let mut error = None;
                 if outdated {
-                    // Migration: back up the old file (done by `save`) and write the new format.
-                    error = self.save(&p.value).err();
+                    // Migration: back up the old file (done by `save`) and write the new format. A plain read takes the
+                    // file's lock here (`save`), so this one read may wait behind a save in progress: once, the first
+                    // read after an upgrade; every later read finds the new format and never takes it.
+                    error = if held { self.write(&p.value) } else { self.save(&p.value) }.err();
                 }
                 Loaded { value: p.value, source: LoadSource::File, warnings: p.warnings, error }
             }
@@ -272,6 +288,45 @@ impl<T: Document> DocStore<T> {
     /// can never push a good backup out): as `<file>.bak` and as a timestamped copy in
     /// `backups/`, of which the newest [`BACKUPS_KEEP`] survive. Saving identical content is a no-op.
     pub fn save(&self, value: &T) -> Result<(), DocError> {
+        let lock = file_lock(&self.path);
+        let _one = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.write(value)
+    }
+
+    /// Reads the document ([`Self::load`]), lets `change` change it (`Ok(false)`: nothing changed, nothing is saved) and
+    /// saves it ([`Self::save`]), with no other save of the file in this process between the read and the save: two
+    /// changes at once each keep the other's (the app's Limit Speed toggle and a speed limit set through the control
+    /// server, say). A save that fails is `failed`'s error. The document as it is after.
+    pub fn update<E>(&self, change: impl FnOnce(&mut T) -> Result<bool, E>, failed: impl FnOnce(DocError) -> E) -> Result<T, E> {
+        let lock = file_lock(&self.path);
+        let _one = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut value = self.load_as(true).value;
+        if change(&mut value)? {
+            self.write(&value).map_err(failed)?;
+        }
+        Ok(value)
+    }
+
+    /// [`Self::update`], but only over a file read as it is ([`LoadSource::File`], nothing wrong with it): a file with a
+    /// bad value (whose load is what [`Document::salvage`] keeps of it), a broken or a missing one is left alone for
+    /// the user, and `Ok(None)` says so. For a save the user did not ask for (the engine's watch-folder stamps): written
+    /// over a salvaged file, the salvaged values would replace the user's for good.
+    pub fn update_if_clean<E>(&self, change: impl FnOnce(&mut T) -> Result<bool, E>, failed: impl FnOnce(DocError) -> E) -> Result<Option<T>, E> {
+        let lock = file_lock(&self.path);
+        let _one = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let loaded = self.load_as(true);
+        if loaded.source != LoadSource::File || loaded.error.is_some() {
+            return Ok(None);
+        }
+        let mut value = loaded.value;
+        if change(&mut value)? {
+            self.write(&value).map_err(failed)?;
+        }
+        Ok(Some(value))
+    }
+
+    /// [`Self::save`] with the file's lock held by the caller.
+    fn write(&self, value: &T) -> Result<(), DocError> {
         let text = value.render()?;
         let io_err = |e: io::Error| DocError::io(&self.path, &e);
         match fs::read(&self.path) {

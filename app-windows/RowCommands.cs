@@ -268,8 +268,8 @@ static class RowCommands
                         App.Current?.Refreshed();
                     });
                     break;
-                case RowCommand.PlayRow: if (App.Current is App pa) Player.Play(pa, first); break;
-                case RowCommand.Play p: if (App.Current is App pb) Player.Play(pb, first, p.FileIndex, p.PlayerId); break;
+                case RowCommand.PlayRow: if (App.Current is App pa) _ = Player.Play(pa, first); break;
+                case RowCommand.Play p: if (App.Current is App pb) _ = Player.Play(pb, first, p.FileIndex, p.PlayerId); break;
                 case RowCommand.StopSharing: InOrder(() => core.StopSharing(ids)); break;
                 case RowCommand.MoveToTop: InOrder(() => core.MoveToTop(first.Id)); break;
                 case RowCommand.Verify: InOrder(() => core.Verify(ids)); break;

@@ -241,6 +241,11 @@ pub struct Streams {
     pub(crate) here: HashMap<String, (Version, u64)>,
     /// Their sum.
     pub(crate) here_total: u64,
+    /// The bytes needed as last worked out ([`Self::need_taken`]) are of this generation.
+    pub(crate) need_gen: u64,
+    /// Bytes that stopped counting as here (placed, or no longer wanted), by the generation of the bytes needed then:
+    /// those of the generation the folder shows still count, as its bytes needed still count them ([`Self::left_since`]).
+    pub(crate) left: BTreeMap<u64, u64>,
     /// A version found no longer wanted while its job still runs ([`Self::keep_here`]): what the job says of it is not
     /// counted, until the path's job ends.
     pub(crate) unwanted: HashMap<String, Version>,
@@ -248,9 +253,6 @@ pub struct Streams {
     /// looked at since ([`Self::ready`]; a placing round takes each off as it takes its step, a full round all of them
     /// once it has read every need).
     pub(crate) ended: BTreeSet<String>,
-    /// Builds whose local part is done so far ([`Report::prepared`]): a batch getting through its files' local parts
-    /// (a virus scanner reading each, seconds for hundreds) gets further before it asks any device.
-    pub(crate) local_steps: u64,
 }
 
 /// A finished download a round took out of the jobs' state to place ([`Streams::taken`]).
@@ -298,9 +300,6 @@ pub trait Report {
     fn whole(&self, path: &str);
     /// The temp file of `path` holds `bytes` of `version` now ([`Streams::here`]).
     fn here(&self, path: &str, version: &Version, bytes: u64);
-    /// The local part of the build of `path` is done (its temp file checked or cloned, its chunks found here looked
-    /// for: [`Streams::local_steps`]), whatever it found.
-    fn prepared(&self, _path: &str) {}
 }
 
 /// A run nobody follows.
@@ -315,9 +314,6 @@ impl Report for std::sync::Mutex<Streams> {
     }
     fn here(&self, path: &str, version: &Version, bytes: u64) {
         lock(self).here(path, version, bytes);
-    }
-    fn prepared(&self, _path: &str) {
-        lock(self).local_steps += 1;
     }
 }
 
@@ -650,7 +646,6 @@ pub fn build_chunks_many(
                 Ok(Some((missing, inode))) if b.job.holders.is_empty() => (b.inode, b.remaining) = (inode, missing),
                 Ok(Some((missing, inode))) => (b.inode, b.left, b.missing) = (inode, missing.len(), missing),
             }
-            report.prepared(&b.job.path);
             if b.end.is_none() {
                 // What the local part found, of all of it.
                 let to_come: u64 = b.missing.iter().chain(&b.remaining).map(|(_, c)| u64::from(c.len)).sum();
@@ -670,7 +665,9 @@ pub fn build_chunks_many(
     let mut next = 0;
     while next < asks.len() {
         let stopped = stop();
-        // The next window: at least one chunk, at most `window` bytes; the chunks of a file that failed are not asked.
+        // The next window: at least one chunk, at most `window` bytes (as many as the link to the next chunk's holders
+        // carries in a few seconds); the chunks of a file that failed are not asked.
+        let size = source.window(&builds[asks[next].0].job.holders, window);
         let mut win: Vec<(usize, usize)> = Vec::new();
         let mut bytes = 0u64;
         while next < asks.len() {
@@ -691,7 +688,7 @@ pub fn build_chunks_many(
                 continue;
             }
             let len = u64::from(b.missing[k].1.len);
-            if !win.is_empty() && bytes + len > window {
+            if !win.is_empty() && bytes + len > size {
                 break;
             }
             bytes += len;
@@ -944,22 +941,44 @@ impl Streams {
         self.here_total = self.here_total.saturating_sub(before) + bytes;
     }
 
-    /// Builds whose local part is done so far: one more each time a build of a batch got through it.
-    pub fn local_steps(&self) -> u64 {
-        self.local_steps
-    }
-
     /// How much of `path`'s download is in its temp file now, as its job last said ([`Self::here`]): what a running
     /// batch has of each file, which grows while its bytes come.
     pub fn here_of(&self, path: &str) -> u64 {
         self.here.get(path).map_or(0, |(_, b)| *b)
     }
 
-    /// Nothing of `path` counts as here any more.
-    fn forget_here(&mut self, path: &str) {
+    /// Nothing of `path` counts as here any more. `left`: because its version is not needed any more (placed, or
+    /// another wanted there), which the bytes needed in force still count ([`Self::left_since`]); else its bytes are
+    /// to come again (a download that failed, or whose temp file is gone), and nothing counts them.
+    fn forget_here(&mut self, path: &str, left: bool) {
         if let Some((_, b)) = self.here.remove(path) {
             self.here_total = self.here_total.saturating_sub(b);
+            if left && b > 0 {
+                *self.left.entry(self.need_gen).or_default() += b;
+            }
         }
+    }
+
+    /// The bytes needed were worked out just now, from the same records as the bytes here (the caller holds the
+    /// folder's core): their generation, to show them with ([`Self::left_since`], [`Self::need_shown`]). What stops
+    /// counting as here from now on is of this generation.
+    pub fn need_taken(&mut self) -> u64 {
+        self.need_gen += 1;
+        self.need_gen
+    }
+
+    /// The bytes that stopped counting as here since the bytes needed of generation `era` were worked out: placed or
+    /// no longer wanted, so left out of [`Self::here_total`], while bytes needed that old still count them. The time
+    /// left is those bytes needed less [`Self::here_total`] less these: a file placed between a round's commit and the
+    /// folder showing the bytes needed it left never counts as all still to come.
+    pub fn left_since(&self, era: u64) -> u64 {
+        self.left.range(era..).map(|(_, b)| b).sum()
+    }
+
+    /// The bytes needed of generation `era` are shown now: what left before them is in them. Kept a few generations
+    /// longer, for a look that read the bytes needed just before they were shown and this right after.
+    pub fn need_shown(&mut self, era: u64) {
+        self.left = self.left.split_off(&era.saturating_sub(4));
     }
 
     /// The bytes of the wanted versions' downloads here already, not placed yet ([`Self::here`]): a folder's time left
@@ -976,7 +995,7 @@ impl Streams {
     pub fn keep_here(&mut self, wanted: impl Fn(&str, &Version) -> bool) {
         let gone: Vec<(String, Version)> = self.here.iter().filter(|(p, (v, _))| !wanted(p, v)).map(|(p, (v, _))| (p.clone(), v.clone())).collect();
         for (p, v) in gone {
-            self.forget_here(&p);
+            self.forget_here(&p, true);
             if self.running.contains_key(&p) {
                 self.unwanted.insert(p, v);
             }
@@ -1001,7 +1020,7 @@ impl Streams {
                 None => {}
             }
             if self.here.get(&p).is_some_and(|(v, _)| !wanted(&p, v)) {
-                self.forget_here(&p);
+                self.forget_here(&p, true);
             }
         }
     }
@@ -1037,7 +1056,7 @@ impl Streams {
         let kept = matches!(&end, JobEnd::Stream(StreamEnd::Done(_) | StreamEnd::Waiting(Some(_))) | JobEnd::Chunks(ChunksEnd::Fetched(_)))
             && self.here.get(path).is_some_and(|(_, b)| *b > 0);
         if !kept {
-            self.forget_here(path);
+            self.forget_here(path, false);
         }
         self.unwanted.remove(path);
         // Anything but a stream cut off or a build still missing chunks (those wait for the pull's own retry).

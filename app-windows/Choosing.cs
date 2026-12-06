@@ -18,8 +18,11 @@ static class Choosing
 {
     static Brush Res(string key) => Theme.Res(key);
 
-    // The checklist that had the keyboard when the core changed it (it is drawn again).
-    static string? refocus;
+    /// <summary>Every row of a chooser's list is this tall (the lazy list counts on fixed-height rows).</summary>
+    internal const double RowHeight = 30;
+
+    /// <summary>How far each step of a row's indent moves it (the core caps the steps).</summary>
+    const double IndentStep = 16;
 
     /// <summary>Whether Shift is down (QA can force it: no key is held in a QA run).</summary>
     internal static bool ShiftDown => QaShift ?? Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(Windows.System.VirtualKey.Shift)
@@ -51,8 +54,12 @@ static class Choosing
         if (shiftCaptions.Count == 0) shiftTimer?.Stop();
     }
 
-    /// <summary>Start and Cancel, right-aligned, in the Windows order (the primary first: the user's decision); Start the accent button.</summary>
-    internal static FrameworkElement HeldButtons(HeldActions a, Action<bool> cancel, Action start)
+    /// <summary>
+    /// Start and Cancel, right-aligned, in the Windows order (the primary first: the user's decision); Start the accent
+    /// button. Pause (decide later), when the core gives it and <paramref name="pause"/> is there, at the leading edge of
+    /// the same line, with no key.
+    /// </summary>
+    internal static FrameworkElement HeldButtons(HeldActions a, Action<bool> cancel, Action start, Action? pause = null)
     {
         var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, HorizontalAlignment = HorizontalAlignment.Right };
         var cancelButton = new Button { Content = a.Cancel.Title, IsEnabled = a.Cancel.Enabled, MinWidth = 80 };
@@ -91,7 +98,17 @@ static class Choosing
             row.Children.Add(startButton);
         }
         row.Children.Add(cancelColumn);
-        return row;
+        if (a.Pause is not HeldAction p || pause is null) return row;
+        var line = new Grid { ColumnSpacing = 8 };
+        line.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        line.ColumnDefinitions.Add(new ColumnDefinition());
+        var pauseButton = new Button { Content = p.Title, IsEnabled = p.Enabled, MinWidth = 80, VerticalAlignment = VerticalAlignment.Top };
+        ToolTipService.SetToolTip(pauseButton, p.Help);
+        pauseButton.Click += (_, _) => pause();
+        line.Children.Add(pauseButton);
+        Grid.SetColumn(row, 1);
+        line.Children.Add(row);
+        return line;
     }
 
     /// <summary>A tri-state box drawn from the core's check; a click asks the core (the box itself never decides).</summary>
@@ -115,13 +132,18 @@ static class Choosing
 
     /// <summary>
     /// A chooser's checklist: the notifier's open block (with <paramref name="buttons"/>) and the list under a held row
-    /// (without: they sit on the row). It scrolls past <paramref name="maxHeight"/>; Space, Up and Down move the core's
-    /// cursor while it has the keyboard.
+    /// (without: they sit on the row), drawn on <paramref name="surface"/> (each keeps its own filter field). The filter
+    /// when the core gives one, Select all / none and the selected size, the lazy list of rows (scrolling past
+    /// <paramref name="maxHeight"/>), the space note, then Pause, Cancel and Start.
     /// </summary>
-    internal static FrameworkElement Checklist(string id, ChooserPage page, ChoiceStore store, double maxHeight,
-        HeldActions? buttons = null, Action<bool>? cancel = null, Action? start = null, FileListButton? showAll = null, Action? toggleShowAll = null)
+    internal static FrameworkElement Checklist(string surface, string id, ChooserPage page, ChoiceStore store, double maxHeight,
+        HeldActions? buttons = null, Action<bool>? cancel = null, Action? start = null, Action? pause = null, FileListButton? showAll = null, Action? toggleShowAll = null)
     {
         var s = new StackPanel { Spacing = 8 };
+        if (page.Filter is FileFilterField filter)
+        {
+            s.Children.Add(ChooserList.Filter(surface, id, filter, store));
+        }
         var top = new Grid { ColumnSpacing = 10 };
         top.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         top.ColumnDefinitions.Add(new ColumnDefinition());
@@ -152,61 +174,40 @@ static class Choosing
         Grid.SetColumn(selected, 3);
         top.Children.Add(selected);
         s.Children.Add(top);
-
-        var rows = new StackPanel();
-        // The list owns Space, Up and Down while it has the keyboard; the cursor row is lit then.
-        var list = new ContentControl { IsTabStop = true, UseSystemFocusVisuals = false, HorizontalContentAlignment = HorizontalAlignment.Stretch };
-        bool focused = false;
-        void Fill()
-        {
-            rows.Children.Clear();
-            foreach (var r in page.Rows) rows.Children.Add(Row(id, r, store, focused, () => refocus = id));
-        }
-        Fill();
-        list.GotFocus += (_, _) => { focused = true; Fill(); };
-        list.LostFocus += (_, _) => { focused = false; Fill(); };
-        // A key or a click redraws the list (the core changed it): the new one takes the keyboard back.
-        if (refocus == id)
-        {
-            refocus = null;
-            list.Loaded += (_, _) => list.Focus(FocusState.Programmatic);
-        }
-        list.KeyDown += (_, e) =>
-        {
-            if (e.Key is Windows.System.VirtualKey.Space or Windows.System.VirtualKey.Down or Windows.System.VirtualKey.Up) refocus = id;
-            switch (e.Key)
-            {
-                case Windows.System.VirtualKey.Space: store.Edit(id, c => c.ToggleCursor()); e.Handled = true; break;
-                case Windows.System.VirtualKey.Down: store.Edit(id, c => c.MoveCursor(1)); e.Handled = true; break;
-                case Windows.System.VirtualKey.Up: store.Edit(id, c => c.MoveCursor(-1)); e.Handled = true; break;
-            }
-        };
-        list.Content = new ScrollViewer { Content = rows, MaxHeight = maxHeight, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
-        s.Children.Add(new Border { Child = list, CornerRadius = new CornerRadius(Theme.CodeRadius), Background = Theme.Faint(0.05) });
+        s.Children.Add(new Border { Child = ChooserList.Rows(surface, id, page, store, maxHeight, dividers: false), CornerRadius = new CornerRadius(Theme.CodeRadius), Background = Theme.Faint(0.05) });
         if (page.NotEnoughSpace)
         {
             s.Children.Add(new TextBlock { Text = page.SpaceNote, FontSize = Theme.Secondary, Foreground = Res("SystemFillColorCautionBrush"), TextWrapping = TextWrapping.Wrap });
         }
         if (buttons is HeldActions b && cancel is not null && start is not null)
         {
-            s.Children.Add(HeldButtons(b, cancel, start));
+            s.Children.Add(HeldButtons(b, cancel, start, pause));
         }
         return s;
     }
 
-    /// <summary>A row: a group's fold chevron, the box, the title (a click ticks it), its badge and its size.</summary>
-    internal static FrameworkElement Row(string id, ChooserRow item, ChoiceStore store, bool listFocused, Action focusList)
+    /// <summary>
+    /// A row at its place in the torrent's folders (indented by the core's steps): a folder's fold chevron (every level
+    /// folds), the box, the title (a click ticks it; the core's short title when the whole one does not fit), its
+    /// detail, badge and size. <paramref name="divider"/>: a thin line above it (a top-level group after the first).
+    /// </summary>
+    internal static FrameworkElement Row(string id, ChooserRow item, ChoiceStore store, bool listFocused, Action focusList, bool divider = false)
     {
-        var g = new Grid { Height = 30, ColumnSpacing = 4, Padding = new Thickness(item.Level == 0 ? 4 : 20, 0, 10, 0) };
+        var g = new Grid { Height = RowHeight, ColumnSpacing = 4, Padding = new Thickness(4 + item.Indent * IndentStep, 0, 10, 0), Tag = item.Title };
+        if (divider)
+        {
+            g.BorderBrush = Res("DividerStrokeColorDefaultBrush");
+            g.BorderThickness = new Thickness(0, 1, 0, 0);
+        }
         g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(22) });
         g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(26) });
         g.ColumnDefinitions.Add(new ColumnDefinition());
         g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        if (item.Level == 0 && item.Foldable)
+        if (item.Foldable)
         {
             var fold = new Button
             {
-                Content = new FontIcon { Glyph = item.Open ? "" : "", FontSize = 9 },
+                Content = new FontIcon { Glyph = item.Open ? "\uE70D" : "\uE76C", FontSize = 9 },
                 Padding = new Thickness(3),
                 MinWidth = 0,
                 MinHeight = 0,
@@ -223,7 +224,18 @@ static class Choosing
         Grid.SetColumn(box, 1);
         g.Children.Add(box);
         var title = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, VerticalAlignment = VerticalAlignment.Center, Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent) };
-        title.Children.Add(new TextBlock { Text = item.Title, FontSize = Theme.Secondary, TextTrimming = TextTrimming.CharacterEllipsis, Foreground = Res(item.Dimmed ? "TextFillColorSecondaryBrush" : "TextFillColorPrimaryBrush"), VerticalAlignment = VerticalAlignment.Center });
+        var name = new TextBlock { Text = item.Title, FontSize = Theme.Secondary, TextTrimming = TextTrimming.CharacterEllipsis, Foreground = Res(item.Dimmed ? "TextFillColorSecondaryBrush" : "TextFillColorPrimaryBrush"), VerticalAlignment = VerticalAlignment.Center };
+        if (item.ShortTitle.Length > 0)
+        {
+            // Cut: the part that tells it from the rows beside it instead, the whole title in its tooltip.
+            name.IsTextTrimmedChanged += (_, _) =>
+            {
+                if (!name.IsTextTrimmed || name.Text == item.ShortTitle) return;
+                name.Text = item.ShortTitle;
+                ToolTipService.SetToolTip(name, item.Title);
+            };
+        }
+        title.Children.Add(name);
         if (item.Detail.Length > 0)
         {
             title.Children.Add(new TextBlock { Text = item.Detail, FontSize = Theme.Caption, Foreground = Res("TextFillColorTertiaryBrush"), VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis });
@@ -245,8 +257,11 @@ static class Choosing
         return g;
     }
 
-    /// <summary>A category pill: the category's label as a quiet capsule whose menu re-plans the torrent (the current one checked).</summary>
-    internal static FrameworkElement CategoryMenu(string title, string help, IEnumerable<CategoryChoice> choices, Action<Category> choose, bool pill)
+    /// <summary>
+    /// A category pill: the category's label as a quiet capsule whose menu re-plans the torrent (the current one checked);
+    /// a content group's <paramref name="icon"/> before it when the torrent is in one.
+    /// </summary>
+    internal static FrameworkElement CategoryMenu(string title, string help, IEnumerable<CategoryChoice> choices, Action<Category> choose, bool pill, string? icon = null)
     {
         var menu = new MenuFlyout();
         foreach (var c in choices)
@@ -259,7 +274,18 @@ static class Choosing
         var b = new Button { Flyout = menu };
         if (pill)
         {
-            b.Content = new TextBlock { Text = title, FontSize = Theme.Caption, FontWeight = FontWeights.Medium, Foreground = Res("TextFillColorSecondaryBrush") };
+            var label = new TextBlock { Text = title, FontSize = Theme.Caption, FontWeight = FontWeights.Medium, Foreground = Res("TextFillColorSecondaryBrush") };
+            if (icon is null)
+            {
+                b.Content = label;
+            }
+            else
+            {
+                var line = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4 };
+                line.Children.Add(new FontIcon { Glyph = ContentIcons.Glyph(icon), FontSize = 10, Foreground = Res("TextFillColorSecondaryBrush") });
+                line.Children.Add(label);
+                b.Content = line;
+            }
             b.Padding = new Thickness(8, 2, 8, 3);
             b.MinWidth = 0;
             b.MinHeight = 0;

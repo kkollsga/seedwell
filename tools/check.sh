@@ -120,18 +120,29 @@ fi
 # Build artifacts pile up (every feature set, lock file and toolchain leaves its own): once a day, remove the
 # ones no build has touched for 3 days, and the incremental caches likewise (cargo sweep leaves those). A huge
 # target/debug/deps is not only disk: with 860 000 files there, a test binary started from it waited 21 s for
-# FSEvents to accept a stream, and the file watcher tests timed out.
-stamp=target/.check-swept
+# FSEvents to accept a stream, and the file watcher tests timed out. The build folder is CARGO_TARGET_DIR when set
+# (a worktree sharing the main checkout's), else target/.
+tdir="${CARGO_TARGET_DIR:-target}"
+stamp=$tdir/.check-swept
 if [ -z "$(find "$stamp" -mtime -1 2>/dev/null)" ]; then
   if command -v cargo-sweep >/dev/null; then
     cargo sweep --time 3 . >/dev/null
-    find target/*/incremental -mindepth 1 -maxdepth 1 -mtime +3 -exec rm -rf {} + 2>/dev/null || true
+    find "$tdir"/*/incremental -mindepth 1 -maxdepth 1 -mtime +3 -exec rm -rf {} + 2>/dev/null || true
     # The tests' own temp root (CARGO_TARGET_TMPDIR): what a killed or panicked run left there (AGENTS.md, temp folders).
-    find target/tmp -mindepth 1 -maxdepth 1 -mtime +0 -exec rm -rf {} + 2>/dev/null || true
-    mkdir -p target && touch "$stamp"
+    find "$tdir"/tmp -mindepth 1 -maxdepth 1 -mtime +0 -exec rm -rf {} + 2>/dev/null || true
+    mkdir -p "$tdir" && touch "$stamp"
   else
     echo "check: install cargo-sweep (cargo install cargo-sweep) so old build artifacts are removed as you go"
   fi
+fi
+# A day of mutation and branch builds can fill target/debug/deps with no file older than a day, which the sweep above
+# leaves (386 000 files on 2026-12-05: FSEvents took over 30 s to start and a watcher test timed out). Say so at the
+# start, with the remedy, rather than let the watcher tests fail later. A build folder without debug/deps yet counts 0:
+# under pipefail a failed ls ended the whole check with status 1 and no message (2026-12-06).
+deps=$( (ls -f "$tdir/debug/deps" 2>/dev/null || true) | wc -l | tr -d ' ')
+if [ "${deps:-0}" -gt 200000 ]; then
+  echo "check: $tdir/debug/deps holds $deps files, and file watcher tests slow down past about 200 000." \
+    "Free it first: tools/sysguard/heavy.sh cargo sweep --maxsize 40GB . (and delete $tdir/debug/incremental)" >&2
 fi
 # FFI names the Windows app's C# bindings cannot compile (Swift does not mind, so only Windows CI would find them).
 if [[ " $affected " == *" seedwell-ffi "* ]]; then

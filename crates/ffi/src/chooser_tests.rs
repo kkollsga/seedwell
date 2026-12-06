@@ -678,8 +678,9 @@ fn archive(n: u32) -> ChoiceInfo {
 /// and a window of 40 rows answer within the 50 ms a keystroke or a scroll may take (with room for a debug build at
 /// low priority), and so do a fold, a tick on a folder and clearing the filter. Fails when a look builds every row
 /// again (the old view did, on each tick of the notifier) or a filter keystroke that narrows the last one searches
-/// every path. That keystroke is checked by the paths it looks in, not by a clock: it still lays out the tree, and
-/// under a full check's load it took 363 ms once although it looked only among the last matches.
+/// every path. The filter keystrokes are checked by the paths they look in, counted as they look, not by a clock: the
+/// first reads every path once, and a narrowing one also counts and lays out the tree, which under a full check's load
+/// took 363 ms once although it looked only among the last matches.
 #[test]
 fn a_look_at_200000_files_costs_the_rows_asked_for() {
     const BOUND: Duration = Duration::from_millis(250);
@@ -699,7 +700,8 @@ fn a_look_at_200000_files_costs_the_rows_asked_for() {
     let folder = c.rows(1, 1)[0].clone(); // box-0000, under scans/
     timed("a folder of 100 files ticked", &|| c.toggle(folder.id.clone()));
     assert_eq!(c.page(false, 0, 0).checked_count, 199_900);
-    c.set_filter("page-1".into()); // the first keystroke reads every path once
+    c.set_filter("page-1".into());
+    assert_eq!(c.lock().filter.searched, 200_000, "the first keystroke reads every path once");
     let first = c.lock().filter.matched.len();
     assert!(first < 100_000, "{first} paths hold page-1");
     c.set_filter("page-12".into());
@@ -709,6 +711,32 @@ fn a_look_at_200000_files_costs_the_rows_asked_for() {
     assert!(v.row_count > 1000, "{}", v.row_count);
     timed("the filter cleared", &|| c.set_filter(String::new()));
     assert_eq!(c.page(false, 0, 0).row_count, 2002, "the folds as they were");
+}
+
+/// The failure: a tick worked out every file's and folder's numbers again (the tree from scratch, and every item's
+/// count), so a tick of a folder of 100 files in a torrent of 200 000 cost the whole torrent: under a full check's load
+/// a debug build took 258 ms for one, past the bound above. A tick costs its files and the folders above them: 2 000
+/// ticks of such a folder take well under the bound (2 000 passes over the whole tree take a minute), and the counts
+/// come out as one pass over the tree makes them.
+#[test]
+fn ticks_cost_their_files_not_the_torrent() {
+    let c = chooser(&archive(200_000));
+    let scans = id(&c, "scans");
+    c.toggle_folded(scans);
+    let folder = c.rows(1, 1)[0].clone(); // box-0000, under scans/
+    let t = Instant::now();
+    for _ in 0..2_000 {
+        c.toggle(folder.id.clone());
+    }
+    let took = t.elapsed();
+    assert_eq!(c.page(false, 0, 0).checked_count, 200_000, "an even number of ticks leaves it as it was");
+    c.toggle(folder.id.clone());
+    assert_eq!(c.page(false, 0, 0).checked_count, 199_900);
+    let counted = c.lock().item_on.clone();
+    c.lock().recount();
+    assert_eq!(c.lock().item_on, counted, "the items' counts as a pass over the tree makes them");
+    // (A debug build does this in well under a second; under load a few. A pass over the tree each: a minute.)
+    assert!(took < Duration::from_secs(20), "{took:?} for 2 000 ticks");
 }
 
 /// An episode with its subtitles is one item of two files: its video says the item's quality (not the subtitles), and
@@ -860,7 +888,9 @@ fn sibling_names_keep_the_part_that_tells_them_apart() {
 
 /// A category change rebuilds a 200 000-file chooser (its filter read again, the old tree freed) without holding the
 /// chooser: the host's looks meanwhile answer at once. Fails when the rebuild runs under the chooser's lock and a look
-/// waits for it.
+/// waits for it: that look waits about as long as the rebuild. Measured against the rebuild's own time, which a loaded
+/// machine stretches as much: a full check once made an ordinary look take 195 ms (the test 18 times its time alone),
+/// past a fixed 100 ms bound.
 #[test]
 fn a_category_change_never_holds_up_a_look() {
     let (store, fake) = choices();
@@ -870,6 +900,7 @@ fn a_category_change_never_holds_up_a_look() {
     let c = shared(&store, "big");
     c.set_filter("page-1".into());
     let other = store.clone();
+    let began = Instant::now();
     let change = std::thread::spawn(move || other.change_category("big".into(), Category::Software));
     let mut worst = Duration::ZERO;
     while !change.is_finished() {
@@ -879,7 +910,8 @@ fn a_category_change_never_holds_up_a_look() {
         std::thread::sleep(Duration::from_millis(2));
     }
     change.join().unwrap();
+    let rebuild = began.elapsed();
     assert_eq!(c.category(), Category::Software);
     assert!(c.page(false, 0, 0).filter.is_some_and(|f| f.text == "page-1"), "the filter stays");
-    assert!(worst < Duration::from_millis(100), "a look waited {worst:?}");
+    assert!(worst < rebuild / 4, "a look waited {worst:?} of a rebuild of {rebuild:?}");
 }

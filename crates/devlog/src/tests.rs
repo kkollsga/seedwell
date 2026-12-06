@@ -1,5 +1,5 @@
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use super::*;
 use crate::read::{Follower, Query, tail};
@@ -170,23 +170,39 @@ impl LineSink for Stalled {
     fn clear(&mut self) {}
 }
 
+/// A writer that stalls never holds up `log()`: lines past the queue's 16 are dropped and counted. The failure: `log()`
+/// waits for room in the queue, for good (the sender never finishes: the writer is stalled until it has) or for a
+/// while on each line (a bounded wait: the typical `log()` takes that long). Each call is timed and the typical one,
+/// the median, must stay under 5 ms; a thread that a busy machine delays now and then does not move it. A total for
+/// all lines would not do: formatting and masking 20 000 lines in a debug build took 9.9 s under a full check's load,
+/// and a total loose enough for that lets a wait of 30 ms per line through.
 #[test]
 fn a_stalled_writer_never_blocks_the_sender_and_drops_are_counted() {
     let gate = Arc::new(Mutex::new(()));
     let count = Arc::new(Mutex::new(0u64));
     let held = gate.lock().unwrap(); // the writer stalls on its first line
-    let log = DevLog::with_sink(Box::new(Stalled(gate.clone(), count.clone())), Limits { max_bytes: 1 << 20, keep: 3, queue: 16 });
+    let log = Arc::new(DevLog::with_sink(Box::new(Stalled(gate.clone(), count.clone())), Limits { max_bytes: 1 << 20, keep: 3, queue: 16 }));
     log.set_enabled(true);
-    let t0 = Instant::now();
-    for i in 0..20_000 {
-        log.log(&entry(i));
-    }
-    assert!(t0.elapsed() < Duration::from_secs(5), "log() must not wait for the writer: {:?}", t0.elapsed());
-    assert!(log.dropped() >= 19_000, "dropped {}", log.dropped());
+    let (done_tx, done) = std::sync::mpsc::channel();
+    let sender = log.clone();
+    std::thread::spawn(move || {
+        let mut took: Vec<Duration> = (0..2_000)
+            .map(|i| {
+                let t = std::time::Instant::now();
+                sender.log(&entry(i));
+                t.elapsed()
+            })
+            .collect();
+        took.sort_unstable();
+        let _ = done_tx.send(took[took.len() / 2]);
+    });
+    let typical = done.recv_timeout(Duration::from_secs(60)).expect("log() waited for the stalled writer");
+    assert!(typical < Duration::from_millis(5), "log() waits for the stalled writer: {typical:?} a line");
+    assert!(log.dropped() >= 1_900, "dropped {}", log.dropped());
     drop(held);
     assert!(log.flush_wait(5000));
     assert!(*count.lock().unwrap() <= 20, "only the queue's worth was written");
-    assert_eq!(log.dropped() + log.written(), 20_000);
+    assert_eq!(log.dropped() + log.written(), 2_000);
 }
 
 #[test]

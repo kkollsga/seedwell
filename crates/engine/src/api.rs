@@ -1900,6 +1900,9 @@ pub struct Diagnostics {
     pub mse_fallbacks: u64,
     /// Torrent actors started since the engine began (start-up brings them up a few at a time).
     pub actors_spawned: u64,
+    /// Retries of torrents waiting for their files or for room that have come due (each looks, and starts the
+    /// torrent again, waits one step longer, or forgets the trouble).
+    pub retries_run: u64,
     /// Torrents still waiting for their turn to be brought up after start-up.
     pub boot_waiting: u64,
     /// The most torrents that hashed their files at the same time (never above `verify_slots`).

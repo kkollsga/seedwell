@@ -21,9 +21,17 @@ sealed class LibraryList
     readonly Action refresh;
     readonly StackPanel panel = new() { Padding = new Thickness(16, 0, 16, 16) };
     readonly Dictionary<string, (Border Element, ulong Revision)> rows = [];
+    // Rows whose content is not drawn yet: far from the view, each an empty Border of a row's height. A row's content
+    // is drawn when it comes within a screen of the view, and stays. Making every row of a long list at once held the
+    // UI thread: Sharing's 163 rows took 200 ms to make and 250 ms more to lay out, for the ten on screen.
+    readonly HashSet<string> waiting = [];
+    // The height an undrawn row holds: the last drawn row's (its content's), so the scroll bar is about right.
+    double rowHeight = 64;
     // Under each row, its open file list (empty while closed); the row's group and model, to draw its triangle again.
     readonly Dictionary<string, ContentControl> fileSlots = [];
     readonly Dictionary<string, (ListGroup Group, ListRow Row)> drawnRows = [];
+    // The rows drawn open (their triangle down): with those open now, the only ones a change of every list can change.
+    readonly HashSet<string> drawnOpen = [];
     readonly FileTree files;
 
     public UIElement Root { get; }
@@ -42,17 +50,26 @@ sealed class LibraryList
     public FrameworkElement? RowElement(string id) => rows.TryGetValue(id, out var drawn) ? drawn.Element : null;
 
     /// <summary>A file list changed (or opened, or closed): its slot under the row, and the row's triangle.</summary>
+    /// <remarks>
+    /// Every list (<paramref name="id"/> null: a page or tab change closing them all, the window hiding or showing, Show All):
+    /// only the rows drawn open or open now. A closed row stays as it is drawn: making every row anew held the UI thread
+    /// 280 ms for a list of a few dozen rows, on each change of place (the render's stutter on Windows CI, 0.1.25).
+    /// </remarks>
     public void FilesChanged(string? id)
     {
-        foreach (var rowId in id is null ? fileSlots.Keys.ToArray() : [id])
+        foreach (var rowId in id is null ? fileSlots.Keys.Where(k => drawnOpen.Contains(k) || app.Files.IsExpanded(k) || app.HeldOpen.Contains(k)).ToArray() : [id])
         {
-            FillSlot(rowId);
-            if (rows.TryGetValue(rowId, out var drawn) && drawnRows.TryGetValue(rowId, out var d))
+            Refill(rowId);
+            if (rows.TryGetValue(rowId, out var drawn) && drawnRows.TryGetValue(rowId, out var d) && !waiting.Contains(rowId))
             {
-                drawn.Element.Child = RowContent(d.Group, d.Row);
+                FocusKeeper.Redraw(drawn.Element, drawn.Element.XamlRoot, () => drawn.Element.Child = RowContent(d.Group, d.Row));
+                FilesRedrew++;
             }
         }
     }
+
+    /// <summary>QA: rows drawn again so far because file lists changed, by every list.</summary>
+    internal static int FilesRedrew { get; private set; }
 
     /// <summary>A chooser changed: the held rows' checklists and their triangles again.</summary>
     public void ChoicesChanged()
@@ -60,9 +77,18 @@ sealed class LibraryList
         foreach (var (id, d) in drawnRows.ToArray())
         {
             if (d.Row.Disclosure != RowDisclosure.Choice) continue;
-            FillSlot(id);
-            if (rows.TryGetValue(id, out var drawn)) drawn.Element.Child = RowContent(d.Group, d.Row);
+            Refill(id);
+            if (rows.TryGetValue(id, out var drawn) && !waiting.Contains(id)) FocusKeeper.Redraw(drawn.Element, drawn.Element.XamlRoot, () => drawn.Element.Child = RowContent(d.Group, d.Row));
         }
+    }
+
+    /// <summary>
+    /// A row's slot drawn again with the keyboard where it was: the held checklist's filter field is taken out and put
+    /// back on each redraw (one keystroke each), and lost the keyboard after the first character without this.
+    /// </summary>
+    void Refill(string id)
+    {
+        if (fileSlots.TryGetValue(id, out var slot)) FocusKeeper.Redraw(slot, slot.XamlRoot, () => FillSlot(id));
     }
 
     void FillSlot(string id)
@@ -75,7 +101,7 @@ sealed class LibraryList
                 ? new Border
                 {
                     Padding = new Thickness(52, 2, 10, 10),
-                    Child = Choosing.Checklist(id, page, app.Choices, app.Files.ShowAll ? double.PositiveInfinity : 280,
+                    Child = Choosing.Checklist("held", id, page, app.Choices, app.Files.ShowAll ? double.PositiveInfinity : 280,
                         showAll: SeedwellFfiMethods.FileListShowAll(app.Files.ShowAll), toggleShowAll: () => { app.Files.SetShowAll(!app.Files.ShowAll); ChoicesChanged(); }),
                 }
                 : null;
@@ -92,6 +118,37 @@ sealed class LibraryList
         }
     }
 
+    /// <summary>
+    /// A row not drawn yet, its place in the view changed: its content once the view is within a screen of it
+    /// (<paramref name="view"/> is the view in the row's own coordinates).
+    /// </summary>
+    void DrawNear(Border border, string id, Windows.Foundation.Rect view)
+    {
+        if (!waiting.Contains(id) || view.IsEmpty || view.Height <= 0) return;
+        if (view.Bottom + view.Height < 0 || view.Top - view.Height > border.ActualHeight) return;
+        if (!drawnRows.TryGetValue(id, out var d)) return;
+        waiting.Remove(id);
+        border.ClearValue(FrameworkElement.HeightProperty);
+        var content = RowContent(d.Group, d.Row);
+        border.Child = content;
+        if (content is FrameworkElement f) f.SizeChanged += (_, s) => { if (s.NewSize.Height > 0) rowHeight = s.NewSize.Height; };
+    }
+
+    /// <summary>QA: the rows whose content is drawn, of all the list's rows.</summary>
+    internal (int Drawn, int Rows) DrawnRows => (rows.Count - waiting.Count, rows.Count);
+
+    /// <summary>QA: the first drawn row whose title holds <paramref name="match"/>, as it is drawn: title, pill, status line and detail.</summary>
+    internal string QaRow(string match)
+    {
+        foreach (var (id, d) in drawnRows)
+        {
+            if (!d.Row.Title.Contains(match, StringComparison.OrdinalIgnoreCase) || waiting.Contains(id)) continue;
+            var r = d.Row;
+            return $"row \"{r.Title}\" pill \"{r.Pill.Label}\" status \"{string.Concat(r.Status.Select(s => s.Text))}\" detail \"{r.Detail ?? ""}\"";
+        }
+        return $"no drawn row \"{match}\"";
+    }
+
     /// <summary>The file tree's drawing (QA clicks its rows as a click would).</summary>
     internal FileTree Files => files;
 
@@ -105,7 +162,8 @@ sealed class LibraryList
                 if (rows.TryGetValue(r.Id, out var drawn) && drawn.Revision != r.Revision)
                 {
                     drawnRows[r.Id] = (g, r);
-                    drawn.Element.Child = RowContent(g, r);
+                    // A row not drawn yet is drawn from its newest model when it comes near.
+                    if (!waiting.Contains(r.Id)) drawn.Element.Child = RowContent(g, r);
                     drawn.Element.Background = RowBackground(r);
                     rows[r.Id] = (drawn.Element, r.Revision);
                 }
@@ -117,6 +175,7 @@ sealed class LibraryList
     {
         panel.Children.Clear();
         rows.Clear();
+        waiting.Clear();
         fileSlots.Clear();
         drawnRows.Clear();
         if (list.FilterChip is FilterChip chip)
@@ -147,7 +206,10 @@ sealed class LibraryList
                     });
                 }
                 firstRow = false;
-                var border = new Border { CornerRadius = new CornerRadius(6), Background = RowBackground(r), Child = RowContent(g, r) };
+                var border = new Border { CornerRadius = new CornerRadius(6), Background = RowBackground(r), Height = rowHeight };
+                waiting.Add(r.Id);
+                var near = r.Id;
+                border.EffectiveViewportChanged += (_, e) => DrawNear(border, near, e.EffectiveViewport);
                 if (g.Parent is not null)
                 {
                     border.Margin = new Thickness(16, 0, 0, 0);
@@ -398,6 +460,7 @@ sealed class LibraryList
         {
             // Files opens the torrent's list under the row; Choice its checklist (the shared chooser).
             var open = disclosure == RowDisclosure.Choice ? app.HeldOpen.Contains(r.Id) : app.Files.IsExpanded(r.Id);
+            if (open) drawnOpen.Add(r.Id); else drawnOpen.Remove(r.Id);
             var toggle = SeedwellFfiMethods.FileListToggle(open);
             var triangle = new Button
             {
@@ -421,9 +484,9 @@ sealed class LibraryList
         var icon = new Grid { Width = 32, Height = 32 };
         Grid.SetColumn(icon, 1);
         // Explorer's icon for the file type (a folder for a folder torrent); a glyph when Windows has none.
-        icon.Children.Add(FileIcons.For(r.IconExt, app.LibraryWindow.Content?.XamlRoot?.RasterizationScale ?? 1) is ImageSource source
-            ? new Image { Source = source, Width = 32, Height = 32 }
-            : new FontIcon { Glyph = FileGlyph(r.IconExt), FontSize = 26, Opacity = 0.85 });
+        var glyph = FileGlyph(r.IconExt);
+        icon.Children.Add(FileIcons.Element(r.IconExt, app.LibraryWindow.Content?.XamlRoot?.RasterizationScale ?? 1, 32,
+            () => new FontIcon { Glyph = glyph, FontSize = 26, Opacity = 0.85 }));
         if (r.Linked)
         {
             icon.Children.Add(new FontIcon { Glyph = "", FontSize = 11, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Bottom, Foreground = (Brush)Application.Current.Resources["AccentTextFillColorPrimaryBrush"] });
@@ -505,7 +568,7 @@ sealed class LibraryList
         // it is the list's filter.
         var text = (Windows.UI.Color)Application.Current.Resources["TextFillColorPrimary"];
         var content = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4 };
-        content.Children.Add(new FontIcon { Glyph = CategoryGlyph(pill.Category), FontSize = 10 });
+        content.Children.Add(new FontIcon { Glyph = pill.Icon is string icon ? ContentIcons.Glyph(icon) : CategoryGlyph(pill.Category), FontSize = 10 });
         content.Children.Add(new TextBlock { Text = pill.Label, FontSize = 11 });
         var b = new Button
         {

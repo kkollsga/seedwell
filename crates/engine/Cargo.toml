@@ -39,6 +39,7 @@ bytes = { version = "1", default-features = false }
 getrandom = { version = "0.4", default-features = false }
 
 [dev-dependencies]
+seedwell-platform = { path = "../platform", features = ["testkit"] }
 seedwell-socks = { path = "../socks", features = ["testkit"] }
 tokio = { version = "1", default-features = false, features = ["process"] }
 tempfile = "3"

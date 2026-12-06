@@ -199,6 +199,14 @@ pub struct Core {
 }
 
 impl Core {
+    /// Saves the update preferences (`[updates]`) as `change` sets them, on `config.toml` as it is now: every other
+    /// setting keeps the file's value (a speed limit an agent set meanwhile). The engine applies the file within seconds.
+    pub(crate) fn save_updates(&self, change: impl FnOnce(&mut seedwell_state::config::Updates)) -> Result<(), CoreError> {
+        self.settings.save_updates(change)?;
+        self.backend.settings_saved();
+        Ok(())
+    }
+
     /// Opens the state and starts the engine (or the mock), and folder sync with its keys in `vault`
     /// (`None`: a 0600 file in the state folder).
     fn open(options: CoreOptions, vault: Option<Arc<dyn SecretVault>>) -> Result<Arc<Self>, CoreError> {
@@ -368,9 +376,12 @@ impl Core {
         let _ = self.settings.save_alt_speed(on);
     }
 
-    /// Validates and saves; the engine applies the file within seconds.
-    pub fn settings_save(&self, settings: AppSettings) -> Result<(), CoreError> {
-        self.settings.save_settings(&settings)?;
+    /// Validates and saves the fields of `settings` that differ from `base` (what the host read or last saved, and
+    /// edited into `settings`): a field the host did not change keeps the file's value, so a change made meanwhile
+    /// elsewhere (the menu's speed limit, an agent's `settings set`) is kept. The engine applies the file within
+    /// seconds. Hosts call it off their UI thread (`settings_save_since_async`), in order with their other commands.
+    pub fn settings_save_since(&self, base: AppSettings, settings: AppSettings) -> Result<(), CoreError> {
+        self.settings.save_settings_since(&base, &settings)?;
         self.backend.settings_saved();
         self.battery.settings_changed();
         Ok(())
@@ -614,6 +625,13 @@ impl Core {
     }
 
     // ---------------------------------------------------------------- settings
+
+    /// A Settings window's edits not saved yet (`mine`, edited from `base`) on the settings read anew (`onto`, after
+    /// the file changed elsewhere): what the window shows next, each field the user changed kept and every other as
+    /// read anew. Reads nothing; cannot fail.
+    pub fn settings_rebase(&self, base: AppSettings, mine: AppSettings, onto: AppSettings) -> AppSettings {
+        settings::merge_settings(&mine, &base, &onto)
+    }
 
     /// Every setting the Settings window edits.
     pub fn settings_load(&self) -> AppSettings {
@@ -1078,7 +1096,7 @@ mod tests {
     fn set_on_battery(core: &Core, mode: OnBatteryMode) {
         let mut s = core.settings_load();
         s.general.on_battery = mode;
-        core.settings_save(s).unwrap();
+        core.settings_save_since(core.settings_load(), s).unwrap();
     }
 
     fn state_of(core: &Core, id: &str) -> Option<TransferState> {
@@ -1150,7 +1168,7 @@ mod tests {
         st.network.port_mapping = false;
         st.transfers.start_delay_secs = 0;
         edit(&mut st);
-        store.save_settings(&st).unwrap();
+        store.save_settings_since(&store.load_settings(), &st).unwrap();
         let options = CoreOptions { config_dir: dir.display().to_string(), mock: false, allow_loopback_trackers: false, forbidden_root: None };
         (Core::new(options).unwrap(), dir, [home, work])
     }
@@ -1258,7 +1276,7 @@ mod tests {
         st.folders.watch.clear();
         st.folders.torrent_after_add = TorrentFileAction::Trash;
         st.network.port_mapping = false;
-        store.save_settings(&st).unwrap();
+        store.save_settings_since(&store.load_settings(), &st).unwrap();
         let options = CoreOptions {
             config_dir: dir.display().to_string(),
             mock: false,
@@ -1293,7 +1311,7 @@ mod tests {
         // Any other change of the settings: the engine applies the file again a moment later.
         let mut s = core.settings_load();
         (s.transfers.download_limit, s.transfers.alt_download_limit) = (7_000_000, 3_000_000);
-        core.settings_save(s).unwrap();
+        core.settings_save_since(core.settings_load(), s).unwrap();
         let applied = (0..100).any(|_| {
             std::thread::sleep(std::time::Duration::from_millis(100));
             matches!(core.snapshot().down_limit, Some(3_000_000 | 7_000_000))
@@ -1366,7 +1384,7 @@ mod tests {
         let store = SettingsStore::new(&dir);
         let mut s = store.load_settings();
         s.general.on_battery = OnBatteryMode::Pause;
-        store.save_settings(&s).unwrap();
+        store.save_settings_since(&store.load_settings(), &s).unwrap();
         // No snapshot is read meanwhile, so the rule has to read a fresh one when the reload comes.
         core.resume(Vec::new());
         std::thread::sleep(std::time::Duration::from_millis(3500));
@@ -1419,7 +1437,7 @@ mod tests {
         assert_eq!(st.transfers.private_min_seed_secs, 10 * 86_400, "private torrents are held 10 days by default");
         st.transfers.private_min_seed_secs = 3 * 86_400;
         st.transfers.start_delay_secs = 4;
-        store.save_settings(&st).unwrap();
+        store.save_settings_since(&store.load_settings(), &st).unwrap();
         // Saved and read back.
         assert_eq!(store.load_settings().transfers.start_delay_secs, 4);
         assert_eq!(store.load_settings().transfers.private_min_seed_secs, 3 * 86_400);
@@ -1564,7 +1582,7 @@ mod tests {
         // The .torrent stays where it is, so it can be added again (the default would move it to the Trash, which a
         // test may never use; the real Trash is refused under test on every system).
         st.folders.torrent_after_add = TorrentFileAction::Leave;
-        store.save_settings(&st).unwrap();
+        store.save_settings_since(&store.load_settings(), &st).unwrap();
         let options = CoreOptions { config_dir: dir.display().to_string(), mock: false, allow_loopback_trackers: false, forbidden_root: None };
         let core = Core::new(options).unwrap();
         let dups = Arc::new(Dups(std::sync::Mutex::new(Vec::new())));

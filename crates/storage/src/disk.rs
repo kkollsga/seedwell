@@ -527,6 +527,7 @@ impl DiskIo {
             paths: RwLock::new(Arc::new(Paths {
                 root: cfg.root,
                 staging: cfg.staging,
+                placed: Box::default(),
             })),
             mode: AtomicU8::new(cfg.mode as u8),
             location: AtomicU8::new(cfg.location as u8),
@@ -738,6 +739,10 @@ fn maint_worker(sh: &Shared) {
 pub(crate) struct Paths {
     pub(crate) root: PathBuf,
     pub(crate) staging: Option<PathBuf>,
+    /// Files of a staged torrent that are at their final place already (a move cut off partway, by file index): while
+    /// the torrent is in [`Location::Staging`] they are read, checked and written there. Empty: none. Kept with the
+    /// roots: new roots ([`TorrentHandle::set_paths`]) start without.
+    pub(crate) placed: Box<[bool]>,
 }
 
 // size: 16 bytes + bitmap (1 bit/block) + piece buffer while buffered
@@ -903,8 +908,40 @@ impl TorrentShared {
         self.disk.fds.invalidate_torrent(self.id);
     }
 
-    fn current_path(&self, layout: &Layout, i: u32) -> (PathBuf, Option<PathBuf>) {
-        self.resolve(layout, i, self.location())
+    /// Where file `i` is now: in the torrent's location, except that a staged torrent's file the move placed already
+    /// ([`TorrentHandle::set_placed`]) is at its final place.
+    pub(crate) fn current_path(&self, layout: &Layout, i: u32) -> (PathBuf, Option<PathBuf>) {
+        let paths = rd(&self.paths).clone();
+        let loc = match self.location() {
+            Location::Staging if paths.placed.get(i as usize).copied().unwrap_or(false) => Location::Final,
+            l => l,
+        };
+        Self::resolve_in(&paths, layout, i, loc)
+    }
+
+    fn with_placed(&self, f: impl FnOnce(&mut Vec<bool>)) {
+        let mut g = wr(&self.paths);
+        let mut placed = g.placed.to_vec();
+        f(&mut placed);
+        *g = Arc::new(Paths { root: g.root.clone(), staging: g.staging.clone(), placed: placed.into_boxed_slice() });
+    }
+
+    /// Notes that the move placed file `i` at its final place.
+    pub(crate) fn mark_placed(&self, i: u32, count: usize) {
+        self.with_placed(|p| {
+            if p.len() < count {
+                p.resize(count, false);
+            }
+            if let Some(x) = p.get_mut(i as usize) {
+                *x = true;
+            }
+        });
+        self.disk.fds.invalidate(fdcache::key(self.id, i));
+    }
+
+    pub(crate) fn set_placed_files(&self, placed: Vec<bool>) {
+        self.with_placed(|p| *p = placed);
+        self.disk.fds.invalidate_torrent(self.id);
     }
 
     /// Path of file `i` in the layout installed right now. `layout` is only the fallback (a
@@ -1170,6 +1207,26 @@ impl TorrentHandle {
         self.0.location()
     }
 
+    /// The files of a staged torrent that are at their final place already, by file index (a move cut off partway:
+    /// see [`TorrentHandle::look_staged`], which sets them). While the torrent is in [`Location::Staging`] those files
+    /// are read, checked and written at their final place, in either mode. A finalize run marks each file it places.
+    pub fn set_placed(&self, placed: Vec<bool>) {
+        self.0.set_placed_files(placed);
+    }
+
+    /// [`TorrentHandle::set_placed`]'s files now (a finalize run adds to them).
+    pub fn placed(&self) -> Vec<bool> {
+        rd(&self.0.paths).placed.to_vec()
+    }
+
+    /// Marks file `i` as placed at its final place ([`TorrentHandle::set_placed`]): what a move run on another handle
+    /// of the same torrent placed.
+    pub fn mark_placed(&self, i: u32) {
+        if let Ok(l) = self.0.layout() {
+            self.0.mark_placed(i, l.file_count());
+        }
+    }
+
     /// Declares where the files currently are (after finalize, or "Locate…").
     pub fn set_location(&self, loc: Location) {
         self.0.location.store(loc as u8, Ordering::Release);
@@ -1178,7 +1235,7 @@ impl TorrentHandle {
 
     /// Re-points the torrent at a new save root/staging root ("Locate…", volume remounted elsewhere).
     pub fn set_paths(&self, root: PathBuf, staging: Option<PathBuf>) {
-        *wr(&self.0.paths) = Arc::new(Paths { root, staging });
+        *wr(&self.0.paths) = Arc::new(Paths { root, staging, placed: Box::default() });
         self.0.disk.fds.invalidate_torrent(self.0.id);
         self.0.relocating.store(false, Ordering::Release);
     }
@@ -1285,6 +1342,7 @@ impl TorrentHandle {
         let paths = Paths {
             root: new_root.to_path_buf(),
             staging: new_staging.map(Path::to_path_buf),
+            placed: Box::default(),
         };
         Ok((0..layout.file_count())
             .map(|i| {
@@ -1322,13 +1380,7 @@ impl TorrentHandle {
     pub fn ensure_root(&self) -> Result<()> {
         let paths = rd(&self.0.paths).clone();
         for d in std::iter::once(&paths.root).chain(paths.staging.iter()) {
-            fsutil::create_dirs_guarded(d).map_err(|e| {
-                if is_not_found(&e) {
-                    StorageError::MissingRoot
-                } else {
-                    StorageError::io(e)
-                }
-            })?;
+            fsutil::create_dirs_guarded(d).map_err(StorageError::at_root)?;
         }
         Ok(())
     }

@@ -222,7 +222,7 @@ sealed class ChatAttachments
         }
         ToolTipService.SetToolTip(frame, image.Caption);
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(frame, image.Caption);
-        frame.Tapped += (_, _) => { if (image.State == ChatImageState.Available) OpenImage(place, image.Hash); };
+        frame.Tapped += (_, _) => { if (image.State == ChatImageState.Available) _ = OpenImage(place, image.Hash); };
         frame.ContextFlyout = ImageMenu(place, image, changed);
         return frame;
     }
@@ -238,7 +238,7 @@ sealed class ChatAttachments
         }
         if (image.State == ChatImageState.Available)
         {
-            Add(Texts.Open, () => OpenImage(place, image.Hash));
+            Add(Texts.Open, () => _ = OpenImage(place, image.Hash));
             Add(Texts.CopyImage, () => CopyImage(place, image.Hash));
             m.Items.Add(new MenuFlyoutSeparator());
             Add(Texts.SaveAs, () => SaveImage(place, image.Hash, false));
@@ -296,18 +296,17 @@ sealed class ChatAttachments
         }
     }
 
-    internal void Fetch(string place, string hash, Action changed) =>
+    internal Task Fetch(string place, string hash, Action changed) =>
         Background(() => app.Core.ChatImageFetch(place, hash), $"image fetch {hash[..Math.Min(8, hash.Length)]}", changed);
 
     /// <summary>Open: the file the core writes for the default viewer.</summary>
-    internal void OpenImage(string place, string hash)
+    internal async Task OpenImage(string place, string hash)
     {
-        _ = Task.Run(() => app.Core.ChatImageOpenPath(place, hash)).ContinueWith(t => app.Dispatch(() =>
-        {
-            if (!t.IsCompletedSuccessfully) { Failed(t.Exception); return; }
-            AppLog.Write("chat image: open");
-            if (!Quiet.On) Shell.Start(new System.Diagnostics.ProcessStartInfo(t.Result) { UseShellExecute = true });
-        }));
+        string path;
+        try { path = await Task.Run(() => app.Core.ChatImageOpenPath(place, hash)); }
+        catch (Exception e) { Failed(new AggregateException(e)); return; }
+        AppLog.Write("chat image: open");
+        if (!Quiet.On) Shell.Start(new System.Diagnostics.ProcessStartInfo(path) { UseShellExecute = true });
     }
 
     async void CopyImage(string place, string hash)
@@ -325,7 +324,7 @@ sealed class ChatAttachments
     {
         var name = app.Core.ChatImageSaveName(place, hash, asPng);
         if (await app.PickSaveFile(name) is not string path) return;
-        Background(() => app.Core.ChatImageSave(place, hash, path, asPng), "image saved", null);
+        _ = Background(() => app.Core.ChatImageSave(place, hash, path, asPng), "image saved", null);
     }
 
     // ----------------------------------------------------------------------------------------------- files
@@ -387,7 +386,7 @@ sealed class ChatAttachments
                 var a = card.Actions[n];
                 var b = new Button { Content = a.Label, FontSize = 12, Padding = new Thickness(8, 3, 8, 4) };
                 if (n == 0) b.Style = (Style)Application.Current.Resources["AccentButtonStyle"];
-                b.Click += (_, _) => RunFile(place, card, a.Kind, changed);
+                b.Click += (_, _) => _ = RunFile(place, card, a.Kind, changed);
                 buttons.Children.Add(b);
             }
             s.Children.Add(buttons);
@@ -411,7 +410,7 @@ sealed class ChatAttachments
     }
 
     /// <summary>What a file card's button does (also the QA command chat-file).</summary>
-    internal async void RunFile(string place, ChatFileCard card, ChatFileActionKind kind, Action changed)
+    internal async Task RunFile(string place, ChatFileCard card, ChatFileActionKind kind, Action changed)
     {
         var hash = card.Hash;
         AppLog.Write($"chat file {hash[..Math.Min(8, hash.Length)]}: {kind}");
@@ -419,7 +418,7 @@ sealed class ChatAttachments
         {
             case ChatFileActionKind.SaveAs:
                 if (await app.PickSaveFile(app.Core.ChatFileSaveName(place, hash)) is not string path) return;
-                Background(() => app.Core.ChatFileDownload(place, hash, path), "file save as", changed);
+                await Background(() => app.Core.ChatFileDownload(place, hash, path), "file save as", changed);
                 break;
             case ChatFileActionKind.ShowInFolder:
                 if (card.Path is string shown)
@@ -437,13 +436,13 @@ sealed class ChatAttachments
                 if (!Quiet.On) Shell.Start(new System.Diagnostics.ProcessStartInfo(open.Path) { UseShellExecute = true });
                 break;
             case ChatFileActionKind.Download or ChatFileActionKind.Retry:
-                Background(() => app.Core.ChatFileDownload(place, hash, null), "file download", changed);
+                await Background(() => app.Core.ChatFileDownload(place, hash, null), "file download", changed);
                 break;
             case ChatFileActionKind.Cancel:
-                Background(() => app.Core.ChatFileCancel(place, hash), "file cancel", changed);
+                await Background(() => app.Core.ChatFileCancel(place, hash), "file cancel", changed);
                 break;
             case ChatFileActionKind.StopSharing:
-                Background(() => app.Core.ChatFileStopSharing(place, hash), "file stop sharing", changed);
+                await Background(() => app.Core.ChatFileStopSharing(place, hash), "file stop sharing", changed);
                 break;
         }
     }
@@ -475,14 +474,14 @@ sealed class ChatAttachments
     }
 
     /// <summary>A core call off the UI thread; a failure is an alert with the core's sentence; then <paramref name="changed"/>.</summary>
-    void Background(Func<Task> work, string what, Action? changed)
+    async Task Background(Func<Task> work, string what, Action? changed)
     {
-        _ = Task.Run(work).ContinueWith(t => app.Dispatch(() =>
-        {
-            AppLog.Write($"chat: {what} {(t.IsCompletedSuccessfully ? "done" : "failed")}");
-            if (!t.IsCompletedSuccessfully) Failed(t.Exception);
-            changed?.Invoke();
-        }));
+        Exception? failed = null;
+        try { await Task.Run(work); }
+        catch (Exception e) { failed = e; }
+        AppLog.Write($"chat: {what} {(failed is null ? "done" : "failed")}");
+        if (failed is not null) Failed(new AggregateException(failed));
+        changed?.Invoke();
     }
 
     void Failed(AggregateException? e)

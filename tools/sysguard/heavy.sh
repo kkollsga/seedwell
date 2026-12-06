@@ -42,4 +42,14 @@ while true; do
   sleep 10
 done
 trap 'rm -rf "$LOCK"' EXIT INT TERM
+# A compile cache server (sccache, when the user's cargo config uses it) keeps the TMPDIR of whoever started it. A
+# session's scratch TMPDIR goes when that session ends, and every compile after it failed with "Failed to create temp
+# dir" (2026-12-06). A server whose TMPDIR is gone is stopped, and one is started with the system's /tmp, which stays.
+if command -v sccache >/dev/null 2>&1; then
+  for p in $(pgrep -x sccache 2>/dev/null); do
+    t=$(ps -E -ww -o command= -p "$p" 2>/dev/null | tr ' ' '\n' | sed -n 's/^TMPDIR=//p' | head -1)
+    [ -n "$t" ] && [ ! -d "$t" ] && { echo "heavy: restarting sccache (its temp folder $t is gone)" >&2; sccache --stop-server >/dev/null 2>&1; }
+  done
+  pgrep -x sccache >/dev/null 2>&1 || TMPDIR=/tmp sccache --start-server >/dev/null 2>&1 || true
+fi
 "$@"

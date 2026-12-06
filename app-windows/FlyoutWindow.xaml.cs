@@ -464,7 +464,7 @@ public sealed partial class FlyoutWindow : Window
             // The core's words: "Play <name>" (its tooltip and screen reader name).
             if (r.PlayHelp is string playHelp) { ToolTipService.SetToolTip(play, playHelp); Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(play, playHelp); }
             var pid = r.Id;
-            play.Click += (_, _) => { if (Find(pid) is TransferRow t) { Hide(); Player.Play(app, t); } };
+            play.Click += (_, _) => { if (Find(pid) is TransferRow t) { Hide(); _ = Player.Play(app, t); } };
             Grid.SetColumn(play, g.ColumnDefinitions.Count - 1);
             g.Children.Add(play);
         }

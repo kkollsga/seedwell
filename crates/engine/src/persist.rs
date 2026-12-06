@@ -598,25 +598,37 @@ impl Store for MemStore {
 pub(crate) struct Writer {
     tx: Option<std::sync::mpsc::Sender<WriterMsg>>,
     join: Option<std::thread::JoinHandle<()>>,
+    /// The number of the last batch submitted (they count from 1).
+    submitted: std::sync::atomic::AtomicU64,
+    /// The number of the last batch the thread is done with (committed, or failed to commit).
+    committed: Arc<std::sync::atomic::AtomicU64>,
 }
 
 enum WriterMsg {
-    Batch(Box<Batch>),
+    Batch(Box<Batch>, u64),
     Flush(std::sync::mpsc::Sender<()>),
 }
 
 impl Writer {
     pub(crate) fn start(store: Arc<dyn Store>) -> Self {
         let (tx, rx) = std::sync::mpsc::channel::<WriterMsg>();
+        let committed = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let done = committed.clone();
         let join = std::thread::Builder::new()
             .name("seedwell-persist".into())
             .spawn(move || {
-                // A failed commit must not kill the thread; the engine re-sends state it still
-                // considers dirty with its next batch.
+                // A failed commit must not kill the thread. The batch is then lost: the session drained
+                // what it sent (records, counters, resume data and the rest) and does not send it again,
+                // and `committed` moves past it all the same, so the session also lets go of the resume
+                // data it kept for it (`newest_resume`). What changes again goes in a later batch. Lost
+                // resume data costs work, not correctness: the store keeps the record before it, and the
+                // next start checks that against the files (`validate_resume`), so a download at most
+                // fetches again the pieces verified since.
                 while let Ok(msg) = rx.recv() {
                     match msg {
-                        WriterMsg::Batch(b) => {
+                        WriterMsg::Batch(b, n) => {
                             let _ = store.commit(*b);
+                            done.store(n, std::sync::atomic::Ordering::Release);
                         }
                         WriterMsg::Flush(done) => {
                             let _ = done.send(());
@@ -625,16 +637,26 @@ impl Writer {
                 }
             })
             .ok();
-        Self { tx: Some(tx), join }
+        Self { tx: Some(tx), join, submitted: std::sync::atomic::AtomicU64::new(0), committed }
     }
 
-    pub(crate) fn submit(&self, b: Batch) {
+    /// Hands `b` to the thread; its number ([`Writer::committed`] reaches it once the thread is done with it). An
+    /// empty batch is not sent: the number of the last one sent.
+    pub(crate) fn submit(&self, b: Batch) -> u64 {
+        use std::sync::atomic::Ordering;
         if b.is_empty() {
-            return;
+            return self.submitted.load(Ordering::Relaxed);
         }
+        let n = self.submitted.fetch_add(1, Ordering::Relaxed) + 1;
         if let Some(tx) = &self.tx {
-            let _ = tx.send(WriterMsg::Batch(Box::new(b)));
+            let _ = tx.send(WriterMsg::Batch(Box::new(b), n));
         }
+        n
+    }
+
+    /// The number of the last batch the thread is done with: one with a higher number may not be in the store yet.
+    pub(crate) fn committed(&self) -> u64 {
+        self.committed.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Wait until everything submitted so far was committed.

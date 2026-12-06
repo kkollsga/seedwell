@@ -927,3 +927,49 @@ async fn a_torrent_placed_by_hand_is_named_only_when_the_rules_would_move_it() {
     assert!(p.items.is_empty(), "never moved by the rules");
     assert_eq!(p.skipped.len(), 1, "named: the rules would put it in the group's folder: {p:?}");
 }
+
+/// A download paused a moment ago and then moved to another volume: the copy checks the pieces its last run verified,
+/// although the record that says so is still waiting to be written (`persist_debounce`). Here every byte on disk has
+/// gone bad since, so the copy must find it and the move fail. The failure: the move read the stored record (from
+/// before those pieces), checked none of them, and carried pieces it vouches for over unchecked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_paused_downloads_copy_checks_the_pieces_its_last_run_verified() {
+    let t = bundle("pausedcopy", 906, 8_000_000);
+    let l = lab();
+    let seeder = seeding_node(&l, &t, |c| c.up_limit = Some(1_000_000)).await;
+    let a = node(|c| {
+        c.persist_debounce = Duration::from_secs(600);
+        c.force_copy_moves = true;
+    })
+    .await;
+    a.h.add_torrent_file(t.bytes.clone(), AddOptions { peers: vec![seeder.addr()], ..Default::default() }).await.unwrap();
+    wait_for("some data", 30, || async { (a.row(&t.id).await?.done_bytes > 1_000_000).then_some(()) }).await;
+    a.h.pause(&[t.id]);
+    wait_for("paused", 10, || async { (a.state(&t.id).await? == TorrentState::Paused).then_some(()) }).await;
+    let done = a.row(&t.id).await.unwrap().done_bytes;
+    assert!(done < t.total(), "the pause came after the download finished ({done} bytes)");
+    // Its actor is gone a moment after the state says paused, so the move starts at once, with no actor.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let mut spoiled = 0;
+    spoil(a.dir.path(), false, &mut spoiled);
+    assert!(spoiled > 0, "no file of the download found under {:?}", a.dir.path());
+    let mut ev = a.h.subscribe();
+    a.h.move_to(&[t.id], &l.other).await.unwrap();
+    let e = wait_move_end(&mut ev, t.id, 60).await;
+    assert!(matches!(e, EngineEvent::MoveFailed { .. }), "the copy carried pieces it vouches for over unchecked: {e:?}");
+}
+
+/// Inverts every byte of the files below `p` inside a folder named `pausedcopy`.
+fn spoil(p: &Path, inside: bool, n: &mut usize) {
+    for e in std::fs::read_dir(p).into_iter().flatten().flatten() {
+        let q = e.path();
+        let here = inside || q.file_name().is_some_and(|f| f == "pausedcopy");
+        if q.is_dir() {
+            spoil(&q, here, n);
+        } else if here {
+            let b: Vec<u8> = std::fs::read(&q).unwrap().into_iter().map(|x| !x).collect();
+            std::fs::write(&q, b).unwrap();
+            *n += 1;
+        }
+    }
+}

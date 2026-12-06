@@ -26,8 +26,38 @@ pub(super) enum Flow {
 pub(super) enum Fail {
     /// Data is gone (unplugged volume, deleted files): nothing is rewritten.
     Missing(String),
+    /// The disk refuses writes (full, read-only, not permitted): may clear by itself.
+    Blocked(String),
     /// Anything else.
     Error(String),
+}
+
+impl Fail {
+    /// A storage error as a start-up failure, decided by the error, never by its words: a missing file, folder or
+    /// volume (an unplugged disk, a network drive that cannot be reached) waits for it; a disk that refuses writes
+    /// waits for room; anything else is an error until the user acts.
+    pub(super) fn storage(e: seedwell_storage::StorageError) -> Self {
+        use crate::peer::FaultKind;
+        match crate::peer::fault_kind(&e) {
+            FaultKind::Missing => Fail::Missing(e.to_string()),
+            FaultKind::Blocked => Fail::Blocked(e.to_string()),
+            FaultKind::Other => Fail::Error(e.to_string()),
+        }
+    }
+
+    /// An I/O error outside storage (settling a file's two names, creating empty files) the same way: a volume that
+    /// cannot be reached waits for it, a disk that refuses writes waits for room.
+    pub(super) fn io(e: std::io::Error) -> Self {
+        use crate::peer::FaultKind;
+        if seedwell_platform::fs::is_unreachable_volume(&e) {
+            return Fail::Missing(format!("the save location is not available ({e})"));
+        }
+        let m = e.to_string();
+        match crate::peer::fault_kind_of_text(&m) {
+            FaultKind::Blocked => Fail::Blocked(m),
+            _ => Fail::Error(m),
+        }
+    }
 }
 
 /// Inputs of startup that are not needed afterwards.
@@ -115,17 +145,17 @@ impl Torrent {
                 );
                 let opts = RecheckOptions::new(hashes.clone());
                 let cancel = opts.cancel.clone();
-                let pending = h.recheck(opts).map_err(|e| Fail::Error(e.to_string()))?;
+                let pending = h.recheck(opts).map_err(Fail::storage)?;
                 match self.interruptible(pending).await {
                     None => {
                         cancel.cancel();
                         return Ok(false);
                     }
                     Some(Ok(rep)) => valid[k] = rep.valid,
-                    Some(Err(e)) => return Err(Fail::Error(e.to_string())),
+                    Some(Err(e)) => return Err(Fail::storage(e)),
                 }
             }
-            crate::edgefix::settle(c, valid[0] >= valid[1]).map_err(|e| Fail::Error(e.to_string()))?;
+            crate::edgefix::settle(c, valid[0] >= valid[1]).map_err(Fail::io)?;
         }
         Ok(true)
     }
@@ -225,9 +255,21 @@ impl Torrent {
         }
         let piece_count = mi.piece_count() as u32;
         let mut staged = sp.staged;
-        // Staged, but `.incomplete` is gone: the move finished (the process died before the
-        // record said so) or the folder was removed. Either way look at the final place.
-        if staged && !sp.fresh && self.staging.as_ref().is_some_and(|s| !s.exists()) {
+        // Staged, but its incomplete folder is gone while the folder holding it is there: the move
+        // finished (the process died before the record said so) or the folder was removed. Either
+        // way look at the final place. When the folder holding it is not there either (its drive is
+        // away, or a network drive cannot be reached), wait for it: looking at the final place would
+        // find nothing and download it all again.
+        if staged && !sp.fresh && let Some(s) = self.staging.as_ref() && !s.is_dir() {
+            if let Some(p) = s.parent().filter(|p| !p.is_dir()) {
+                // (Named: the user can tell which drive to connect.) The folder that is missing: the incomplete folder
+                // when one is set; else the save folder, which holds the default one.
+                let what = if *s == self.save_path.join(".incomplete") { "save" } else { "incomplete" };
+                return Err(Fail::Missing(crate::util::folder_away(what, p, false)));
+            }
+            if s.parent().is_none() {
+                return Err(Fail::Missing("the incomplete folder is not available".into()));
+            }
             staged = false;
         }
         let handle = self.sh.disk.add_torrent(
@@ -241,13 +283,27 @@ impl Torrent {
             },
         );
 
+        // A staged torrent that ran before: where each file is, the incomplete folder or, for one a move put there
+        // already (a move cut off partway, or finished just before the app quit), its final place. The handle reads,
+        // checks and writes each file where it is, also in a recheck.
+        let look = if staged && !sp.fresh {
+            handle.set_location(Location::Staging);
+            let (full, partial) = self.move_journals();
+            let pending = handle.look_staged(full, Some(partial)).map_err(Fail::storage)?;
+            match self.interruptible(pending).await {
+                None => return Ok(Flow::Exit),
+                Some(r) => Some(r.map_err(Fail::storage)?),
+            }
+        } else {
+            None
+        };
         let mut have: Option<Bitfield> = None;
         let mut fresh_fingerprints = false;
         if let (Some(r), false, false) = (sp.resume.as_ref(), sp.fresh, sp.force_recheck) {
             if staged {
                 handle.set_location(Location::Staging);
             }
-            have = self.validate_resume(&handle, &layout, r, piece_count).await?;
+            have = self.validate_resume(&handle, &layout, r, piece_count, look.as_ref()).await?;
             if have.is_some() && r.complete {
                 self.fps = Some(r.fingerprints.clone());
             }
@@ -256,8 +312,13 @@ impl Torrent {
             }
         }
         if have.is_none() {
-            // Fresh add (data may already exist: cross-seeding), forced recheck, or stale resume.
-            handle.set_location(Location::Final);
+            // Fresh add (data may already exist: cross-seeding), forced recheck, or stale resume. A staged torrent
+            // that has run before is checked where each file is (`look`: the incomplete folder, which exists, or the
+            // final place of a file a move put there), and stays staged: switching it to the final place would leave
+            // the files in the incomplete folder behind and download them again (a move cut off partway is finished
+            // by the move, whose journal resumes).
+            let in_staging = staged && !sp.fresh;
+            handle.set_location(if in_staging { Location::Staging } else { Location::Final });
             // The startup slot is not held while waiting for a hashing slot (a Cold torrent that
             // wakes for a peer must not queue behind rechecks).
             slot = None;
@@ -277,21 +338,24 @@ impl Torrent {
             self.sh.diag.rechecks.fetch_add(1, Ordering::Relaxed);
             let opts = RecheckOptions::new(hashes.clone());
             let cancel = opts.cancel.clone();
-            let pending = handle.recheck(opts).map_err(|e| Fail::Error(e.to_string()))?;
+            let pending = handle.recheck(opts).map_err(Fail::storage)?;
             let rep = match self.interruptible(pending).await {
                 None => {
                     cancel.cancel();
                     return Ok(Flow::Exit);
                 }
                 Some(Ok(rep)) => rep,
-                Some(Err(e)) => return Err(Fail::Error(e.to_string())),
+                Some(Err(e)) => return Err(Fail::storage(e)),
             };
             drop(permit);
             let mut bf = Bitfield::new(piece_count);
             for i in rep.have.iter_ones() {
                 bf.set(i);
             }
-            if staged {
+            if let Some(look) = &look {
+                Self::keep_adopted(&handle, &layout, look, &mut bf);
+            }
+            if staged && !in_staging {
                 if rep.valid == 0 {
                     handle.set_location(Location::Staging);
                 } else {
@@ -303,6 +367,14 @@ impl Torrent {
             fresh_fingerprints = true;
             have = Some(bf);
             self.resume_dirty = true;
+        }
+        if !fresh_fingerprints && let Some(look) = &look && look.adopting.iter().any(|a| *a) {
+            // Accepted without a recheck: no file at a final place the move did not put there is taken as ours.
+            let mut placed = handle.placed();
+            for (p, a) in placed.iter_mut().zip(&look.adopting) {
+                *p &= !*a;
+            }
+            handle.set_placed(placed);
         }
         let have = have.unwrap_or_else(|| Bitfield::new(piece_count));
         drop(slot);
@@ -349,7 +421,7 @@ impl Torrent {
             handle.set_mode(Mode::Seed);
             self.ctx.complete.store(true, Ordering::Relaxed);
         } else {
-            handle.attach_hashes(hashes.clone()).map_err(|e| Fail::Error(e.to_string()))?;
+            handle.attach_hashes(hashes.clone()).map_err(Fail::storage)?;
             // Late duplicate blocks for pieces we already hold must not open fresh buffers.
             handle.set_verified(have.iter_ones());
         }
@@ -357,13 +429,16 @@ impl Torrent {
             if !complete {
                 handle.ensure_root().map_err(|e| match e {
                     seedwell_storage::StorageError::MissingRoot => {
-                        Fail::Missing("the save location is not available".into())
+                        Fail::Missing(crate::util::folder_away("save", &self.save_path, false))
                     }
-                    other => Fail::Error(other.to_string()),
+                    seedwell_storage::StorageError::UnreachableRoot { source } => {
+                        Fail::Missing(format!("{} ({source})", crate::util::folder_away("save", &self.save_path, false)))
+                    }
+                    other => Fail::storage(other),
                 })?;
             }
             if !staged {
-                create_empty_files(&mi, &handle).map_err(|e| Fail::Error(e.to_string()))?;
+                create_empty_files(&mi, &handle).map_err(Fail::io)?;
             }
         }
 
@@ -416,6 +491,44 @@ impl Torrent {
         Ok(Flow::Run)
     }
 
+    /// The move's journals in the incomplete folder: the whole torrent's, and a partial move's (some files skipped).
+    pub(super) fn move_journals(&self) -> (std::path::PathBuf, std::path::PathBuf) {
+        let staging = self.staging.clone().unwrap_or_else(|| self.save_path.join(".incomplete"));
+        let hex = crate::util::hex(&self.id);
+        (staging.join(format!("{hex}.journal")), staging.join(format!("{hex}.p.journal")))
+    }
+
+    /// After a recheck: a file found only at its final place, without a journal saying the move put it there, is kept
+    /// there only when every piece of it verified (it is this torrent's: the move finished before the app could say
+    /// so). Otherwise it is someone else's: it is looked for in the incomplete folder again, never read, written over or
+    /// adopted by the move, and the pieces it touches are downloaded there.
+    fn keep_adopted(handle: &seedwell_storage::TorrentHandle, layout: &Layout, look: &seedwell_storage::StagedLook, bf: &mut Bitfield) {
+        let mut placed = handle.placed();
+        let mut changed = false;
+        for i in (0..layout.file_count()).filter(|&i| look.adopting.get(i).copied().unwrap_or(false)) {
+            if layout.pieces_of_file(i).all(|p| bf.has(p)) {
+                continue;
+            }
+            if let Some(x) = placed.get_mut(i) {
+                *x = false;
+            }
+            changed = true;
+            for p in layout.pieces_of_file(i) {
+                bf.clear(p);
+            }
+        }
+        if changed {
+            handle.set_placed(placed);
+        }
+    }
+
+    /// Which files are not at the handle's location. `None`: the actor must exit.
+    async fn missing_files(&mut self, handle: &seedwell_storage::TorrentHandle) -> Result<Option<Vec<bool>>, Fail> {
+        let pending = handle.check_files(Vec::new()).map_err(Fail::storage)?;
+        let Some(rep) = self.interruptible(pending).await else { return Ok(None) };
+        Ok(Some(rep.map_err(Fail::storage)?.status.iter().map(|s| *s == FileStatus::Missing).collect()))
+    }
+
     /// Resume data accepted? `Ok(None)` means "recheck instead".
     async fn validate_resume(
         &mut self,
@@ -423,8 +536,28 @@ impl Torrent {
         layout: &Arc<Layout>,
         r: &ResumeRecord,
         piece_count: u32,
+        look: Option<&seedwell_storage::StagedLook>,
     ) -> Result<Option<Bitfield>, Fail> {
+        use seedwell_storage::StagedFile;
         let nfiles = layout.file_count();
+        if let (true, Some(look)) = (r.complete, look) {
+            // A finished download whose files have not all moved yet (its move failed, its drive was away, the app
+            // quit first): it has no fingerprints before the move. Trust the record, as for a download in progress,
+            // when every file is in the incomplete folder at its full length or, at its full length, at the final
+            // place a move journal says the move put it; the move (whose journal resumes) puts the rest in place. A
+            // file in neither place is missing data, as for any finished torrent: never rehashed or downloaded again
+            // by itself. Anything else (a file of the wrong length, one at the final place no journal accounts for)
+            // is rechecked where it is.
+            if let Some(i) = (0..nfiles).find(|&i| look.files.get(i) == Some(&StagedFile::Missing)) {
+                return Err(Fail::Missing(format!("file {} is missing", display_path(layout, i))));
+            }
+            if look.files.contains(&StagedFile::Unsure) {
+                return Ok(None);
+            }
+            let mut bf = Bitfield::new(piece_count);
+            bf.set_all();
+            return Ok(Some(bf));
+        }
         if r.complete {
             let fps: Vec<Option<FileFingerprint>> = r
                 .fingerprints
@@ -434,12 +567,12 @@ impl Torrent {
             if fps.len() != nfiles {
                 return Ok(None);
             }
-            let pending = handle.check_files(fps).map_err(|e| Fail::Error(e.to_string()))?;
+            let pending = handle.check_files(fps).map_err(Fail::storage)?;
             let Some(rep) = self.interruptible(pending).await else {
                 self.shutting_down = true;
                 return Ok(None);
             };
-            let rep = rep.map_err(|e| Fail::Error(e.to_string()))?;
+            let rep = rep.map_err(Fail::storage)?;
             let mut modified = false;
             for (i, st) in rep.status.iter().enumerate() {
                 let empty = layout.file_len(i) == 0;
@@ -463,14 +596,19 @@ impl Torrent {
         let Ok(bf) = Bitfield::from_wire(&r.bitfield, piece_count) else {
             return Ok(None);
         };
-        let pending = handle.check_files(Vec::new()).map_err(|e| Fail::Error(e.to_string()))?;
-        let Some(rep) = self.interruptible(pending).await else {
-            self.shutting_down = true;
-            return Ok(None);
+        let missing = match look {
+            // Not trusted in either place: a file that is not there at its full length.
+            Some(look) => look.files.iter().map(|f| matches!(f, StagedFile::Missing | StagedFile::Unsure)).collect(),
+            None => {
+                let Some(m) = self.missing_files(handle).await? else {
+                    self.shutting_down = true;
+                    return Ok(None);
+                };
+                m
+            }
         };
-        let rep = rep.map_err(|e| Fail::Error(e.to_string()))?;
-        for (i, st) in rep.status.iter().enumerate() {
-            if *st == FileStatus::Missing
+        for (i, gone) in missing.iter().enumerate() {
+            if *gone
                 && layout.file_len(i) > 0
                 && layout.pieces_of_file(i).any(|p| bf.has(p))
             {

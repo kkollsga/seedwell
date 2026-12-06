@@ -1227,7 +1227,7 @@ mod tests {
         st.folders.watch.clear();
         st.network.port_mapping = false;
         st.agents.permission = agents;
-        store.save_settings(&st).unwrap();
+        store.save_settings_since(&store.load_settings(), &st).unwrap();
         let options = crate::CoreOptions { config_dir: dir.display().to_string(), mock: false, allow_loopback_trackers: false, forbidden_root: None };
         let core = Core::new(options).unwrap();
         core.set_proxy_preset_for_tests(vec![fake.addr().ip().to_string()], fake.addr().port());
@@ -1398,7 +1398,7 @@ mod tests {
         st.folders.incomplete_dir = work.path().join("incomplete").display().to_string();
         st.folders.watch.clear();
         st.network.port_mapping = false;
-        store.save_settings(&st).unwrap();
+        store.save_settings_since(&store.load_settings(), &st).unwrap();
         let options = crate::CoreOptions {
             config_dir: dir.display().to_string(),
             mock: false,

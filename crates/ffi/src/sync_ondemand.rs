@@ -1199,7 +1199,7 @@ mod tests {
             st.folders.torrent_after_add = crate::TorrentFileAction::Leave;
             st.network.port_mapping = false;
             st.network.dht = false;
-            store.save_settings(&st).unwrap();
+            store.save_settings_since(&store.load_settings(), &st).unwrap();
         }
         let c = Core::new(crate::CoreOptions { config_dir: dir.display().to_string(), mock, allow_loopback_trackers: false, forbidden_root: None }).unwrap();
         let t0 = Instant::now();

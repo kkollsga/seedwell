@@ -209,6 +209,8 @@ pub(crate) enum Cmd {
     SetExtraMappedPort(Option<u16>),
     /// Tests only: the actor does nothing else for this long (as a slow commit or a stat of a hung disk would).
     TestStall(std::time::Duration),
+    /// Tests only: the actor does nothing else while the first flag is set, with the second set once it is held.
+    TestHold(std::sync::Arc<std::sync::atomic::AtomicBool>, std::sync::Arc<std::sync::atomic::AtomicBool>),
 }
 
 /// Timed work. Ordered so a `BTreeSet<(Instant, Job)>` is the scheduler.
@@ -239,11 +241,27 @@ enum Job {
     SpaceCheck,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum After {
     Nothing,
     Respawn { force_recheck: bool },
     Remove { delete_files: bool },
+}
+
+impl After {
+    /// What an actor that is already stopping with `self` does once it has gone when `next` is asked for too: the
+    /// stronger of the two. A removal is never undone (the tracker was told, a `remove` call waits for it), and
+    /// asks to delete the files when either did; a restart wins over nothing and rechecks when either asked to.
+    pub(crate) fn then(self, next: After) -> After {
+        match (self, next) {
+            (After::Remove { delete_files: a }, After::Remove { delete_files: b }) => After::Remove { delete_files: a || b },
+            (After::Remove { .. }, _) => self,
+            (_, After::Remove { .. }) => next,
+            (After::Respawn { force_recheck: a }, After::Respawn { force_recheck: b }) => After::Respawn { force_recheck: a || b },
+            (After::Respawn { .. }, After::Nothing) => self,
+            (After::Nothing, _) => next,
+        }
+    }
 }
 
 /// A `remove` call waiting for its torrents to be gone: stopped, files deleted if asked.
@@ -354,6 +372,9 @@ pub(crate) struct Session {
     pub tracker: Option<TrackerHandle>,
     pub dht: Option<seedwell_dht::DhtHandle>,
     pub writer: Writer,
+    /// Resume records handed to the writer, by the number of their batch, until the writer is done with it: a torrent
+    /// started meanwhile must not read the record before them from the store.
+    submitted_resume: HashMap<TorrentId, (u64, Option<ResumeRecord>)>,
     dirty: Dirty,
     /// Torrents and direct downloads removed whose removal may not be stored yet (waiting in `dirty`, or with the
     /// writer). A commit that bypasses the writer (`commit_now`, an add) for one of them first waits for it: else the
@@ -421,6 +442,7 @@ impl Session {
     ) -> Self {
         Self {
             writer: Writer::start(sh.store.clone()),
+            submitted_resume: HashMap::new(),
             applied_policy: sh.policy(),
             sh,
             rx,
@@ -695,13 +717,32 @@ impl Session {
                 }
         }
         b.resume = self.dirty.resume.drain().collect();
+        let resume = b.resume.clone();
         b.peers = self.dirty.peers.drain().collect();
         b.removed = std::mem::take(&mut self.dirty.removed);
         b.stat_deltas = std::mem::take(&mut self.dirty.stats);
         b.placements = std::mem::take(&mut self.dirty.placements);
         b.directs = self.dirty.directs.drain().map(|(_, d)| d).collect();
         b.removed_directs = std::mem::take(&mut self.dirty.removed_directs);
-        self.writer.submit(b);
+        let done = self.writer.committed();
+        self.submitted_resume.retain(|_, (n, _)| *n > done);
+        let n = self.writer.submit(b);
+        for (id, r) in resume {
+            self.submitted_resume.insert(id, (n, r));
+        }
+    }
+
+    /// The newest resume record of `id`: one still waiting to be written (`persist_debounce`), one on its way to the
+    /// store, or the stored one. A torrent started again right after it stopped (a retry, a respawn, a pause and
+    /// resume) must start from what its last run left.
+    pub(crate) fn newest_resume(&self, id: &TorrentId) -> Option<ResumeRecord> {
+        if let Some(r) = self.dirty.resume.get(id) {
+            return r.clone();
+        }
+        if let Some((_, r)) = self.submitted_resume.get(id) {
+            return r.clone();
+        }
+        self.sh.store.load_resume(id).ok().flatten()
     }
 
     /// Statistics deltas for torrents that moved bytes (or seeded) since the last call.
@@ -1033,6 +1074,7 @@ impl Session {
         self.dirty.records.remove(&id);
         self.dirty.counters.remove(&id);
         self.dirty.resume.remove(&id);
+        self.submitted_resume.remove(&id);
         self.dirty.placements.retain(|(i, _)| *i != id);
         self.dirty.files.retain(|(i, _)| *i != id);
         self.dirty.removed.push(id);

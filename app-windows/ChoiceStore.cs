@@ -52,8 +52,11 @@ sealed class ChoiceStore
     /// <summary>Cancel would move a .torrent file to the Recycle Bin (so Shift has something to keep).</summary>
     internal bool HasSource(string id) => Choices.HasSource(id);
 
-    /// <summary>The chooser of <paramref name="id"/> as drawn now.</summary>
-    internal ChooserPage? Page(string id) => Loaded(id)?.View(HasSource(id));
+    /// <summary>
+    /// The chooser of <paramref name="id"/> as drawn now, without its rows: a list reads the rows it draws
+    /// (<see cref="ChooserRows"/>; the list can hold 200 000 files).
+    /// </summary>
+    internal ChooserPage? Page(string id) => Loaded(id)?.Page(HasSource(id), 0, 0);
 
     /// <summary>A click in a chooser: <paramref name="body"/> changes it in the core; everything that shows it draws again.</summary>
     internal void Edit(string id, Action<Chooser> body)
@@ -71,6 +74,7 @@ sealed class ChoiceStore
     {
         CoreCalls.InOrder("chooser start", () => Choices.Confirm(id), () =>
         {
+            ChooserList.Forget(id);
             OnChanged();
             Resolved?.Invoke(id);
             app.Refreshed();
@@ -86,6 +90,7 @@ sealed class ChoiceStore
     {
         CoreCalls.InOrder("chooser cancel", () => Choices.Cancel(id, keepFile), note =>
         {
+            ChooserList.Forget(id);
             OnChanged();
             Resolved?.Invoke(id);
             // A file that could not go never stops the removal: its note is quiet.
@@ -101,6 +106,7 @@ sealed class ChoiceStore
     /// <summary>Start or Cancel resolved <paramref name="id"/> elsewhere (the notifier): what showed it closes; a Cancel's note is quiet.</summary>
     internal void ResolvedElsewhere(string id, CancelNote? note = null)
     {
+        ChooserList.Forget(id);
         OnChanged();
         Resolved?.Invoke(id);
         if (note is CancelNote n) app.Notify(n.Title, n.Body);

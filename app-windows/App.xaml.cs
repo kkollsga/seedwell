@@ -218,6 +218,10 @@ public partial class App : Application
             {
                 flyout = new FlyoutWindow(this);
                 TaskbarWatch.Start(flyout!.Hwnd, TaskbarCreated);
+                // A drive came or went: the core looks at the folders torrents save to (off the UI thread: it reads them).
+                DriveWatch.Start(flyout.Hwnd, () => Task.Run(() => Core.VolumesChanged()));
+                // The PC going to sleep and waking: the core's announces (the Mac's willSleep and didWake).
+                SleepWatch.Start(flyout.Hwnd, () => Core);
             }),
             ("the tray icon", () =>
             {
@@ -603,6 +607,21 @@ public partial class App : Application
     internal FilesStore Files { get; private set; } = null!;
     internal FilesStore MenuFiles { get; private set; } = null!;
 
+    /// <summary>
+    /// QA: waits until <paramref name="done"/> holds, the state a command changes (never a fixed time), looked at every 15 ms
+    /// for up to <paramref name="ms"/>; whether it came.
+    /// </summary>
+    static async Task<bool> Until(Func<bool> done, int ms = 10_000)
+    {
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        while (!done())
+        {
+            if (clock.ElapsedMilliseconds > ms) return false;
+            await Task.Delay(15);
+        }
+        return true;
+    }
+
     /// <summary>The QA command files: what it does is what a click does; it answers with the lists as drawn.</summary>
     async Task<string> QaFiles(string[] w, Func<int, string> arg, RowFinder row, LibraryPane pane)
     {
@@ -611,7 +630,7 @@ public partial class App : Application
         string done = "";
         switch (arg(1))
         {
-            case "toggle" when Torrent() is string t: Files.Toggle(t); await Task.Delay(800); break;
+            case "toggle" when Torrent() is string t: await Files.Toggle(t); break;
             case "click" when Torrent() is string t && Node(t) is uint n:
                 if (pane.ListShown is LibraryList l) l.Files.Click(t, n); else done = "no list; ";
                 break;
@@ -619,7 +638,7 @@ public partial class App : Application
             case "priority" when Torrent() is string t && Node(t) is uint n && Enum.TryParse<FilePriority>(arg(4), out var p): Files.SetPriority(t, n, p); break;
             case "all" when Torrent() is string t: Files.SelectAll(t, arg(3) == "on"); break;
             case "filter" when Torrent() is string t: Files.SetFilter(t, string.Join(' ', w.Skip(3))); break;
-            case "flush" when Torrent() is string t: Files.Flush(t); await Task.Delay(800); break;
+            case "flush" when Torrent() is string t: await Files.Flush(t); break;
             case "menu" when Torrent() is string t:
                 if (flyout is null) { done = "no tray; "; break; }
                 flyout.QaToggleFiles(t);
@@ -645,43 +664,43 @@ public partial class App : Application
         // Types into the one field as a user does, then commits (Return).
         async Task Type(FavoriteTarget target, string text)
         {
-            // The field drawn for it (the sidebar's, the page's) once the redraw placed it.
-            await Task.Delay(500);
-            if (!Equals(f.View.Target, target) || !f.QaType(text)) return;
-            await Task.Delay(200);
+            // The field drawn for it (the sidebar's, the page's) once the redraw placed it; the text sent to the editor
+            // (TextChanged comes after the text is set), then Return.
+            if (!await Until(() => Equals(f.View.Target, target) && f.QaType(target, text))) return;
+            if (!await Until(() => f.QaEditorText == text)) return;
             f.Commit();
-            await Task.Delay(1000);
+            await CoreCalls.Idle();
         }
         // favorite <verb> <tracker> …, tracker-info <tracker> [<verb> …].
         var id = Tracker(verb == "tracker-info" ? arg(1) : arg(2));
         switch (verb, arg(1))
         {
-            case ("favorite", "save") when id is string t: f.SaveAsFavorite(t); await Task.Delay(1200); break;
+            case ("favorite", "save") when id is string t: f.SaveAsFavorite(t); await CoreCalls.Idle(); break;
             case ("favorite", "rename") when id is string t:
                 f.BeginRename(t);
                 await Type(new FavoriteTarget.SidebarName(t), string.Join(' ', w.Skip(3)));
                 break;
-            case ("favorite", "remove") when id is string t: f.AskRemove(t); await Task.Delay(500); break;
-            case ("favorite", "confirm"): f.ConfirmRemoval(); await Task.Delay(1200); break;
+            case ("favorite", "remove") when id is string t: f.AskRemove(t); await Quiet.Settle(LibraryWindow.Content); break;
+            case ("favorite", "confirm"): f.ConfirmRemoval(); await CoreCalls.Idle(); break;
             case ("favorite", "cancel"): f.CancelRemoval(); break;
             case ("tracker-info", _) when id is string t:
                 Library.SelectPlace(new LibraryPlace.Tracker(t));
                 Library.SetTrackerInfo(true);
                 LibraryWindow.Pane.Refresh();
-                await Task.Delay(1200);
-                var page = LibraryWindow.Pane.TrackerPage;
+                // The page, then its first read drawn.
+                await Until(() => LibraryWindow.Pane.TrackerPage is not null);
+                if (LibraryWindow.Pane.TrackerPage is TrackerInfoPage first) await first.Load();
                 switch (arg(2))
                 {
-                    case "limits" when ulong.TryParse(arg(3), out var down) && ulong.TryParse(arg(4), out var up): f.SetLimits(t, down, up); await Task.Delay(1200); break;
+                    case "limits" when ulong.TryParse(arg(3), out var down) && ulong.TryParse(arg(4), out var up): f.SetLimits(t, down, up); await CoreCalls.Idle(); break;
                     case "pex": f.Run(t, new TrackerInfoCommand.SetPex(arg(3) == "on")); await CoreCalls.Idle(); break;
                     case "add":
                         f.Run(t, new TrackerInfoCommand.AddAddress());
-                        await Task.Delay(500);
+                        await CoreCalls.Idle();
                         if (f.View.Target is FavoriteTarget target) await Type(target, string.Join(' ', w.Skip(3)));
                         break;
                 }
-                page?.Load();
-                await Task.Delay(800);
+                if (LibraryWindow.Pane.TrackerPage is TrackerInfoPage page) await page.Load();
                 break;
             case (_, "status"): break;
             default: return "no such command or tracker";
@@ -699,8 +718,9 @@ public partial class App : Application
         // A torrent by part of its name: the window's rows, else the notifier's blocks.
         string? Torrent(string part) => row(part, out _)?.Id
             ?? StartingNotifier?.Page.Blocks.FirstOrDefault(b => b.Title.Contains(part, StringComparison.OrdinalIgnoreCase))?.Id;
-        string Page(string? id) => id is not null && Choices.Page(id) is ChooserPage p
-            ? $"checked {p.CheckedCount}, rows {p.Rows.Length} [{string.Join(", ", p.Rows.Take(12).Select(r => $"{r.Title}:{r.Check}"))}], selected \"{p.SelectedLine}\", awaiting {p.Awaiting}, can start {p.CanConfirm}"
+        string Page(string? id) => id is not null && Choices.Loaded(id) is Chooser c && Choices.Page(id) is ChooserPage p
+            ? $"checked {p.CheckedCount}, rows {p.RowCount} [{string.Join(", ", c.Rows(0, 12).Select(r => $"{r.Title}:{r.Check}"))}], selected \"{p.SelectedLine}\", awaiting {p.Awaiting}, can start {p.CanConfirm}"
+              + $", filter {(p.Filter is null ? "none" : $"\"{p.Filter.Text}\"")}, empty {(p.Empty is null ? "none" : $"\"{p.Empty}\"")}, keys start [{string.Join(" ", p.Buttons.Start?.Keys ?? [])}] cancel [{string.Join(" ", p.Buttons.Cancel.Keys)}], pause {(p.Buttons.Pause is null ? "none" : "shown")}"
             : "no chooser";
         var rest = string.Join(' ', w.Skip(3));
         switch (verb, arg(1))
@@ -709,7 +729,7 @@ public partial class App : Application
                 ChooserDialog.Show(this, t);
                 for (int i = 0; i < 40 && ChooserDialog.Open?.TorrentId != t; i++) await Task.Delay(100);
                 break;
-            case ("chooser", "close"): ChooserDialog.Open?.Close(); await Task.Delay(300); break;
+            case ("chooser", "close"): ChooserDialog.Open?.Close(); await Until(() => ChooserDialog.Open is null); break;
             // focus-first: its first button takes the keyboard. focused: what has it.
             case ("chooser", "focus-first") when ChooserDialog.Open is ChooserDialog cf: cf.QaFocusFirstButton(); await Quiet.Settle(LibraryWindow.Content); return $"focus \"{cf.QaFocused}\"";
             case ("chooser", "focused") when ChooserDialog.Open is ChooserDialog cq: await Quiet.Settle(LibraryWindow.Content); return $"focus \"{cq.QaFocused}\"";
@@ -718,11 +738,35 @@ public partial class App : Application
                 var cid = ChooserDialog.Open!.TorrentId;
                 if (Choices.Loaded(cid)?.FindRow(string.Join(' ', w.Skip(2))) is string r) Choices.Edit(cid, c => c.Toggle(r)); else return "no such row";
                 break;
+            // The list as drawn (lazy: how many rows were read and drawn), a row brought into view (end: the last), a folder's
+            // chevron, the filter field's text typed and Escape in it, and Pause.
+            case ("chooser", "list"): await Quiet.Settle(LibraryWindow.Content); return ChooserList.QaDescribe("window");
+            case ("chooser", "show-row"): return await ChooserList.QaShow("window", arg(2) == "end" ? -1 : int.Parse(arg(2))) + "; " + ChooserList.QaDescribe("window");
+            case ("chooser", "open-all"): Choices.Edit(ChooserDialog.Open!.TorrentId, c => c.OpenAll()); break;
+            case ("chooser", "fold"):
+                var fid = ChooserDialog.Open!.TorrentId;
+                if (Choices.Loaded(fid)?.FindRow(string.Join(' ', w.Skip(2))) is string fr) Choices.Edit(fid, c => c.ToggleFolded(fr)); else return "no such row";
+                break;
+            case ("chooser", "filter"):
+                // (The field's TextChanged comes after its text is set: done once the core has it.)
+                var typed = string.Join(' ', w.Skip(2));
+                var tid = ChooserDialog.Open!.TorrentId;
+                ChooserDialog.Open!.QaFilter(typed);
+                await Until(() => Choices.Page(tid)?.Filter?.Text == typed);
+                break;
+            case ("chooser", "escape"): ChooserDialog.Open!.QaFilterEscape(); break;
+            // chooser keys <window|held|starting> <torrent> <text>: typed key by key into that surface's filter field.
+            case ("chooser", "keys"):
+                var ksurface = arg(2);
+                var kid = ksurface == "window" ? ChooserDialog.Open?.TorrentId : Torrent(arg(3));
+                if (kid is null) return "no such torrent";
+                return await ChooserList.QaKeys(ksurface, kid, string.Join(' ', w.Skip(4)), Choices);
+            case ("chooser", "pause"): ChooserDialog.Open!.Pause(); await Until(() => ChooserDialog.Open is null); break;
             case ("chooser", "pick") when Enum.TryParse<ChooserPick>(arg(2), out var pick): Choices.Edit(ChooserDialog.Open!.TorrentId, c => c.ApplyPick(pick)); break;
             case ("chooser", "category") when SeedwellFfiMethods.CategoryChoices(Category.Other).FirstOrDefault(c => string.Equals(c.Title, arg(2), StringComparison.OrdinalIgnoreCase)) is CategoryChoice cc:
-                Choices.ChangeCategory(ChooserDialog.Open!.TorrentId, cc.Category); await Task.Delay(800); break;
-            case ("chooser", "start"): Choices.Confirm(ChooserDialog.Open!.TorrentId); await Task.Delay(1000); break;
-            case ("chooser", "cancel"): Choices.Cancel(ChooserDialog.Open!.TorrentId, arg(2) == "keep"); await Task.Delay(1000); break;
+                Choices.ChangeCategory(ChooserDialog.Open!.TorrentId, cc.Category); await CoreCalls.Idle(); break;
+            case ("chooser", "start"): Choices.Confirm(ChooserDialog.Open!.TorrentId); await CoreCalls.Idle(); break;
+            case ("chooser", "cancel"): Choices.Cancel(ChooserDialog.Open!.TorrentId, arg(2) == "keep"); await CoreCalls.Idle(); break;
             case ("held", "toggle") when Torrent(arg(2)) is string t:
                 ToggleHeld(t);
                 for (int i = 0; i < 30 && Choices.Page(t) is null; i++) await Task.Delay(100);
@@ -731,10 +775,15 @@ public partial class App : Application
             case ("starting", "show"): StartingNotifier?.QaShow(); break;
             case ("starting", "close"): StartingNotifier?.QaClose(); break;
             case ("starting", "shift"): Choosing.QaShift = arg(2) switch { "on" => true, "off" => false, _ => null }; break;
-            case ("starting", "chevron") when Torrent(arg(2)) is string t: StartingNotifier?.QaChevron(t); await Task.Delay(800); break;
-            case ("starting", var action) when action is "ok" or "start-now" or "cancel" or "title" or "category" or "all" or "none" or "open" or "toggle" && Torrent(arg(2)) is string t:
+            // What they start is on the core's lane; a block opened on its files waits for its chooser to be read.
+            case ("starting", "chevron") when Torrent(arg(2)) is string t:
+                StartingNotifier?.QaChevron(t);
+                await CoreCalls.Idle();
+                if (StartingNotifier?.QaExpanded(t) == true) await Until(() => Choices.Page(t) is not null);
+                break;
+            case ("starting", var action) when action is "ok" or "start-now" or "pause" or "cancel" or "title" or "category" or "all" or "none" or "open" or "toggle" && Torrent(arg(2)) is string t:
                 StartingNotifier?.QaAction(action, t, rest);
-                await Task.Delay(800);
+                await CoreCalls.Idle();
                 break;
             case (_, "status" or ""): break;
             default: return "no such command or row";
@@ -1353,6 +1402,24 @@ public partial class App : Application
                         _ => new LibraryPlace.Downloads(),
                     });
                     break;
+                // The list's rows drawn again so far because file lists changed (a list opened or closed, every one closed).
+                case "list-drawn": result = pane.ListDrawn is (int ld, int la) ? $"list drawn {ld} of {la}" : "no list"; break;
+                // A row of the list as it is drawn (title, pill, status line, detail): the first whose title holds the words.
+                // A sleep or wake message, as WM_POWERBROADCAST gives it to the window's handler (SleepWatch.Handle); selftest: the mapping's promises.
+                case "sleep":
+                    result = Arg(1) switch
+                    {
+                        "selftest" => SleepWatch.SelfTest(),
+                        "suspend" => $"call {SleepWatch.Handle(SleepWatch.PBT_APMSUSPEND)}",
+                        "resume-suspend" => $"call {SleepWatch.Handle(SleepWatch.PBT_APMRESUMESUSPEND)}",
+                        "resume-automatic" => $"call {SleepWatch.Handle(SleepWatch.PBT_APMRESUMEAUTOMATIC)}",
+                        _ => "sleep suspend|resume-suspend|resume-automatic|selftest",
+                    };
+                    break;
+                case "list-row": result = pane.QaListRow(string.Join(' ', Enumerable.Range(1, 8).Select(Arg).Where(a => a.Length > 0))); break;
+                case "files-redrew":
+                    result = $"files redrew {LibraryList.FilesRedrew}";
+                    break;
                 // The file lists (the core's FileLists): describe | toggle <row> | click <row> <file> | check <row> <file> |
                 // priority <row> <file> High|Normal|Low | all <row> on|off | filter <row> <text> | flush <row> | menu <row>
                 // (the tray's chevron) | menu-check <row> <file>. A row by part of its title, a file by part of its name.
@@ -1547,9 +1614,21 @@ public partial class App : Application
                         case "made": result = $"made {SettingsPage.Made}; "; break;
                         case "row": result = sp2.QaRow(Arg(2)) + "; "; break;
                         case "set": result = sp2.QaSet(Arg(2), w.Skip(3).ToArray()) + "; "; sp2.QaSaveNow(); await CoreCalls.Idle(); break;
+                        // Every chip drawn, with its tooltip as drawn and the core's Help (SettingsPage.QaChipTips).
+                        case "chip-tips": result = sp2.QaChipTips() + "; "; break;
+                        // set-after-limit <KiB/s> <row> <value...>: the download limit changed elsewhere (the menu's core call,
+                        // as an agent's settings set), then the page saves another row before it can read the file again (the
+                        // UI thread is held while the limit is saved, so the file watcher's reload waits behind this command).
+                        case "set-after-limit":
+                            var kib = ulong.Parse(Arg(2));
+                            Task.Run(() => Core.SetLimits(kib * 1024, null)).Wait();
+                            result = sp2.QaSet(Arg(3), w.Skip(4).ToArray()) + "; ";
+                            sp2.QaSaveNow();
+                            await CoreCalls.Idle();
+                            break;
                         // The rules editor: rules [status | section rules|trackers | select <title> | add | remove | save | revert |
                         // move <from> <to> | new-tracker <host>]; its rows are set with set <row> as Settings' are.
-                        case "rules": result = sp2.QaRulesCommand(w.Skip(2).ToArray()) + "; "; sp2.QaSaveNow(); await CoreCalls.Idle(); result += sp2.QaRules() + "; "; break;
+                        case "rules": result = sp2.QaRulesCommand(w.Skip(2).ToArray()) + "; "; sp2.QaSaveNow(); await CoreCalls.Idle(); await sp2.QaRulesRead(); result += sp2.QaRules() + "; "; break;
                     }
                     await Quiet.Settle(LibraryWindow.Content);
                     result += sp2.QaDescribe();
@@ -1567,8 +1646,8 @@ public partial class App : Application
                 // A click on a notice's button: notice-action <action id> (the last notice that has buttons).
                 case "notice-action":
                     if (Notifier?.Posted.LastOrDefault(n => n.Actions.Length > 0) is not Notice withButtons) { result = "no notice with buttons; "; break; }
+                    // Its decision goes to the core's lane (Notifier.Decide).
                     Notifier.Clicked(Notifier.ClickArg(withButtons.Click), Arg(1));
-                    await Task.Delay(500);
                     await CoreCalls.Idle();
                     result = $"clicked {Arg(1)} on \"{withButtons.Title}\" [{string.Join(", ", withButtons.Actions.Select(a => a.Id))}]";
                     break;
@@ -1579,8 +1658,10 @@ public partial class App : Application
                     break;
                 // The question the core asks, in a QA run waiting for its answer: prompt status | yes | no.
                 case "prompt":
+                    // An answer lets the asker go on: the question waiting changes (to the next one, or none).
+                    var asked = Prompts.Waiting;
                     if (Arg(1) is "yes" or "no") result = Prompts.QaAnswer(Arg(1) == "yes") ? "answered; " : "nothing asked; ";
-                    await Task.Delay(500);
+                    if (result.StartsWith("answered")) await Until(() => Prompts.Waiting != asked);
                     result += $"waiting \"{Prompts.Waiting ?? ""}\"";
                     break;
                 // The settings banner as the core gives it, outside Settings.
@@ -1590,8 +1671,7 @@ public partial class App : Application
                 // Play on a row as its Play button does (a QA run starts no player: it logs play-url): the note shown after.
                 case "play":
                     if (Row(Arg(1), out _) is not ListRow played) { result = "no such row"; break; }
-                    Player.Play(this, played.Transfer);
-                    await Task.Delay(1500);
+                    await Player.Play(this, played.Transfer);
                     result = $"note \"{pane.NoteShown ?? ""}\"";
                     break;
                 // The keyboard's place kept over a redraw, in the surface named (FocusKeeper.QaWalk): settings (every tab) | add | edit |
@@ -1622,9 +1702,17 @@ public partial class App : Application
                     Shell.Start(new System.Diagnostics.ProcessStartInfo("cmd.exe", "/c exit") { UseShellExecute = false, CreateNoWindow = true });
                     result = "asked";
                     break;
-                // The watchdog: selftest (the detector's promises); hold <ms> <times> [capture]: the UI thread held again and again, a beat getting through between two.
+                // The watchdog: selftest (the detector's promises); hold <ms> <times> [capture]: the UI thread held again and again, a beat getting through between two;
+                // step <ms>: held once inside a named long step (HangWatch.Doing), as a launch step or the library's model is.
                 case "hangwatch":
                     if (Arg(1) == "selftest") result = HangDetectorSelfTest.Run();
+                    if (Arg(1) == "step")
+                    {
+                        HangWatch.Doing = "a qa step";
+                        try { Thread.Sleep(int.Parse(Arg(2))); }
+                        finally { HangWatch.Doing = ""; }
+                        result = "held in a step";
+                    }
                     if (Arg(1) == "hold")
                     {
                         var holdMs = int.Parse(Arg(2));
@@ -1756,14 +1844,12 @@ public partial class App : Application
                             if (CardAt(Arg(2)) is not ChatMessageCard fc || !int.TryParse(Arg(3), out var fi) || fi < 0 || fi >= fc.Files.Length) { result = "no such file; "; break; }
                             var cardFile = fc.Files[fi];
                             if (!Enum.TryParse<ChatFileActionKind>(Arg(4), out var kind) || cardFile.Actions.All(a => a.Kind != kind)) { result = $"no {Arg(4)} on it ({string.Join(",", cardFile.Actions.Select(a => a.Kind))}); "; break; }
-                            cp.Attachments.RunFile(fc.Place, cardFile, kind, cp.Update);
-                            await Task.Delay(1500);
+                            await cp.Attachments.RunFile(fc.Place, cardFile, kind, cp.Update);
                             result = $"asked \"{ChatAttachments.Asked ?? ""}\"; ";
                             break;
                         case "image":
                             if (CardAt(Arg(2)) is not ChatMessageCard ic || !int.TryParse(Arg(3), out var ii) || ii < 0 || ii >= ic.Images.Length) { result = "no such image; "; break; }
-                            if (Arg(4) == "fetch") cp.Attachments.Fetch(ic.Place, ic.Images[ii].Hash, cp.Update); else cp.Attachments.OpenImage(ic.Place, ic.Images[ii].Hash);
-                            await Task.Delay(1000);
+                            if (Arg(4) == "fetch") await cp.Attachments.Fetch(ic.Place, ic.Images[ii].Hash, cp.Update); else await cp.Attachments.OpenImage(ic.Place, ic.Images[ii].Hash);
                             break;
                         case "tag":
                             if (CardAt(Arg(2))?.TagMenu?.Entries.OfType<ChatPageMenuEntry.Item>().FirstOrDefault(t => t.Title.StartsWith(Arg(3))) is not ChatPageMenuEntry.Item tagItem) { result = "no such tag; "; break; }
@@ -1796,7 +1882,8 @@ public partial class App : Application
                     if (pane.SyncPage is not FolderSyncPage page) { result = "no page"; break; }
                     switch (Arg(1))
                     {
-                        case "press": result = page.QaPress(Arg(2), w.Length > 3 ? FolderId(Arg(3)) : null) + "; "; break;
+                        case "press": result = await page.QaPress(Arg(2), w.Length > 3 ? FolderId(Arg(3)) : null) + "; "; break;
+                        case "press-twice": result = await page.QaPressTwice(Arg(2)) + "; "; break;
                         case "member": result = await page.QaMemberPress(Arg(2), string.Join(' ', w.Skip(3))) + "; "; break;
                         case "members": await page.QaLoadMembers(); break;
                         case "trash": page.QaTrash(Arg(2) == "on"); break;
@@ -1994,7 +2081,7 @@ public partial class App : Application
                 // | use-custom | replace on|off | guide on|off | copied <text> (as a new text on the clipboard: QA never reads the real one) |
                 // remove | faster | hover on|off.
                 case "proxy-window":
-                    if (Arg(1) == "open") { Proxy.OpenWindow(); await Task.Delay(300); await Quiet.Settle(LibraryWindow.Content); }
+                    if (Arg(1) == "open") { Proxy.OpenWindow(); await Until(() => ProxyWindow.Open?.QaShown == true); await Quiet.Settle(LibraryWindow.Content); }
                     // A window that failed to open or was closed: what it does with a new copy (nothing).
                     else if (Arg(1) == "last") { ProxyWindow.QaLast?.QaCopied(string.Join(' ', w.Skip(2))); result = ProxyWindow.QaLast?.QaDescribe() ?? "no window yet"; break; }
                     else if (ProxyWindow.Open is not ProxyWindow pw) { result = "not open"; break; }
@@ -2019,7 +2106,7 @@ public partial class App : Application
                     break;
                 // The Country list, as the window's button opens it: open | key <letter or Enter or Down> | choose <index> | shot <name> | status.
                 case "proxy-countries":
-                    if (Arg(1) == "open") { ProxyWindow.Open?.QaOpenCountries(); await Task.Delay(300); await Quiet.Settle(LibraryWindow.Content); }
+                    if (Arg(1) == "open" && ProxyWindow.Open?.QaOpenCountries() is Flyout countries) { await Until(() => countries.IsOpen); await Quiet.Settle(LibraryWindow.Content); }
                     if (Proxy.QaCountries is not (ListView cl, var ckey, var cchoose)) { result = "no list"; break; }
                     if (Arg(1) == "key" && Enum.TryParse<Windows.System.VirtualKey>(Arg(2), out var ck)) ckey(ck);
                     if (Arg(1) == "choose") cchoose(int.Parse(Arg(2)));
@@ -2045,7 +2132,7 @@ public partial class App : Application
                     if (pane.Model?.Page != LibraryPage.FolderSync) { Library.SelectPlace(new LibraryPlace.FolderSync()); pane.Refresh(); }
                     if (pane.SyncPage is not FolderSyncPage rp) { result = "no page"; break; }
                     if (verb == "reach-recheck") await Task.Run(() => Reach.Recheck());
-                    if (verb == "reach-allow") { rp.QaAllow(Arg(1) == "no"); await Task.Delay(500); }
+                    if (verb == "reach-allow") await rp.QaAllow(Arg(1) == "no");
                     rp.PollReach();
                     await Quiet.Settle(LibraryWindow.Content);
                     var rm = Reach.Model();

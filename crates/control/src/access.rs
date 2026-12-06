@@ -666,16 +666,24 @@ impl AccessDesk {
     fn apply(&self, want: &Want) -> Result<String, String> {
         match want {
             Want::Level(p) => {
-                let mut cfg = self.state.config();
-                let level = cfg.agents.permission;
-                if level == Permission::Off {
+                let mut was = Permission::Off;
+                self.state.update_config(
+                    |cfg| {
+                        was = cfg.agents.permission;
+                        if was == Permission::Off || was >= *p {
+                            return Ok(false);
+                        }
+                        cfg.agents.permission = *p;
+                        Ok(true)
+                    },
+                    |e| format!("the settings could not be saved: {e}"),
+                )?;
+                if was == Permission::Off {
                     return Err("agent access is switched off in Settings › Agents; turn it on there first".into());
                 }
-                if level >= *p {
-                    return Ok(format!("agent permission is {} already", level_name(level)));
+                if was >= *p {
+                    return Ok(format!("agent permission is {} already", level_name(was)));
                 }
-                cfg.agents.permission = *p;
-                self.state.save_config(&cfg).map_err(|e| format!("the settings could not be saved: {e}"))?;
                 Ok(format!("agent permission is {} now", level_name(*p)))
             }
             Want::DevBuilds => {

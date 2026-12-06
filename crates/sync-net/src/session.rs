@@ -179,21 +179,38 @@ pub struct DialPlan<'a> {
     pub utp: Option<&'a UtpSocket>,
     /// TCP may be used (tests turn it off to force uTP).
     pub tcp: bool,
+    /// **Tests:** TCP and uTP at once whatever the address, as for an Internet one (devices on one loopback).
+    pub both: bool,
+    /// **Tests:** a refused TCP connect says so this much later (Windows tries a refused SYN again for about 2 s).
+    pub refused_after: Duration,
 }
 
 /// Connects to `addr`, sends the session magic and runs the TLS handshake as the client. A LAN address is
 /// dialed over TCP only (throughput); any other over TCP and uTP at once, and the first finished handshake
 /// wins (the other is dropped). With `expect`, a peer with another key is refused (an address that now
 /// belongs to someone else).
+///
+/// A TCP connect that is refused ends the dial: the host at that address answered, and nothing listens at its port
+/// (the device quit, or another program has the address now). The uTP attempt to the same address and port is not
+/// waited for: a refused datagram is not reported on every system (an unconnected UDP socket hears no ICMP on macOS;
+/// some adapters send none), so it would wait out its handshake, [`HANDSHAKE_TIMEOUT`], and a fetch whose file only
+/// that device has would wait as long for a device that is gone. A NAT that refuses for the device behind it is no
+/// loss: that device is reached by hole punching (its own uTP dial) or a relay once direct dials fail.
 pub async fn dial(tls: &Tls, plan: DialPlan<'_>, addr: SocketAddr, expect: Option<DeviceId>) -> io::Result<Connected> {
     let use_tcp = plan.tcp;
-    let utp = plan.utp.filter(|_| !plan.tcp || !is_lan(addr.ip()));
+    let utp = plan.utp.filter(|_| !plan.tcp || plan.both || !is_lan(addr.ip()));
+    let tcp = async {
+        let r = dial_tcp(tls, addr).await;
+        if r.as_ref().is_err_and(refused) && !plan.refused_after.is_zero() {
+            tokio::time::sleep(plan.refused_after).await;
+        }
+        r
+    };
     let c = match (use_tcp, utp) {
-        (true, None) => dial_tcp(tls, addr).await?,
+        (true, None) => tcp.await?,
         (false, Some(u)) => dial_utp(tls, u, addr).await?,
         (false, None) => return Err(io::Error::new(io::ErrorKind::Unsupported, "no transport to dial with")),
         (true, Some(u)) => {
-            let tcp = dial_tcp(tls, addr);
             let utp = dial_utp(tls, u, addr);
             tokio::pin!(tcp, utp);
             let (mut tcp_done, mut utp_done) = (false, false);
@@ -201,6 +218,8 @@ pub async fn dial(tls: &Tls, plan: DialPlan<'_>, addr: SocketAddr, expect: Optio
                 let err = tokio::select! {
                     r = &mut tcp, if !tcp_done => match r {
                         Ok(c) => break c,
+                        // Nothing listens there: uTP to the same port would only wait out its handshake.
+                        Err(e) if refused(&e) => return Err(e),
                         Err(e) => { tcp_done = true; e }
                     },
                     r = &mut utp, if !utp_done => match r {
@@ -215,6 +234,11 @@ pub async fn dial(tls: &Tls, plan: DialPlan<'_>, addr: SocketAddr, expect: Optio
         }
     };
     check_expected(c, expect)
+}
+
+/// The host at the address answered that nothing listens at the port.
+fn refused(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::ConnectionRefused
 }
 
 /// What an accepted connection asked for.

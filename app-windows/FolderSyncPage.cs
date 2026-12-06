@@ -37,6 +37,10 @@ sealed class FolderSyncPage
     SyncMember[] members = [];
     SyncConflict[] conflicts = [];
     SyncPageModel? model;
+    // The held deletes' answer (Delete Everywhere, Restore Files) on its way: their buttons are drawn disabled and a
+    // second press is not sent. The core refuses a second answer ("nothing held"), which was an alert right after the
+    // first one's success (a double-click, or Restore while a confirmed Delete Everywhere ran).
+    bool answering;
     string drawn = "";
     // The page's structure as drawn (the model's Structure): while it stays, a new model only changes values, which the
     // setters below put into the elements drawn, instead of the page being built again.
@@ -231,7 +235,7 @@ sealed class FolderSyncPage
         if (n.Action is SyncReachAction action)
         {
             var b = new Button { Content = action.Title, IsEnabled = !reachRunning, VerticalAlignment = VerticalAlignment.Center };
-            b.Click += (_, _) => AllowThrough(action);
+            b.Click += (_, _) => _ = AllowThrough(action);
             Grid.SetColumn(b, 1);
             line.Children.Add(b);
         }
@@ -241,7 +245,7 @@ sealed class FolderSyncPage
 
     /// <summary>The notice's action: the core's command, elevated, off the UI thread. The user saying No to UAC changes nothing: no
     /// recheck, which would read the same rule and take it for a policy. Any other ending has the core read the rule again.</summary>
-    async void AllowThrough(SyncReachAction action)
+    async Task AllowThrough(SyncReachAction action)
     {
         reachRunning = true;
         DrawReach();
@@ -271,13 +275,11 @@ sealed class FolderSyncPage
     }
 
     /// <summary>QA: the action as the button runs it, with UAC's answer given: never the real command.</summary>
-    internal void QaAllow(bool userSaysNo)
+    internal Task QaAllow(bool userSaysNo)
     {
-        if (reachModel?.Notice?.Action is SyncReachAction action)
-        {
-            reachStart = _ => { if (userSaysNo) throw new Win32Exception(1223); };
-            AllowThrough(action);
-        }
+        if (reachModel?.Notice?.Action is not SyncReachAction action) return Task.CompletedTask;
+        reachStart = _ => { if (userSaysNo) throw new Win32Exception(1223); };
+        return AllowThrough(action);
     }
 
     /// <summary>The banner as drawn (QA).</summary>
@@ -395,6 +397,11 @@ sealed class FolderSyncPage
     {
         var s = new StackPanel { Padding = new Thickness(26, 22, 26, 22) };
         s.Children.Add(Header(p));
+        // Deletes held for the user: first under the header, above everything else, while they wait.
+        if (p.Deletes is SyncPageDeletes d)
+        {
+            s.Children.Add(DeletesBox(d, p.FolderId));
+        }
         if (p.Gone.Length > 0 || p.Reshare is not null)
         {
             s.Children.Add(Away(p));
@@ -517,6 +524,39 @@ sealed class FolderSyncPage
             s.Children.Add(line);
         }
         return s;
+    }
+
+    /// <summary>
+    /// The deletes held in the folder (SPEC 7G.2, Mass deletes): the warning symbol and the title in bold, what holding
+    /// them means, then the core's buttons in its order (Stop Syncing…, Delete Everywhere…, which asks first, and Restore
+    /// Files), the last the default: nothing is lost by it.
+    /// </summary>
+    UIElement DeletesBox(SyncPageDeletes d, string folderId)
+    {
+        var s = new StackPanel { Spacing = 8 };
+        var top = new Grid { ColumnSpacing = 8 };
+        top.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        top.ColumnDefinitions.Add(new ColumnDefinition());
+        top.Children.Add(new FontIcon { Glyph = "", FontSize = 14, Foreground = Res("SystemFillColorCautionBrush"), VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(0, 2, 0, 0) });
+        var title = new TextBlock { Text = d.Title, FontWeight = FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap };
+        Grid.SetColumn(title, 1);
+        top.Children.Add(title);
+        s.Children.Add(top);
+        var text = Faint(d.Text);
+        text.Margin = new Thickness(22, 0, 0, 0);
+        s.Children.Add(text);
+        var buttons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, HorizontalAlignment = HorizontalAlignment.Right };
+        for (int i = 0; i < d.Buttons.Length; i++)
+        {
+            var b = PageButton(d.Buttons[i], folderId);
+            if (i == d.Buttons.Length - 1) b.Style = (Style)Application.Current.Resources["AccentButtonStyle"];
+            buttons.Children.Add(b);
+        }
+        s.Children.Add(buttons);
+        var box = Box(s);
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(box, d.Title);
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetLiveSetting(box, Microsoft.UI.Xaml.Automation.Peers.AutomationLiveSetting.Assertive);
+        return box;
     }
 
     /// <summary>Devices gone from the folder, each with its Remove…, then Share Again: one quiet box.</summary>
@@ -721,7 +761,7 @@ sealed class FolderSyncPage
 
     Button PageButton(SyncPageButton b, string folderId)
     {
-        var button = new Button { Content = b.Title, VerticalAlignment = VerticalAlignment.Center };
+        var button = new Button { Content = b.Title, VerticalAlignment = VerticalAlignment.Center, IsEnabled = !(answering && Answers(b.Command)) };
         Help(button, b.Help);
         if (b.AccessibilityLabel is string label)
         {
@@ -774,6 +814,22 @@ sealed class FolderSyncPage
     }
 
     // ----------------------------------------------------------------------------------------------- commands
+
+    static bool Answers(SyncPageCommand c) => c is SyncPageCommand.DeleteEverywhere or SyncPageCommand.RestoreFiles;
+
+    /// <summary>The held deletes' answer: one at a time, its buttons disabled from the press until it is drawn.</summary>
+    Task Answer(SyncPageCommand command, SyncFolder f, Func<Task<SyncAlert?>> work, Func<SyncAlert?, SyncAlert?> ok)
+    {
+        if (answering)
+        {
+            AppLog.Write($"sync page: {command.GetType().Name} not sent, an answer is on its way");
+            return Task.CompletedTask;
+        }
+        answering = true;
+        AppLog.Write($"sync page answers: {command.GetType().Name} {f.Name}");
+        Redraw();
+        return Background(work, ok, e => SeedwellFfiMethods.SyncDeletesFailed(f.Name, e), () => { answering = false; return Task.CompletedTask; });
+    }
 
     void Press(SyncPageButton b, string folderId)
     {
@@ -895,6 +951,14 @@ sealed class FolderSyncPage
                     }
                 }));
                 break;
+            case SyncPageCommand.DeleteEverywhere:
+                if (f is null) break;
+                call = Answer(command, f, async () => { await app.Core.SyncDeleteEverywhere(f.Id); return null; }, _ => null);
+                break;
+            case SyncPageCommand.RestoreFiles:
+                if (f is null) break;
+                call = Answer(command, f, () => app.Core.SyncRestoreFiles(f.Id), alert => alert);
+                break;
             case SyncPageCommand.RevealConflict rc:
                 Explorer($"/select,\"{rc.Path}\"");
                 break;
@@ -935,35 +999,46 @@ sealed class FolderSyncPage
 
     // --------------------------------------------------------------------------------------------------- QA
 
-    /// <summary>QA: what a click on the page's button, or a list row's menu item, titled <paramref name="title"/> would run (the question confirmed).</summary>
-    internal string QaPress(string title, string? rowId = null)
+    /// <summary>
+    /// QA: what a click on the page's button, or a list row's menu item, titled <paramref name="title"/> would run (the
+    /// question confirmed), done once the work it starts is (the core call, its alert, the page read again).
+    /// </summary>
+    internal async Task<string> QaPress(string title, string? rowId = null)
     {
         if (model is null) return "no model";
         if (rowId is not null)
         {
             var row = model.Folders.FirstOrDefault(r => r.Id == rowId || r.Title == rowId);
             if (row?.Menu.OfType<SyncPageMenuEntry.Item>().FirstOrDefault(i => i.Title.StartsWith(title)) is not SyncPageMenuEntry.Item it) return "no such item";
-            Run(it.Command, row.Id);
+            await Run(it.Command, row.Id);
             return $"ran {it.Command.GetType().Name}{(it.Question is null ? "" : " (asked)")}";
         }
         if (model.Page is not SyncFolderPage p) return "no page";
         if (model.Add is SyncMenuItem add && add.Title.StartsWith(title))
         {
-            Run(new SyncPageCommand.AddFolder(), null);
+            await Run(new SyncPageCommand.AddFolder(), null);
             return "ran AddFolder";
         }
-        var b = p.Buttons.Concat([p.Reveal]).Concat(p.Gone.Select(g => g.Button)).Concat(p.Reshare is null ? [] : [p.Reshare.Button]).FirstOrDefault(x => x.Title.StartsWith(title));
+        var b = p.Buttons.Concat([p.Reveal]).Concat(p.Deletes?.Buttons ?? []).Concat(p.Gone.Select(g => g.Button)).Concat(p.Reshare is null ? [] : [p.Reshare.Button]).FirstOrDefault(x => x.Title.StartsWith(title));
         if (b is null)
         {
             if (p.Removal is SyncMenuConfirm r && (r.RemoveTitle.StartsWith(title) || r.CancelTitle.StartsWith(title)))
             {
-                Run(r.RemoveTitle.StartsWith(title) ? new SyncPageCommand.Remove() : new SyncPageCommand.CancelRemove(), p.FolderId);
+                await Run(r.RemoveTitle.StartsWith(title) ? new SyncPageCommand.Remove() : new SyncPageCommand.CancelRemove(), p.FolderId);
                 return $"ran {(r.RemoveTitle.StartsWith(title) ? "Remove" : "CancelRemove")}";
             }
             return "no such button";
         }
-        Run(b.Command, p.FolderId);
-        return $"ran {b.Command.GetType().Name}{(b.Question is null ? "" : " (asked)")}";
+        await Run(b.Command, p.FolderId);
+        return $"ran {b.Command.GetType().Name}{(b.Question is null ? "" : $" (asked \"{b.Question.Title}\"{(b.Question.Destructive ? ", destructive" : "")})")}";
+    }
+
+    /// <summary>QA: a double-click on a page button: the second press comes before the first one's work is done.</summary>
+    internal async Task<string> QaPressTwice(string title)
+    {
+        var first = QaPress(title);
+        var second = QaPress(title);
+        return $"{await first} / {await second}";
     }
 
     /// <summary>QA: a member's menu item by its device id and title, as its click after the question (a disabled one does not run).</summary>
@@ -1002,6 +1077,7 @@ sealed class FolderSyncPage
         if (model.Empty is SyncPageEmpty e) return $"empty \"{e.Text}\", add {(e.Add is null ? "none" : $"\"{e.Add.Title}\"")}";
         var p = model.Page;
         return $"folders [{string.Join(", ", model.Folders.Select(f => f.Title))}], add {(model.Add is null ? "none" : $"\"{model.Add.Title}\"")}, selected {model.Selected}"
-            + (p is null ? "" : $", title \"{p.Title}\", buttons [{string.Join(", ", p.Buttons.Select(b => b.Title))}], status \"{p.Status}\", members {p.Members.Rows.Length} \"{p.Members.Title}\", removal {(p.Removal is null ? "none" : $"\"{p.Removal.Question}\" trash {p.Removal.Trash}")}");
+            + (p is null ? "" : $", title \"{p.Title}\", buttons [{string.Join(", ", p.Buttons.Select(b => b.Title))}], status \"{p.Status}\", members {p.Members.Rows.Length} \"{p.Members.Title}\", removal {(p.Removal is null ? "none" : $"\"{p.Removal.Question}\" trash {p.Removal.Trash}")}"
+                + $", deletes {(p.Deletes is null ? "none" : $"\"{p.Deletes.Title}\" [{string.Join(", ", p.Deletes.Buttons.Select(b => b.Title))}]")}");
     }
 }

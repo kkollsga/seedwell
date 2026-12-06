@@ -12,7 +12,7 @@
   the network either (no DHT, PEX, LSD, UPnP or NAT-PMP).
 
   Checks: render, handoff, separate, gate, selection, keys, removal, info, alert, trash, choice, move, add, chat,
-  dialogs, newchannel, links, tray, scheme, rendezvous, follow, firewall, proxy, proxysecrets, navpane, listen, readonly, adminremove, folders, chatpage, chatslowdisk, platform, slowstart, damaged, notices, settingspage, requests, files, chooser, play, favorites, rules, cloudfiles, ondemand, ondemandfetch, ondemandpin, ondemandchanges, ondemandwrites, ondemandstale, ondemandfirst, ondemandbusy, startturns, shotturns, addbigfolder, timeleft, hangwatch, shareopening, shellstarts, addlink, dialogfocus, focuswalk, leaks, notray, settings, quit (all of them: all, the default).
+  dialogs, newchannel, links, tray, scheme, rendezvous, follow, firewall, proxy, proxysecrets, navpane, listen, readonly, adminremove, folders, chatpage, chatslowdisk, platform, slowstart, damaged, notices, settingspage, requests, files, chooser, play, favorites, rules, cloudfiles, ondemand, ondemandfetch, ondemandpin, ondemandchanges, ondemandwrites, ondemandstale, ondemandfirst, ondemandbusy, startturns, shotturns, addbigfolder, timeleft, netdrive, sleepwake, hangwatch, shareopening, shellstarts, addlink, dialogfocus, focuswalk, leaks, notray, settingskeep, settings, quit (all of them: all, the default).
   By name only, not in all: interactive (the first seconds of a large add, measured against the user's limits; see the check).
   -Build builds the app first (build.ps1; -CoreProfile Debug builds its core from the debug test build, as CI does).
   -Out keeps the pictures in <dir> (default: a temp folder, printed).
@@ -35,7 +35,7 @@ $Repo = Split-Path $App -Parent
 $Exe = Join-Path $App 'bin\x64\Release\net10.0-windows10.0.19041.0\win-x64\Seedwell.exe'
 $Cli = Join-Path $Repo 'target\debug\seedwell.exe'
 $Fixtures = Join-Path $Repo 'crates\metainfo\tests\fixtures'
-$All = @('render', 'handoff', 'separate', 'gate', 'selection', 'keys', 'removal', 'info', 'alert', 'trash', 'choice', 'move', 'add', 'chat', 'dialogs', 'groups', 'syncinplace', 'clisettings', 'restart', 'newchannel', 'links', 'tray', 'scheme', 'rendezvous', 'follow', 'firewall', 'proxy', 'proxysecrets', 'navpane', 'listen', 'readonly', 'adminremove', 'folders', 'chatpage', 'chatslowdisk', 'platform', 'slowstart', 'damaged', 'notices', 'settingspage', 'requests', 'files', 'chooser', 'play', 'favorites', 'rules', 'cloudfiles', 'ondemand', 'ondemandfetch', 'ondemandpin', 'ondemandchanges', 'ondemandwrites', 'ondemandstale', 'ondemandfirst', 'ondemandbusy', 'startturns', 'shotturns', 'addbigfolder', 'timeleft', 'hangwatch', 'shareopening', 'shellstarts', 'addlink', 'dialogfocus', 'focuswalk', 'leaks', 'notray', 'settings', 'quit')
+$All = @('render', 'handoff', 'separate', 'gate', 'selection', 'keys', 'removal', 'info', 'alert', 'trash', 'choice', 'move', 'add', 'chat', 'dialogs', 'groups', 'syncinplace', 'clisettings', 'restart', 'newchannel', 'links', 'tray', 'scheme', 'rendezvous', 'follow', 'firewall', 'proxy', 'proxysecrets', 'navpane', 'listen', 'readonly', 'adminremove', 'folders', 'deleteguard', 'chatpage', 'chatslowdisk', 'platform', 'slowstart', 'damaged', 'notices', 'settingspage', 'requests', 'files', 'chooser', 'chooserlist', 'play', 'favorites', 'rules', 'contentrules', 'cloudfiles', 'ondemand', 'ondemandfetch', 'ondemandpin', 'ondemandchanges', 'ondemandsave', 'ondemandwrites', 'ondemandstale', 'ondemandfirst', 'ondemandbusy', 'startturns', 'shotturns', 'addbigfolder', 'timeleft', 'netdrive', 'sleepwake', 'hangwatch', 'shareopening', 'shellstarts', 'addlink', 'dialogfocus', 'focuswalk', 'leaks', 'notray', 'settingskeep', 'settings', 'quit')
 
 if ($Build) {
   & powershell -NoProfile -File (Join-Path $App 'build.ps1') -CoreProfile $CoreProfile | Out-Host
@@ -168,6 +168,19 @@ function CfDehydrate([string]$path) {
 
 function Fail([string]$why) { throw $why }
 
+# A check's error as its FAIL line says it. A system error (a file in use, a missing file) names no step of its own and CI's
+# log is all there is: its line in the script is added (Fail's words say where already), and for a file in use who holds it
+# now (Restart Manager). Call it in a check's catch, before its finally quits the apps: `catch { throw (Explain $_) }`.
+function Explain($e) {
+  $text = "$e"
+  # Once: a check's catch explained it already (its rethrow is not where it happened).
+  if ($text -match ' \[run\.ps1:\d+: ' -or $text.Contains(' (held by: ')) { return $text }
+  $at = $e.InvocationInfo
+  if ($at -and $at.ScriptLineNumber -gt 0 -and $at.MyCommand.Name -ne 'Fail' -and $at.Line.Trim() -notlike 'function Fail*' -and $at.Line -notmatch 'throw \(Explain') { $text += " [$(Split-Path -Leaf $at.ScriptName):$($at.ScriptLineNumber): $($at.Line.Trim())]" }
+  if ($text -match "access the file '([^']+)' because it is being used by another process") { $text += " (held by: $([QaHolder]::Of($Matches[1])))" }
+  $text
+}
+
 # A test may note what it last saw in $script:WaitSaw (a status line that did not match yet): a timeout says it, so a
 # failure on a machine nobody can look at (CI) says what was there instead. Each WaitFor has its own (a nested one, such
 # as Qa's, gives the outer one's back when it ends).
@@ -194,6 +207,42 @@ function ReadText([string]$path) {
     $s = [IO.FileStream]::new($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]"ReadWrite, Delete")
     try { [IO.StreamReader]::new($s).ReadToEnd() } finally { $s.Dispose() }
   } catch { $null }
+}
+
+# A save as a program makes it right after reading an online-only file: Set-Content (sharing only writing). Windows' own
+# fill can hold the file for a few ms after the read that filled it returns (no Seedwell handle is open then: traced on
+# the PC, 0.1.25; Windows CI refused ondemandchanges' save of edit.txt there), so a refusal is tried again for 2 s at most,
+# as a program that retries does; a holder that stays longer fails the check, named. Returns how long the save waited
+# (ms; 0: the first try went through).
+#
+# The retry is only for that fill: each refused try asks Restart Manager who holds the file, and a holder among
+# $apps (the apps the checks started, by default) fails at once, however short. A program that does not retry
+# (Notepad, Word) would have been told "file in use" by Seedwell; the 2 s alone would hide a hold of 300 ms.
+function SaveText([string]$path, [string]$text, [int[]]$apps = @($script:Started | ForEach-Object { $_.P.Id })) {
+  $clock = [Diagnostics.Stopwatch]::StartNew()
+  for ($try = 1; ; $try++) {
+    try {
+      # As a program saves: the file made anew, written, sharing only writing (what Set-Content asks for). Not
+      # Set-Content itself: PowerShell 5.1's content writer now and then wrapped its write-only stream in a reader and
+      # threw "Stream was not readable" (1 save in about 200 here), its own handle the only one on the file.
+      $s = [IO.FileStream]::new($path, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::Write)
+      try { $bytes = [Text.Encoding]::UTF8.GetBytes($text); $s.Write($bytes, 0, $bytes.Length) } finally { $s.Dispose() }
+      return $(if ($try -eq 1) { 0 } else { [Math]::Max(1, $clock.ElapsedMilliseconds) })
+    }
+    catch {
+      $err = "$_"
+      if ($err -notmatch 'being used by another process') { Fail "the save of $path failed: $err" }
+      $who = [QaHolder]::Of($path)
+      $ids = @([regex]::Matches($who, '(?:^|, )(\d+) ') | ForEach-Object { [int]$_.Groups[1].Value })
+      if (@($ids | Where-Object { $apps -contains $_ }).Count -gt 0) {
+        Fail "Seedwell holds $path, refusing a save (a program that does not retry fails): held by $who, try $try at $($clock.ElapsedMilliseconds) ms"
+      }
+      if ($clock.ElapsedMilliseconds -ge 2000) {
+        Fail "the save of $path was refused for $($clock.ElapsedMilliseconds) ms ($try tries): $err (held by: $who)"
+      }
+      Start-Sleep -Milliseconds 20
+    }
+  }
 }
 
 # A temporary state: its own folders, .torrent files left where they are, new torrents held ten minutes (no tracker is
@@ -241,9 +290,15 @@ function CoreLog([string]$dir) {
 function List([string]$dir) { @(& $Cli --socket "$dir\state\control.sock" list 2>&1 | ForEach-Object { "$_" }) }
 
 # Starts an instance on the state (quiet with -QaControl) and waits until its core answers.
+# The apps this check started: any still running when it ends is quit by the runner (a failure in a check's finally,
+# such as Stop-App's stall, skips the Stop-Apps after it; an app left running then held bin\Seedwell.exe and the next
+# build failed).
+$script:Started = [Collections.ArrayList]::new()
+
 function Start-App([string]$dir, [switch]$QaControl, [string[]]$extra = @()) {
   $args = @('--state-dir', "$dir\state") + $(if ($QaControl) { @('--qa-control') } else { @() }) + $extra
   $p = Start-Process $Exe -ArgumentList $args -PassThru
+  [void]$script:Started.Add(@{ Dir = $dir; P = $p })
   $script:cliSaid = ''
   try {
     WaitFor { $script:cliSaid = (& $Cli --socket "$dir\state\control.sock" status 2>&1 | Out-String).Trim(); $LASTEXITCODE -eq 0 } 20000 'the core to answer' | Out-Null
@@ -2616,6 +2671,161 @@ $checks.addbigfolder = {
   @()
 }
 
+# A torrent of one file of random bytes, $mb MB, written as $root\$name with the .torrent beside it. No tracker: its
+# peers come only with add --peer.
+function New-FileTorrent([string]$root, [string]$name, [int]$mb) {
+  $data = New-Object byte[] ($mb * 1MB)
+  (New-Object Random 7).NextBytes($data)
+  [IO.File]::WriteAllBytes((Join-Path $root $name), $data)
+  $pieceLength = 262144
+  $sha = [Security.Cryptography.SHA1]::Create()
+  $pieces = New-Object IO.MemoryStream
+  for ($o = 0; $o -lt $data.Length; $o += $pieceLength) { $pieces.Write($sha.ComputeHash($data, $o, [Math]::Min($pieceLength, $data.Length - $o)), 0, 20) }
+  $p = $pieces.ToArray()
+  $out = New-Object IO.MemoryStream
+  # The info dictionary's keys in byte order: length, name, piece length, pieces.
+  $head = [Text.Encoding]::ASCII.GetBytes("d4:infod6:lengthi$($data.Length)e4:name$($name.Length):${name}12:piece lengthi${pieceLength}e6:pieces$($p.Length):")
+  $out.Write($head, 0, $head.Length)
+  $out.Write($p, 0, $p.Length)
+  $out.Write([byte[]](101, 101), 0, 2)
+  $torrent = Join-Path $root "$name.torrent"
+  [IO.File]::WriteAllBytes($torrent, $out.ToArray())
+  $torrent
+}
+
+# A (running) seeds $torrent from the data beside it; B (running) downloads it into $save with A as its peer, at
+# 1 MB/s. Each is held until its files are chosen (the category is not certain): started with all of them. What B's add said.
+function Start-QaDownload([string]$a, [string]$b, [string]$torrent, [string]$save, [string]$like) {
+  $sa = "$a\state\control.sock"; $sb = "$b\state\control.sock"
+  $added = (& $Cli --socket $sa add $torrent --save-path (Split-Path $torrent) --now 2>&1) -join ' '
+  if ($added -match '\(([0-9a-f]{8})\)') { & $Cli --socket $sa start $Matches[1] 2>&1 | Out-Null }
+  WaitFor { $t = QaTransfer $a $like; $t -and $t.progress -ge 1 } 30000 "A to have the file ($added)" | Out-Null
+  $port = (& $Cli --socket $sa status --json 2>&1 | Out-String | ConvertFrom-Json).totals.listen_port
+  & $Cli --socket $sb limits --down 1MB/s 2>&1 | Out-Null
+  $added = (& $Cli --socket $sb add $torrent --save-path $save --peer "127.0.0.1:$port" --now 2>&1) -join ' '
+  if ($added -match '\(([0-9a-f]{8})\)') { & $Cli --socket $sb start $Matches[1] 2>&1 | Out-Null }
+  $added
+}
+
+# A state's first transfer whose name is -like $like, as the CLI's list gives it.
+function QaTransfer([string]$dir, [string]$like) {
+  (& $Cli --socket "$dir\state\control.sock" list --json 2>&1 | Out-String | ConvertFrom-Json).transfers | Where-Object { $_.name -like $like } | Select-Object -First 1
+}
+
+# The failures: a download whose save folder is on a mapped network drive that is disconnected fails (Windows answers
+# with network errors: "An unexpected network error occurred.", "The user name or password is incorrect.") or starts
+# over, instead of waiting for the drive as for an unplugged disk; or the app never tells the core that a drive came or
+# went (WM_DEVICECHANGE, the Mac's didMount and didUnmount), so the download waits for the core's next retry (a minute
+# to an hour) after the drive is back. A folder of B's temp state is mapped as a network drive through \\localhost (the
+# admin share: no share is made, nothing outside the temp states is touched); A seeds a 24 MB file to B over loopback
+# at 1 MB/s; the mapping is deleted mid-download, then made again.
+$checks.netdrive = {
+  $a = New-State 'full'; $b = New-State 'full'
+  New-Item -ItemType Directory -Force "$a\seed", "$b\net\dl" | Out-Null
+  $torrent = New-FileTorrent "$a\seed" 'QA-Net.bin' 24
+  # A letter nobody uses: no drive, no remembered mapping (a disconnected one looks free), nothing in net use.
+  $used = @((Get-PSDrive -PSProvider FileSystem).Name) + @(Get-ChildItem 'HKCU:\Network' -ErrorAction SilentlyContinue | ForEach-Object PSChildName) + @(net use 2>$null | ForEach-Object { if ($_ -match '\s([A-Z]):\s') { $Matches[1] } })
+  $letter = [char[]](72..87) | ForEach-Object { "$_" } | Where-Object { $used -notcontains $_ } | Select-Object -First 1
+  if (-not $letter) { Fail 'no free drive letter' }
+  $unc = '\\localhost\' + $b.Substring(0, 1) + '$' + $b.Substring(2) + '\net'
+  # Only this check's own mapping is ever deleted.
+  $unmap = { if ((net use "${letter}:" 2>&1 | Out-String) -match [regex]::Escape($unc)) { net use "${letter}:" /delete /y 2>&1 | Out-Null } }
+  $map = { net use "${letter}:" $unc /persistent:no 2>&1 | Out-Null; if ($LASTEXITCODE -ne 0) { throw "could not map ${letter}: to $unc" } }
+  $row = { QaTransfer $b 'QA-Net*' }
+  $say = { param($t) "state $($t.state), $($t.done_bytes) bytes, error '$($t.error)', waiting '$($t.waiting_note)'" }
+  $pa = Start-App $a -QaControl
+  $pb = $null
+  try {
+    & $map
+    $pb = Start-App $b -QaControl
+    $added = Start-QaDownload $a $b $torrent "${letter}:\dl" 'QA-Net*'
+    Qa $b @('window') | Out-Null
+    try { WaitFor { $t = & $row; $t -and [long]$t.done_bytes -ge 3MB } 30000 'B to download 3 MB to the network drive' | Out-Null }
+    catch { Fail "$_; add: $added; B: $(& $say (& $row))" }
+
+    # The drive goes mid-download: B waits for it, keeping what it has.
+    & $unmap
+    $gone = Get-Date
+    WaitFor { Log $b | Where-Object { $_ -like "*drives: network drive ${letter}: went*" } } 10000 'the app to hear the drive go (WM_DEVICECHANGE)' | Out-Null
+    try { $t = WaitFor { $t = & $row; if ($t.error -like '*not connected*' -or $t.error -like '*not available*') { $t } } 20000 'B to say the drive is away' }
+    catch { Fail "$_; B: $(& $say (& $row))" }
+    $kept = [long]$t.done_bytes
+    if ($t.state -match 'error|failed') { Fail "the download failed with the drive away: $(& $say $t)" }
+    $drawn = WaitFor { $r = Qa $b @('list-row', 'QA-Net'); if ($r -match 'not connected|not available') { $r } } 10000 'the row to say the drive is away'
+    Write-Host "  netdrive: away: $(& $say $t); $($drawn -replace '^.*qa list-row[^:]*: ', '' -replace '; place .*$', '')"
+    Start-Sleep -Seconds 3
+    $t = & $row
+    if ([long]$t.done_bytes -lt $kept - 1MB) { Fail "the download started over with the drive away: $kept, then $(& $say $t)" }
+
+    # The drive comes back: B goes on at once (not at the next retry, a minute away), where it was, to the end.
+    & $map
+    WaitFor { Log $b | Where-Object { $_ -like "*drives: network drive ${letter}: came*" } } 10000 'the app to hear the drive come back' | Out-Null
+    try { WaitFor { $t = & $row; [long]$t.done_bytes -gt $kept + 1MB -and -not $t.error } 20000 'B to go on downloading' | Out-Null }
+    catch { Fail "$_; B: $(& $say (& $row))" }
+    try { WaitFor { $t = & $row; $t.progress -ge 1 } 60000 'B to finish' | Out-Null }
+    catch { Fail "$_; B: $(& $say (& $row))" }
+    $want = (Get-FileHash "$a\seed\QA-Net.bin").Hash
+    if ((Get-FileHash "$b\net\dl\QA-Net.bin").Hash -ne $want) { Fail 'the file on the network drive is not the seeded one' }
+    Write-Host "  netdrive: back and finished, $([int]((Get-Date) - $gone).TotalSeconds) s after the drive went"
+  } finally {
+    if ($pb) { Stop-App $b $pb }
+    Stop-App $a $pa
+    & $unmap
+    Remove-Item -Recurse -Force $a, $b -ErrorAction SilentlyContinue
+  }
+  @()
+}
+
+# The failures: the app never tells the core the PC is going to sleep or woke (WM_POWERBROADCAST, the Mac's willSleep
+# and didWake), so announces due while it slept go out at once into a network that is not back yet; or one wake is told
+# twice (both resume messages come when a person wakes the PC). The power messages go through QA's sleep command, which
+# calls what the window's handler calls (SleepWatch.Handle; the mapping itself: sleep selftest). B, in Developer mode, has
+# the core's decisions in its trackers.log; a download from A over loopback runs through the sleep and the wake and
+# finishes, its bytes kept.
+$checks.sleepwake = {
+  $a = New-State 'full'; $b = New-State 'full'
+  New-Item -ItemType Directory -Force "$a\seed", "$b\dl\got" | Out-Null
+  [IO.File]::AppendAllText("$b\state\config.toml", "`r`n[advanced]`r`ndeveloper_mode = true`r`n")
+  $torrent = New-FileTorrent "$a\seed" 'QA-Sleep.bin' 16
+  $say = { param($t) "state $($t.state), $($t.done_bytes) bytes, error '$($t.error)'" }
+  $decisions = { param($code) @(Get-Content "$b\state\logs\trackers.log*" -ErrorAction SilentlyContinue | Where-Object { $_ -like "*$code*" }) }
+  $pa = Start-App $a -QaControl
+  $pb = $null
+  try {
+    $pb = Start-App $b -QaControl
+    $self = Qa $b @('sleep', 'selftest')
+    if ($self -notmatch 'sleep ok') { Fail "the sleep mapping: $self" }
+    $added = Start-QaDownload $a $b $torrent "$b\dl\got" 'QA-Sleep*'
+    try { WaitFor { $t = QaTransfer $b 'QA-Sleep*'; $t -and [long]$t.done_bytes -ge 2MB } 30000 'B to download 2 MB' | Out-Null }
+    catch { Fail "$_; add: $added; B: $(& $say (QaTransfer $b 'QA-Sleep*'))" }
+
+    $slept = Qa $b @('sleep', 'suspend')
+    if ($slept -notmatch 'call WillSleep') { Fail "a suspend did not call will-sleep: $slept" }
+    WaitFor { (& $decisions 'will_sleep').Count -ge 1 } 10000 'the core to hear the PC go to sleep (trackers.log will_sleep)' | Out-Null
+    $kept = [long](QaTransfer $b 'QA-Sleep*').done_bytes
+
+    # A person wakes the PC: both resume messages, one wake.
+    $woke = Qa $b @('sleep', 'resume-suspend')
+    if ($woke -notmatch 'call DidWake') { Fail "a resume did not call did-wake: $woke" }
+    $again = Qa $b @('sleep', 'resume-automatic')
+    if ($again -notmatch 'call None') { Fail "the second resume message of one wake called again: $again" }
+    WaitFor { (& $decisions 'did_wake').Count -ge 1 } 10000 'the core to hear the PC wake (trackers.log did_wake)' | Out-Null
+    Start-Sleep -Seconds 2
+    $wakes = (& $decisions 'did_wake').Count
+    if ($wakes -ne 1) { Fail "one wake reached the core $wakes times" }
+
+    try { WaitFor { $t = QaTransfer $b 'QA-Sleep*'; $t.progress -ge 1 } 60000 'B to finish after the wake' | Out-Null }
+    catch { Fail "$_; B: $(& $say (QaTransfer $b 'QA-Sleep*'))" }
+    if ((Get-FileHash "$b\dl\got\QA-Sleep.bin").Hash -ne (Get-FileHash "$a\seed\QA-Sleep.bin").Hash) { Fail 'the file is not the seeded one' }
+    Write-Host "  sleepwake: $kept bytes at the sleep; $(@(& $decisions 'will_sleep')[0] -replace '^.*"note":"([^"]*)".*$', '$1')"
+  } finally {
+    if ($pb) { Stop-App $b $pb }
+    Stop-App $a $pa
+    Remove-Item -Recurse -Force $a, $b -ErrorAction SilentlyContinue
+  }
+  @()
+}
+
 # The failure: a syncing folder's time left is cut or runs under the buttons in the tray's Folder Sync rows. A real sync
 # between two temp states at 1 MB/s: the row says the core's time left, whole, with the pointer on it too (the Edit and
 # Delete buttons shown), and in a picture.
@@ -2689,6 +2899,19 @@ $checks.hangwatch = {
     if ($stalls) { Fail "a hold failed as a stall: $($stalls -join ' || ')" }
   } finally {
     # This run is meant to have failed: Stop-App would say so.
+    if (-not $p.HasExited) { Launch $dir @('--quit') | Out-Null; if (-not $p.WaitForExit(30000)) { $p.Kill() } }
+    Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
+  }
+
+  # The failure: a stall inside a named long step (a launch step, the library's model) was only noted, never failed the
+  # run (the watch thread's step branch took the one Fail turn). Held 3 s in a step, past fail_ms: the run fails, naming it.
+  $dir = New-State
+  $p = Start-App $dir -QaControl
+  try {
+    Qa $dir @('hangwatch', 'step', '3000') 30000 | Out-Null
+    $line = WaitFor { Log $dir | Where-Object { $_ -like '*ui stall:*this run fails*' } | Select-Object -First 1 } 5000 'the stall in a step to fail the run'
+    if ($line -notmatch 'in a qa step') { Fail "the stall's line does not name the step: $line" }
+  } finally {
     if (-not $p.HasExited) { Launch $dir @('--quit') | Out-Null; if (-not $p.WaitForExit(30000)) { $p.Kill() } }
     Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
   }
@@ -3154,6 +3377,18 @@ $checks.files = {
 
     $menu = Qa $dir @('files', 'menu', 'QA-Files')
     if ($menu -notmatch 'menu [^|]*25 files[^|]* rows \d+ \[') { Fail "the tray's checklist did not open with the core's footer: $menu" }
+
+    # A change of place closes every list: the rows drawn open are drawn again, never every row. Each row made anew held
+    # the UI thread 280 ms per change of place in the render (the stutter on Windows CI, 0.1.25). Three more rows, held
+    # (never started, so no tracker is asked), closed; QA-Files' list open.
+    foreach ($t in $fixture.debian, $fixture.ubuntu, $fixture.fedora) { Launch $dir @($t) | Out-Null }
+    foreach ($name in 'Debian', 'Ubuntu', 'Fedora') { WaitFor { (Qa $dir @('rowclick', $name)) -notmatch 'no such row' } 10000 "the $name row" | Out-Null }
+    if ((Qa $dir @('files')) -notmatch 'open 1') { Fail "QA-Files' list is not the one open: $(Qa $dir @('files'))" }
+    $made = { if ((Qa $dir @('files-redrew')) -match 'files redrew (\d+)') { [int]$Matches[1] } else { Fail 'no files-redrew count' } }
+    $before = & $made
+    Qa $dir @('place', 'foldersync') | Out-Null
+    $redrawn = (& $made) - $before
+    if ($redrawn -gt 1) { Fail "a change of place drew $redrawn rows again (only the open one may be)" }
   } finally { Stop-App $dir $p; Remove-Item -Recurse -Force $dir }
   $pictures
 }
@@ -3259,6 +3494,113 @@ $checks.chooser = {
   $pictures.ToArray()
 }
 
+# The chooser's list on a torrent of 1200 files in folders three deep (3 seasons, 2 discs each, 200 episodes), made here
+# with a closed loopback tracker. The failures: a list capped at the first 500 rows (files past them can't be seen or
+# ticked), a list that reads or draws every row (200 000 files freeze it), folders below the top that do not fold or
+# indent, a filter that never reaches the core or keeps Return and Escape from the buttons wrong, and Pause that starts,
+# cancels or leaves the torrent on show. Every folder open: the list says 1209 rows, reads and draws only some, and its
+# last row comes into view as the core's last row; a disc folds; the filter finds one episode, takes the keys from Start
+# and Cancel, Escape clears it, and a text that matches nothing says so. Pause closes the window, puts the notifier's block
+# away and leaves the torrent waiting. And a countdown's Pause in the notifier: put away, the torrent waits, not started.
+$checks.chooserlist = {
+  function Ben([object]$v) {
+    if ($v -is [int] -or $v -is [long]) { return "i$($v)e" }
+    if ($v -is [string]) { return "$([Text.Encoding]::UTF8.GetByteCount($v)):$v" }
+    if ($v -is [System.Collections.IDictionary]) { return 'd' + (($v.Keys | Sort-Object -CaseSensitive | ForEach-Object { (Ben ([string]$_)) + (Ben $v[$_]) }) -join '') + 'e' }
+    return 'l' + (($v | ForEach-Object { Ben $_ }) -join '') + 'e'
+  }
+  $files = foreach ($s in 1..3) { foreach ($d in 1..2) { foreach ($e in 1..200) {
+    $n = ($d - 1) * 200 + $e
+    @{ 'length' = 1; 'path' = @("Season 0$s", "Disc $d", ('QA.Show.S0{0}E{1:000}.1080p.WEB-DL.mkv' -f $s, $n)) }
+  } } }
+  $info = [ordered]@{ 'files' = @($files); 'name' = 'QA.Show.S01-S03.1080p'; 'piece length' = 16384; 'pieces' = ([string][char]0 * 20) }
+  $torrent = Ben ([ordered]@{ 'announce' = 'http://127.0.0.1:9/announce'; 'info' = $info })
+
+  $dir = New-State 'control'
+  $cfg = "$dir\state\config.toml"
+  (Get-Content $cfg -Raw) -replace 'start_delay_secs = 600', "start_delay_secs = 600`nask_before_adding = `"always`"" | Set-Content -NoNewline -Encoding utf8 $cfg
+  [IO.File]::WriteAllBytes("$dir\big.torrent", [Text.Encoding]::GetEncoding(28591).GetBytes($torrent))
+  $p = Start-App $dir -QaControl -extra @("$dir\big.torrent")
+  $pictures = @()
+  try {
+    WaitFor { (List $dir) -join ' ' -match 'awaiting-choice' } 15000 'the torrent to wait for a choice' | Out-Null
+    Qa $dir @('window') | Out-Null
+    $shown = Qa $dir @('chooser', 'show', 'Show')
+    if ($shown -notmatch 'chooser [0-9a-f]{8}: checked 1200, rows \d+ \[') { Fail "the chooser did not open on the 1200 files: $shown" }
+    if ($shown -notmatch 'filter ""') { Fail "no filter field on a list of 1200 files: $shown" }
+
+    $open = Qa $dir @('chooser', 'open-all')
+    if ($open -notmatch 'rows 1209 \[') { Fail "every folder open is not 1209 rows: $open" }
+    $list = Qa $dir @('chooser', 'list')
+    if ($list -notmatch 'window: rows 1209, read (\d+), drawn (\d+) ') { Fail "the list does not say the core's 1209 rows: $list" }
+    $read, $drawnRows = [int]$Matches[1], [int]$Matches[2]
+    if ($drawnRows -lt 5 -or $drawnRows -gt 100 -or $read -gt 300) { Fail "the list reads or draws rows it does not show (read $read, drawn $drawnRows of 1209): $list" }
+    if ($list -notmatch 'indents \[0 1 2\]') { Fail "the three levels are not drawn indented: $list" }
+    # The first rows drawn: Season 01 (top) and its Disc 1 (below it), both with a chevron.
+    if ($list -notmatch 'folds 2,') { Fail "the folders below the top have no chevron: $list" }
+    $end = Qa $dir @('chooser', 'show-row', 'end')
+    if ($end -notmatch 'row 1208 "QA\.Show\.S03E400\.1080p\.WEB-DL\.mkv", core "QA\.Show\.S03E400\.1080p\.WEB-DL\.mkv"') { Fail "the last of 1209 rows was not drawn: $end" }
+    # Rows scrolled out (or given new rows) go: the repeater holds about what it draws. A factory that kept every row it
+    # drew left each one a child of the repeater, arranged on every layout pass (the review of win-109).
+    $held = {
+      param($when)
+      $l = Qa $dir @('chooser', 'list')
+      if ($l -notmatch 'drawn (\d+) .*held (\d+)') { Fail "no held count $when`: $l" }
+      if ([int]$Matches[2] -gt [int]$Matches[1] + 8) { Fail "the list holds $($Matches[2]) rows and draws $($Matches[1]) $when`: $l" }
+    }
+    & $held 'after the scroll to the end'
+    Qa $dir @('shot', 'chooser-list', 'dialog') | Out-Null
+    Copy-Item "$dir\state\qa\chooser-list.png" "$Out\chooser-list.png"
+    $pictures += "$Out\chooser-list.png"
+
+    $folded = Qa $dir @('chooser', 'fold', 'Disc 2')
+    if ($folded -notmatch 'rows 1009 \[') { Fail "a disc (a folder below the top) did not fold: $folded" }
+    Qa $dir @('chooser', 'fold', 'Disc 2') | Out-Null
+
+    $found = Qa $dir @('chooser', 'filter', 'S02E150')
+    if ($found -notmatch 'rows 3 \[Season 02:[^,]*, Disc 1:[^,]*, QA\.Show\.S02E150[^\]]*\]' -or $found -notmatch 'filter "S02E150"') { Fail "the filter did not find the one episode with its folders: $found" }
+    if ($found -notmatch 'keys start \[\] cancel \[\]') { Fail "Start and Cancel keep Return and Escape while the filter holds text: $found" }
+    $cleared = Qa $dir @('chooser', 'escape')
+    if ($cleared -notmatch 'filter ""' -or $cleared -notmatch 'rows 1209 \[' -or $cleared -notmatch 'keys start \[Return\] cancel \[Escape\]') { Fail "Escape did not clear the filter and give the keys back: $cleared" }
+    & $held 'after a filter and Escape'
+    $none = Qa $dir @('chooser', 'filter', 'zzzz')
+    if ($none -notmatch 'rows 0 \[' -or $none -notmatch 'empty "[^"]+"') { Fail "a filter that matches nothing does not say so: $none" }
+    Qa $dir @('chooser', 'escape') | Out-Null
+
+    # Typed key by key on every surface that draws the filter: each keystroke redraws them all (the core's filter), and
+    # the field typed in keeps the keyboard and its caret. The held row's redraw had no FocusKeeper and lost it after
+    # the first character (the review of win-109).
+    Qa $dir @('held', 'toggle', 'Show') | Out-Null
+    WaitFor { $s = Qa $dir @('starting', 'status'); $script:WaitSaw = $s -replace '^.*?starting: ', 'starting: '; if ($s -match 'starting: shown True, items 1 \[.*Choice') { $s } } 10000 'the notifier with the choice' | Out-Null
+    Qa $dir @('starting', 'chevron', 'Show') | Out-Null
+    foreach ($surface in 'window', 'held', 'starting') {
+      $typed = Qa $dir @('chooser', 'keys', $surface, 'Show', 'S02') 30000
+      $want = "$surface keys: S focus True caret 1 text `"S`"; 0 focus True caret 2 text `"S0`"; 2 focus True caret 3 text `"S02`""
+      if (-not $typed.Contains($want)) { Fail "the filter field lost the keyboard or its caret while typing in the $surface`: $typed" }
+      Qa $dir @('chooser', 'escape') | Out-Null
+    }
+
+    if ($shown -notmatch 'pause shown') { Fail "the chooser window has no Pause: $shown" }
+    $paused = Qa $dir @('chooser', 'pause')
+    if ($paused -notmatch 'chooser none') { Fail "Pause did not close the chooser: $paused" }
+    if ($paused -notmatch 'starting: shown False') { Fail "Pause left the notifier's block on show: $paused" }
+    if (-not ((List $dir) -join ' ' -match 'awaiting-choice')) { Fail "Pause did not leave the torrent waiting for its choice: $(List $dir)" }
+  } finally { Stop-App $dir $p; Remove-Item -Recurse -Force $dir }
+
+  # A countdown's Pause in the notifier.
+  $dir = New-State 'control'
+  $p = Start-App $dir -QaControl -extra @($fixture.debian)
+  try {
+    WaitFor { $s = Qa $dir @('starting', 'status'); $script:WaitSaw = $s -replace '^.*?starting: ', 'starting: '; if ($s -match 'starting: shown True, items 1 \[.*Countdown') { $s } } 10000 'the notifier with the countdown' | Out-Null
+    $paused = Qa $dir @('starting', 'pause', 'debian')
+    if ($paused -notmatch 'starting: shown False') { Fail "Pause did not put the countdown away: $paused" }
+    Start-Sleep -Milliseconds 1500
+    $row = (List $dir | Where-Object { $_ -match 'Debian' }) -join ' '
+    if ($row -notmatch 'pending') { Fail "Pause let the countdown's torrent go on (it must wait): $row" }
+  } finally { Stop-App $dir $p; Remove-Item -Recurse -Force $dir }
+  $pictures
+}
+
 # Play (Part F): the players the core finds on this PC (the registry and PATH), and Play on a torrent with no video
 # here: the core's calm note at the bottom of the window (a QA run starts no player).
 $checks.play = {
@@ -3316,7 +3658,16 @@ $checks.favorites = {
 # Settings › Rules (item 4): the core's rules editor on a temp state. The Default rule is shown with its footer; + adds
 # a rule; its name is set through its row (the editor's draft, not settings_apply) and saved; a second rule is dragged
 # before it (MoveRule); − removes it. Trackers: a new tracker for a host, its folder editor, saved into the list.
-$checks.rules = {
+# The failure: the tab's preview and counts (each a look at every torrent) worked out on the UI thread. Each is made to
+# take 2.5 s more (SEEDWELL_QA_SLOW_RULES_MS, isolated runs only), past the watchdog's fail_ms: on the UI thread the run
+# fails; off it, the counts come and are drawn (the Default rule governs Debian).
+# Settings › Rules' two lists (Seeding; Folders by content) and Run on Existing, on one torrent. The failures: a host
+# that draws only the Seeding list (no content groups, no content types: SPEC 7.1), a content group's icon that is never
+# drawn, a content type's folders that are not saved, Run on Existing that is not offered, asks nothing or runs nothing,
+# and the page thrown back to its first tab when a torrent starts (the sidebar changes under it). A content group made
+# here takes the torrent by its name, with its icon in the list; the torrent starts and the tab stays; Run on Existing
+# asks to move it and its answer moves it; a content type's Finished folder lands in config.toml.
+$checks.contentrules = {
   $dir = New-State
   $p = Start-App $dir -QaControl -extra @($fixture.debian)
   $pictures = [System.Collections.Generic.List[string]]::new()
@@ -3330,9 +3681,70 @@ $checks.rules = {
     Qa $dir @('window') | Out-Null
     Qa $dir @('settings', 'tab', 'rules') | Out-Null
     $start = Qa $dir @('settings', 'rules', 'status')
-    if ($start -notmatch 'section rules, rows \[\], default Default\*' -or $start -notmatch 'footer "[^"]+"') { Fail "the Default rule is not shown with its footer: $start" }
+    if ($start -notmatch 'lists \[Seeding \[\] fixed \[[^\]]*Default\*\(1\)\]; Folders by content \[\] fixed \[Movie:Movie\(0\), Tv:TV\(0\)[^\]]*Software:App\(1\)') { Fail "the two lists are not drawn (Seeding with the Default rule, Folders by content with the content types): $start" }
+    $added = Qa $dir @('settings', 'rules', 'add', 'content')
+    if ($added -notmatch 'Folders by content \[tag:[^\]]*\*\(0\)\]') { Fail "+ under Folders by content did not add a group: $added" }
+    foreach ($s in @(@('content.name', 'QA Distros'), @('content.icon', 'world'), @('content.add-term', 'Add'), @('content.term.0', 'debian'), @('content.finished', "$dir\Distros"))) {
+      $set = Qa $dir (@('settings', 'set') + $s)
+      if ($set -notmatch ': (set|pressed); tab Rules') { Fail "the group's $($s[0]) could not be set: $set" }
+    }
+    $saved = Qa $dir @('settings', 'rules', 'save')
+    if ($saved -notmatch 'Folders by content \[world:QA Distros\*\(1\)\]') { Fail "the group was not saved with its icon, taking the torrent by its name: $saved" }
+    Shot 'settings-content'
+
+    $started = Qa $dir @('starting', 'start-now', 'Debian')
+    WaitFor { (List $dir) -join ' ' -match 'downloading' } 10000 'the torrent to start' | Out-Null
+    $tab = Qa $dir @('settings', 'rules', 'status')
+    if ($tab -notmatch 'tab Rules,') { Fail "a torrent starting threw Settings back to its first tab: $tab" }
+    $pressed = Qa $dir @('settings', 'rules', 'run')
+    if ($pressed -notmatch '^\S+ \S+ \[\d+\] qa settings rules run: run pressed') { Fail "no Run on Existing: $pressed" }
+    $asked = WaitFor { $s = Qa $dir @('settings', 'rules', 'status'); $script:WaitSaw = $s -replace '^.*asked ', 'asked '; if ($s -match 'asked "Run .QA Distros. on existing torrents\?" "Moves 1 torrent .*\\Distros;') { $s } } 10000 'the question of Run on Existing'
+    $answered = Qa $dir @('settings', 'rules', 'answer')
+    if ($answered -notmatch 'answered') { Fail "the question could not be answered: $answered" }
+    WaitFor { $s = Qa $dir @('settings', 'rules', 'status'); $script:WaitSaw = $s -replace '^.*footer ', 'footer '; if ($s -match 'footer "Moving 1 torrent') { $s } } 10000 'the report of the run' | Out-Null
+    Shot 'settings-content-run'
+
+    Qa $dir @('settings', 'rules', 'select', 'App') | Out-Null
+    Qa $dir @('settings', 'set', 'type.finished', "$dir\Apps") | Out-Null
+    Qa $dir @('settings', 'rules', 'save') | Out-Null
+    WaitFor { Select-String -Path "$dir\state\config.toml" -SimpleMatch "$dir\Apps" } 5000 "the content type's Finished folder in config.toml" | Out-Null
+  } finally { Stop-App $dir $p; Remove-Item -Recurse -Force $dir }
+  $pictures.ToArray()
+}
+
+$checks.rules = {
+  $dir = New-State
+  $env:SEEDWELL_QA_SLOW_RULES_MS = '2500'
+  try { $p = Start-App $dir -QaControl -extra @($fixture.debian) } finally { Remove-Item env:SEEDWELL_QA_SLOW_RULES_MS -ErrorAction SilentlyContinue }
+  $pictures = [System.Collections.Generic.List[string]]::new()
+  function Shot([string]$name) {
+    Qa $dir @('shot', $name) | Out-Null
+    Copy-Item "$dir\state\qa\$name.png" "$Out\$name.png"
+    $pictures.Add("$Out\$name.png")
+  }
+  try {
+    WaitFor { List $dir | Where-Object { $_ -match 'Debian' } } 10000 'the torrent' | Out-Null
+    Qa $dir @('window') | Out-Null
+    Qa $dir @('settings', 'tab', 'rules') | Out-Null
+    $start = Qa $dir @('settings', 'rules', 'status')
+    if ($start -notmatch 'section rules, rows \[\], default Default\(1\)\*' -or $start -notmatch 'footer "[^"]+"') { Fail "the Default rule is not shown with its footer: $start" }
     $added = Qa $dir @('settings', 'rules', 'add')
     if ($added -notmatch 'rows \[1:[^\]]*\*') { Fail "+ did not add a rule: $added" }
+    # The content-type chips (the failure: the host words a chip's tooltip itself, or swaps on and off): each tooltip as
+    # drawn is the core's own Help, saying what a click does, and says the opposite once the chip is clicked.
+    $chipRe = '([^\[\|;]+?) (on|off) tip "([^"]*)" core "([^"]*)"'
+    $tips = Qa $dir @('settings', 'chip-tips')
+    $chips = @([regex]::Matches($tips, $chipRe))
+    if ($chips.Count -lt 3) { Fail "the rule's content-type chips are not drawn: $tips" }
+    foreach ($m in $chips) { if ($m.Groups[3].Value -ne $m.Groups[4].Value) { Fail "a chip's tooltip is not the core's: $($m.Value.Trim())" } }
+    $off = $chips | Where-Object { $_.Groups[2].Value -eq 'off' -and $_.Groups[1].Value.Trim() -ne 'Any' } | Select-Object -First 1
+    if (-not $off) { Fail "no content type left to tick: $tips" }
+    $type = $off.Groups[1].Value.Trim()
+    if ($off.Groups[3].Value -ne "Match $type") { Fail "the unticked chip $type does not offer to match it: $($off.Value.Trim())" }
+    Qa $dir (@('settings', 'set', 'rule.types') + ($type -split ' ')) | Out-Null
+    $after = @([regex]::Matches((Qa $dir @('settings', 'chip-tips')), $chipRe)) | Where-Object { $_.Groups[1].Value.Trim() -eq $type } | Select-Object -First 1
+    if (-not $after -or $after.Groups[2].Value -ne 'on' -or $after.Groups[3].Value -ne "Stop matching $type" -or $after.Groups[3].Value -ne $after.Groups[4].Value) { Fail "the ticked chip $type does not offer to stop matching it: $(if ($after) { $after.Value.Trim() } else { 'not drawn' })" }
+    Write-Host "  rules: chip $type off: '$($off.Groups[3].Value)', clicked: '$($after.Groups[3].Value)'"
     Qa $dir @('settings', 'set', 'rule.name', 'QA Rule') | Out-Null
     $saved = Qa $dir @('settings', 'rules', 'save')
     if ($saved -notmatch 'rows \[1:QA Rule\*') { Fail "the rule's name was not saved: $saved" }
@@ -3351,6 +3763,58 @@ $checks.rules = {
     if ($trackerSaved -notmatch 'rows \[[^\]]*t:[^\]]*tracker\.example\.org') { Fail "the new tracker was not saved: $trackerSaved" }
   } finally { Stop-App $dir $p; Remove-Item -Recurse -Force $dir }
   $pictures.ToArray()
+}
+
+# The delete guard (SPEC 7G.2, Mass deletes), on a temp state with no other device. The failure: deletes the core holds
+# for the user wait unseen (no box on the folder's page, no notice), or the box's buttons do not reach the core. In each
+# of two folders, 20 files, 15 deleted at once (over 60 %, and at least 10): the page shows the box under the header with the core's
+# buttons, Delete Everywhere… asking first (destructive), and the notice is posted. Restore Files, with no other device to
+# bring them back from, says they can't come back, and the box goes; Delete Everywhere records them, and the box goes.
+$checks.deleteguard = {
+  $dir = New-State 'control'
+  $p = Start-App $dir -QaControl
+  $pictures = @()
+  try {
+    WaitForSync $dir
+    Qa $dir @('window') | Out-Null
+    foreach ($name in 'Held', 'Gone') {
+      $f = "$dir\$name"
+      New-Item -ItemType Directory -Force $f | Out-Null
+      foreach ($i in 1..20) { [IO.File]::WriteAllText("$f\file-$i.txt", "file $i") }
+      Qa $dir @('add-folder', 'open') | Out-Null
+      Qa $dir @('add-folder', 'folder', $f) | Out-Null
+      $added = Qa $dir @('add-folder', 'start')
+      if ($added -notmatch 'started') { Fail "the folder $name was not added: $added" }
+      # The core may open its Share dialog next (share_after_start).
+      if ((Qa $dir @('share', 'status')) -notmatch 'not open') { Qa $dir @('share', 'cancel') | Out-Null }
+      WaitFor { $s = Qa $dir @('syncpage', 'choose', $name); $script:WaitSaw = $s; if ($s -match '20 items') { $s } } 30000 "the 20 files of $name to be indexed" | Out-Null
+      foreach ($i in 1..15) { Remove-Item "$f\file-$i.txt" }
+      # The watcher hands removes over once none came for 10 s; the pass then decides over them.
+      $held = WaitFor { $s = Qa $dir @('syncpage', 'choose', $name); $script:WaitSaw = $s; if ($s -match 'deletes "[^"]+" \[') { $s } } 90000 "the deletes in $name to be held"
+      if ($held -notmatch 'deletes "[^"]*15 of 20[^"]*" \[Stop Syncing[^,]*, Delete Everywhere[^,]*, Restore Files\]') { Fail "the held deletes' box: $held" }
+      WaitFor { Log $dir | Where-Object { $_ -like "*notice: SyncDeletesHeld: *$name*" } } 30000 "the notice for $name" | Out-Null
+      if ($name -eq 'Held') {
+        Qa $dir @('shot', 'foldersync-deletes') | Out-Null
+        Copy-Item "$dir\state\qa\foldersync-deletes.png" "$Out\foldersync-deletes.png"
+        $pictures += "$Out\foldersync-deletes.png"
+        # Pressed twice (a double-click): one answer goes to the core, and no alert that it failed (the core refuses a
+        # second one). The button stayed enabled until the answer was drawn (the review of win-109).
+        $ran = Qa $dir @('syncpage', 'press-twice', 'Restore')
+        if ($ran -notmatch 'ran RestoreFiles') { Fail "Restore Files did not run: $ran" }
+        if (-not (Log $dir | Where-Object { $_ -like "*alert: 15 files can't come back*" })) { Fail "no alert that the files only this PC had can't come back: $((Log $dir | Where-Object { $_ -like '*alert:*' }) -join ' | ')" }
+      } else {
+        $ran = Qa $dir @('syncpage', 'press-twice', 'Delete')
+        if ($ran -notmatch 'ran DeleteEverywhere \(asked "[^"]+", destructive\)') { Fail "Delete Everywhere did not run after its question: $ran" }
+      }
+      # (The core's text has a typographic apostrophe: a pattern with a straight one never matched.)
+      $failed = Log $dir | Where-Object { $_ -like "*alert: Couldn?t change the deleted files*" }
+      if ($failed) { Fail "the answer failed: $failed" }
+      $sent = @(Log $dir | Where-Object { $_ -like "*sync page answers: * $name" })
+      if ($sent.Count -ne 1) { Fail "the deletes in $name were answered $($sent.Count) times for two presses" }
+      WaitFor { $s = Qa $dir @('syncpage', 'choose', $name); $script:WaitSaw = $s; if ($s -match 'deletes none') { $s } } 10000 "the box in $name to go" | Out-Null
+    }
+  } finally { Stop-App $dir $p; Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue }
+  $pictures
 }
 
 # The Cloud Files plumbing (item 6) on this PC, before the host is wired to the core: a sync root in the run's temp state,
@@ -3572,6 +4036,59 @@ $checks.ondemandpin = {
 # file, a new folder with a file, a folder moved in from outside, a folder deleted with what is in it. A's folder
 # shows each. Changes made on A reach B's placeholders without being taken for B's user's. On a read-only folder a
 # delete is refused and the file freed instead. Files made in B's folder while B was not running are taken at start.
+# A program that reads an online-only file and saves it at once (PowerShell's Get-Content then Set-Content, which shares
+# only writing): the read fills it, and the save goes through. Windows' own fill can hold the file for a few ms after the
+# read returns (no Seedwell handle is open then: traced on the PC, 0.1.25), so the save waits that out as SaveText does,
+# for 2 s at most: a handle of Seedwell's that stays (the core's check, the host's looks) fails it. 40 files, each read and
+# saved at once.
+$checks.ondemandsave = {
+  $a = New-State 'full'
+  $b = New-State 'full'
+  $docs = "$a\state\od\Docs"
+  $bd = "$b\state\od\Docs"
+  New-Item -ItemType Directory -Force $docs | Out-Null
+  $n = 40
+  foreach ($i in 1..$n) { "text $i" | Set-Content -NoNewline "$docs\f$i.txt" }
+  $sa = "$a\state\control.sock"; $sb = "$b\state\control.sock"
+  $pa = Start-App $a -QaControl
+  $pb = $null
+  try {
+    $pb = Start-App $b -QaControl
+    WaitForSync $a; WaitForSync $b
+    & $Cli --socket $sa sync add $docs 2>&1 | Out-Null
+    $link = ((& $Cli --socket $sa sync share Docs --json 2>&1) -join '' | ConvertFrom-Json).link
+    $link | & $Cli --socket $sb sync join - --on-demand --to $bd 2>&1 | Out-Null
+    WaitFor { (Qa $b @('ondemand')) -match "placed $n files" } 60000 'the placeholders on B' | Out-Null
+    # SaveText itself: a file this runner holds, with the runner named as the app, fails at the first refusal.
+    $held = "$b\held.txt"
+    'x' | Set-Content -NoNewline $held
+    $h = [IO.File]::Open($held, 'Open', 'Read', 'Read')
+    try {
+      $said = try { SaveText $held 'y' @($PID); 'saved' } catch { "$_" }
+      if ($said -notmatch 'Seedwell holds .*try 1 ') { Fail "SaveText did not name an app holding the file at once: $said" }
+    } finally { $h.Dispose() }
+    $waited = 0
+    $long = 0
+    foreach ($i in 1..$n) {
+      if ((Get-Content -Raw "$bd\f$i.txt") -ne "text $i") { Fail "f$i.txt did not read on B" }
+      $ms = SaveText "$bd\f$i.txt" "saved $i"
+      if ($ms -gt 0) { $waited++ }
+      if ($ms -gt 100) { $long++ }
+    }
+    WaitFor { @(1..$n | Where-Object { (ReadText "$docs\f$_.txt") -ne "saved $_" }).Count -eq 0 } 30000 'the saves on A' | Out-Null
+    Write-Host "  ondemandsave: $waited of $n saves waited for the fill, $long over 100 ms"
+    # The fill holds a file for milliseconds, now and then (0-4 of 40 on the PC, none long): many long waits are a
+    # hold of their own to find. (A holder that is Seedwell fails SaveText at once.)
+    if ($long -gt 5) { Fail "$long of $n saves waited over 100 ms (more than 5)" }
+    if ($pb.HasExited) { Fail "B ended (exit code $($pb.ExitCode))" }
+  } catch { throw (Explain $_) } finally {
+    if ($pb) { Stop-App $b $pb }
+    if ($pa) { Stop-App $a $pa }
+    Remove-Item -Recurse -Force $a, $b -ErrorAction SilentlyContinue
+  }
+  @()
+}
+
 $checks.ondemandchanges = {
   $a = New-State 'full'
   $b = New-State 'full'
@@ -3610,7 +4127,7 @@ $checks.ondemandchanges = {
 
     # An edit of a filled file, a new file, a new folder with a file, a folder moved in, a folder deleted.
     if ((Get-Content -Raw "$bd\edit.txt") -ne 'edit text') { Fail 'edit.txt did not read on B' }
-    'edited on B' | Set-Content -NoNewline "$bd\edit.txt"
+    SaveText "$bd\edit.txt" 'edited on B' | Out-Null
     'new on B' | Set-Content -NoNewline "$bd\new.txt"
     New-Item -ItemType Directory "$bd\nd" | Out-Null
     'z on B' | Set-Content -NoNewline "$bd\nd\z.txt"
@@ -3750,11 +4267,39 @@ $checks.ondemandchanges = {
     WaitFor { Test-Path "$docs\fresh" } 15000 'the new folder on A' | Out-Null
     if (Test-Path "$docs\fresh\~x.tmp") { Fail '~x.tmp reached A' }
     if ($pb.HasExited) { Fail "B ended (exit code $($pb.ExitCode))" }
-  } finally {
+  } catch { throw (Explain $_) } finally {
     if ($pb) { Stop-App $b $pb }
     if ($pa) { Stop-App $a $pa }
     Remove-Item -Recurse -Force $a, $b -ErrorAction SilentlyContinue
   }
+  @()
+}
+
+# The failure: a save from the Settings page writes back its whole snapshot, so a change made meanwhile elsewhere (the
+# menu's speed limit, an agent's settings set) is lost when the page saves an unrelated field before it has read the file
+# again. The page saves only the fields edited since it read or last saved (settings_save_since). The limit is changed
+# through the core's set_limits with the UI thread held, so the page cannot read the file in between; then the page sets
+# Active downloads. Both must be in the file, and again after a second save from the page once it has read the file.
+$checks.settingskeep = {
+  $dir = New-State 'full'
+  $p = Start-App $dir -QaControl
+  $sock = "$dir\state\control.sock"
+  $down = { ((& $Cli --socket $sock limits --json 2>&1) -join '' | ConvertFrom-Json).down_limit }
+  $active = { ((& $Cli --socket $sock settings get transfers.max_active_downloads 2>&1) -join ' ') }
+  try {
+    Qa $dir @('window') | Out-Null
+    Qa $dir @('place', 'settings') | Out-Null
+    Qa $dir @('settings', 'tab', 'Transfers') | Out-Null
+    $set = Qa $dir @('settings', 'set-after-limit', '2048', 'queue.active', '9')
+    if ($set -notmatch '\bset\b') { Fail "the page did not set Active downloads: $set" }
+    if ((& $down) -ne 2097152) { Fail "the page's save undid the limit set meanwhile: down limit $(& $down), page: $set" }
+    if ((& $active) -notmatch '\b9\b') { Fail "the page's own change was not saved: $(& $active)" }
+    # The page reads the file again (the watcher), then saves again: the limit stays, now part of what it read.
+    WaitFor { $r = Qa $dir @('settings', 'row', 'queue.active'); if ($r -match 'Active downloads: 9\b') { $r } } 10000 'the page to show 9 active downloads' | Out-Null
+    Start-Sleep -Seconds 2
+    Qa $dir @('settings', 'set', 'queue.active', '8') | Out-Null
+    if ((& $down) -ne 2097152 -or (& $active) -notmatch '\b8\b') { Fail "after a second save: down limit $(& $down), $(& $active)" }
+  } finally { Stop-App $dir $p; Remove-Item -Recurse -Force $dir }
   @()
 }
 
@@ -4180,8 +4725,17 @@ foreach ($n in $names) {
     if ($missing) { Fail "pictures missing: $($missing -join ', ')" }
     $results += [pscustomobject]@{ Check = $n; Result = 'PASS'; Seconds = [math]::Round($clock.Elapsed.TotalSeconds, 1); Note = "$($pictures.Count) pictures" }
   } catch {
-    $results += [pscustomobject]@{ Check = $n; Result = 'FAIL'; Seconds = [math]::Round($clock.Elapsed.TotalSeconds, 1); Note = "$_" }
+    $results += [pscustomobject]@{ Check = $n; Result = 'FAIL'; Seconds = [math]::Round($clock.Elapsed.TotalSeconds, 1); Note = (Explain $_) }
   }
+  # An app the check left running: quit (ended if it does not), and a check that passed fails for it.
+  $left = @($script:Started | Where-Object { -not $_.P.HasExited })
+  foreach ($s in $left) {
+    if (Test-Path "$($s.Dir)\state") { Launch $s.Dir @('--quit') | Out-Null }
+    if (-not $s.P.WaitForExit(30000)) { $s.P.Kill(); $s.P.WaitForExit(5000) | Out-Null }
+    Remove-Item -Recurse -Force $s.Dir -ErrorAction SilentlyContinue
+  }
+  $script:Started.Clear()
+  if ($left -and $results[-1].Result -eq 'PASS') { $results[-1].Result = 'FAIL'; $results[-1].Note = "left $($left.Count) app(s) running: $(($left | ForEach-Object { $_.Dir }) -join ', ')" }
   $r = $results[-1]
   Write-Host ("{0,-10} {1}  {2,5:n1} s  {3}" -f $r.Check, $r.Result, $r.Seconds, $r.Note)
 }

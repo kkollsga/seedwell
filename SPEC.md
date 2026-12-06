@@ -158,8 +158,11 @@ It must be safe to leave a torrent seeding for years, across app updates, reboot
 
 **Outside conditions**
 - **Tracker down for days or months:** exponential backoff capped at e.g. 1 h. The torrent keeps seeding to known peers and via DHT/PEX where allowed. It never gives up permanently or removes itself.
-- **Files moved, deleted or the external drive unplugged:** the torrent goes to `Missing data`. Nothing is re-downloaded or overwritten. The app tells the engine whenever a volume is mounted or unmounted (`NSWorkspace` notifications → `volumes_changed`); the engine then looks at each distinct folder torrents save to, once, and in one pass marks every torrent on a missing one "Drive not connected" (finished Cold torrents included: no actor is started to find out, and their trackers get `stopped`) or, for a folder that came back, resumes them: finished ones simply return to Cold, unfinished ones come up through the start queue, and only what must be verified is, two torrents at a time (§10, verification gate). Without a notification (the headless daemon) a torrent with missing data is retried at 1, 5, 15, then every 60 minutes; a finished one only after its folder is there again. The user can also "Locate…" the files.
-- **Disk full, read-only volume, permission denied:** a write that fails like that does not fail the torrent for good. The torrent stops asking for blocks, keeps serving the pieces it has verified (libtorrent's "upload mode"), keeps announcing, and the row says why: "Disk full — retrying in 10 min" ("Disk is read-only", "Not allowed to write"). It tries again by itself at 10, 20, 40, then every 60 minutes: for a full disk only once what it still needs fits by the space rule (§7.3, *Disk space*), otherwise the check just waits for the next step; a restart that fails again moves to the next step, one that holds for five minutes forgets the trouble. While it waits the torrent does not use up a download slot (§7.3). The space rule keeps downloads from reaching a full disk in the first place: one that does not fit waits for room before it starts, and one whose disk runs down to the 1 GB kept free stops asking for blocks before a write fails (§7.3). Other storage errors stay errors until the user acts.
+- **Files moved, deleted or the external drive unplugged:** the torrent goes to `Missing data`. Nothing is re-downloaded or overwritten. The app tells the engine whenever a volume is mounted or unmounted (`NSWorkspace` notifications → `volumes_changed`); the engine then looks at each distinct folder torrents save to, once, and in one pass marks every torrent on a missing one "Drive not connected" (finished Cold torrents included: no actor is started to find out, and their trackers get `stopped`) or, for a folder that came back, resumes them: finished ones simply return to Cold, unfinished ones come up through the start queue, and only what must be verified is, two torrents at a time (§10, verification gate). Without a notification (the headless daemon) a torrent with missing data is retried at 1, 5, 15, then every 60 minutes; a finished one only after its folder is there again. The user can also "Locate…" the files. A network volume that cannot be reached (on Windows a mapped drive that is "Disconnected", or a share whose server is off: it answers with network errors such as "The user name or password is incorrect", not "not found") counts as an unplugged drive, at every step including the move of the finished files out of the incomplete folder; it never counts as deleted files. An unfinished download whose incomplete folder's drive is away waits the same way, and its row names that folder and the way out ("the incomplete folder <path> is not available: connect its drive";
+with no incomplete folder set, the save folder that holds it); a finished download whose save folder is missing when
+its files move names it too ("the save folder <path> is not available: connect its drive, or create the folder
+again": it holds nothing of the torrent yet), and so does an unfinished one that saves there directly; Move to… is refused for it while its partial files cannot be reached (it keeps waiting), and Remove works as for any torrent (what is on the drive stays there). A finished download whose files have not all moved yet waits the same way when the drive of its incomplete folder is away, and downloads nothing meanwhile; when its folders are back, the move resumes where it stopped (files already moved stay, the rest follow) without a recheck. A start trusts a file only at its full length, in the incomplete folder or at the final place the move's journal says the move put it, and serves each file from where it is; anything else (a file cut short, a file at the final place no journal accounts for) is rechecked where it is, as is every file in the user's Recheck, and only what fails is downloaded again. A file at the final place that fails is someone else's: it is never served, written over or taken over by the move.
+- **Disk full, read-only volume, permission denied:** a write that fails like that does not fail the torrent for good. The torrent stops asking for blocks, keeps serving the pieces it has verified (libtorrent's "upload mode"), keeps announcing, and the row says why: "Disk full — retrying in 10 min" ("Disk is read-only", "Not allowed to write"). It tries again by itself at 10, 20, 40, then every 60 minutes: for a full disk only once what it still needs fits by the space rule (§7.3, *Disk space*), otherwise the check just waits for the next step; a restart that fails again moves to the next step, one that holds for five minutes forgets the trouble. While it waits the torrent does not use up a download slot (§7.3). The space rule keeps downloads from reaching a full disk in the first place: one that does not fit waits for room before it starts, and one whose disk runs down to the 1 GB kept free stops asking for blocks before a write fails (§7.3). The move of the finished files out of the incomplete folder checks first that what it still has to copy (a move within one volume copies nothing) fits with the 1 GB kept free, counting a copy an earlier run left unfinished as free (it is discarded before the copy starts again, and removed at once when the move does not fit even so); when it does not, the torrent waits the same way ("Disk full"), keeps serving from where its files are, and tries the move again at those steps without a recheck. Other storage errors stay errors until the user acts.
 - **Files modified on disk:** detected by size/mtime check when a cold torrent wakes. That torrent is rechecked before it serves any data, so we never upload corrupt pieces.
 - **Bit rot:** an optional background **scrub** re-verifies cold torrents slowly (e.g. one torrent per day, I/O-throttled, only on AC power).
 - **Sleep/wake, network changes and outages:** the engine knows when the network is gone (the OS path monitor, wake notifications, or failures it sees on several trackers at once) and then sends almost nothing: no failure counts toward any backoff, and one useful announce per few minutes tests the network (§7C.4c). When the network is back, only the announces that came due are sent, spread over about a minute through the same host gate. Sockets and port mappings are refreshed once. A seed never stays silent for hours because the network was down.
@@ -2631,19 +2634,42 @@ an app group shared by the app and its extension), a Cloud Files sync root on Wi
   always made (they hold no content). Unpinning stops what was on its way; what is here stays.
 - **When a fetch gives up.** The core decides, never a host timer (`od_fetch_wait`, `sync_fetch`): a host asks and
   waits a moment (`wait_ms`), and while the content is on its way it gets how far it is (and the connected devices
-  it comes from, `waiting_for`) and asks again. The fetch fails with *not here yet* (`NotHereYet`), and takes its
-  request back (what is pinned stays wanted), as soon as
-  - no connected device has the content (none holds the version, as its index says, on a session that shares the
-    folder) and none may be coming up: past a grace of 3 s (`FETCH_GRACE`) after the service started, the network
-    changed or the last session began (a session then links its folders and sends its index). So a file only an
-    offline device has fails at once (a read in the file manager says so, instead of hanging), and one asked for
-    right after a start or a reconnect waits for the sessions;
-  - or the devices asked sent none of it for 30 s (`FETCH_STALL`) while it was waited on (counted anew when nobody
-    waited on it for 2 s).
+  it comes from, `waiting_for`) and asks again. One rule, per path, from the host's first ask for the fetch's life
+  (the gaps between asks count; a host that comes back after longer than the cap starts a new fetch). The fetch
+  *gets further* only when more of its own bytes are here than ever before: the bytes of its own files (those below
+  the path that were not here and were asked for since the first ask), in their temp files and once placed. Nothing
+  else counts: no file that was here already (freed meanwhile, or written here), no other file's traffic from the
+  same device, no retry that fetches the same bytes again. It fails with *not here yet* (`NotHereYet`), and takes
+  its request back (what is pinned stays wanted), as soon as
+  - **unreachable:** no connected device has the content (none holds the version, as its index says, on a session
+    that shares the folder), this device is dialing none that has it (a dial counts whenever it began, until it
+    connects or fails; a refusal ends it, a new address learned meanwhile is a new dial, and a network change dials
+    again at once) and none may be coming up: past a grace of 3 s (`FETCH_GRACE`) after the service started, the
+    network changed or the last session began (a session then links its folders and sends its index). So a file
+    only an offline device has fails at once (a read in the file manager says so, instead of hanging), and one asked
+    for right after a start or a reconnect waits for the sessions;
+  - **stall:** it got no further for 30 s (`FETCH_STALL`). The count pauses only while this device holds it up
+    itself: its request on its way to the folder's core, or all of it here waiting to be placed and recorded. A
+    recording that ends without placing it (a placing that failed) goes on with the stall where it was before;
+  - **cap:** it got no further for 50 s (`FETCH_CAP`), whatever it waits on: its request on its way to a core a pull
+    round holds, all of it here to record, dials. Inside the 60 s Cloud Files gives a read that reports nothing.
+
+  A file the host asks for goes first in the folder's lanes, ahead of background work (a pinned folder filling), and
+  a background batch already running gives way at its next window or piece, keeping what came. A window is about 4 s
+  of the link: of the rate each device that has the chunks answered at lately (data only: a refusal is not the link;
+  1 MiB at least, 64 MiB at most; 4 MiB while no rate is measured; a slower measure counts at once), and no more than
+  4 s of the download limit where it applies. Two things make one longer: below 256 KiB/s the 1 MiB floor takes more
+  than 4 s, and a window holds at least one chunk, which is not split (up to 16 MiB). Each window takes 4 s of the
+  device's whole rate and of the whole limit, whatever else runs, so the lanes and folders busy on one device add up
+  ahead of an asked file:
+  at 1 MB/s a folder building and streaming at once holds it up to about 12 s (a window, 4 s, and a stream piece of
+  8 MiB, about 8.4 s), two such folders about 25 s, and three about 37 s, past the stall (a known limit: rare, and
+  the cap still bounds what a host sees).
 
   Each ask returns within about `wait_ms`, whatever the folder's core is doing (a pull round holds it while it
   downloads, minutes on a slow link): a request that stands already is not made again, and one that must wait for
-  the core goes in by itself once the core is free (the asks meanwhile wait on it and never give up). How far it is
+  the core goes in by itself once the core is free (the asks meanwhile wait on it, up to the cap; a give-up takes it
+  back on its way). How far it is
   (`done`) is the bytes of the file here so far, in order: the puller writes each chunk as it arrives (a window of
   chunks is not held back until all of it is in), so a host reports progress at least once a chunk and a slow link
   never looks stalled to it (Cloud Files cancels a read that reports nothing for 60 s).
@@ -2775,10 +2801,14 @@ an app group shared by the app and its extension), a Cloud Files sync root on Wi
     keeps either from hearing of changes), so the other devices and the host see one edit, not a
     delete and a new file; a delete with nothing after it reaches them that much later. A new file the host began to
     write at that name within the window (`sync_create_item`/`sync_modify_item`: copied into the cache, then read in
-    and hashed on the folder's core, which for a large file takes longer than the window) keeps the delete waiting
+    and hashed, which for a large file takes longer than the window) keeps the delete waiting
     while that write goes on, past the window and past the one-window caps, and it still takes the deleted item's
-    place: the write marks its path as being written from its start (its wait for the core included) until it ends or
-    fails. A safety net bounds it: a write still going `WRITE_HOLD_MAX` (10 minutes) after it began lets its delete go
+    place: the write marks its path as being written from its start (its waits for the core included) until it ends or
+    fails. The copy and its read are made with the folder's core free, aside under a name of the write's own in the
+    folder's state folder (a download of the same file meanwhile has its own), so the host's other calls for the folder
+    answer while a big file is read in; where it goes is decided with the core before and again after the read (another
+    device's version that came meanwhile makes it a conflict copy), and it is recorded from what was read when it is
+    still that file (same size, time and file id). A safety net bounds it: a write still going `WRITE_HOLD_MAX` (10 minutes) after it began lets its delete go
     (logged), and no wait lasts longer than that each time. A delete with nothing written after it still waits one
     window. A new file at that name within
     the window that is not a save is taken as an edit too, which costs nothing (versions go by path). A rename of

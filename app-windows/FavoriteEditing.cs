@@ -114,13 +114,19 @@ sealed class FavoriteEditing
         return field;
     }
 
-    /// <summary>QA: types into the field where it is drawn (its TextChanged sends it, as a user's typing does).</summary>
-    internal bool QaType(string text)
+    /// <summary>
+    /// QA: types into the field drawn for <paramref name="target"/> (its TextChanged sends it, as a user's typing does);
+    /// false while that field is not drawn yet.
+    /// </summary>
+    internal bool QaType(FavoriteTarget target, string text)
     {
-        if (field is null) return false;
+        if (field is null || !Equals(fieldTarget, target)) return false;
         field.Text = text;
         return true;
     }
+
+    /// <summary>QA: the text the core's editor has (what a TextChanged sent it).</summary>
+    internal string QaEditorText => View.Text;
 
     /// <summary>The field's red hint under it, when the core has one.</summary>
     internal FrameworkElement? Hint() => View.Hint is string h

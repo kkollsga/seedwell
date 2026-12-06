@@ -95,10 +95,10 @@ sealed class InfoCard
         head.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         head.ColumnDefinitions.Add(new ColumnDefinition());
         var scale = Root.XamlRoot?.RasterizationScale ?? 1;
-        if (FileIcons.For(m.IconExt, scale) is ImageSource icon)
-        {
-            head.Children.Add(new Image { Source = icon, Width = 40, Height = 40, VerticalAlignment = VerticalAlignment.Top });
-        }
+        // Nothing where Windows has no icon (or until it comes).
+        var icon = FileIcons.Element(m.IconExt, scale, 40, () => new Border());
+        icon.VerticalAlignment = VerticalAlignment.Top;
+        head.Children.Add(icon);
         var titles = new StackPanel();
         titles.Children.Add(new TextBlock { Text = m.Title, FontSize = 16, FontWeight = FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true });
         titles.Children.Add(new TextBlock { Text = m.Subtitle, FontSize = 12, Foreground = Tone(InfoTone.Secondary), TextWrapping = TextWrapping.Wrap });

@@ -681,6 +681,26 @@ fn names_the_disk_cannot_hold_are_issues_and_the_rest_arrives() {
     assert_eq!((r.changed, r.deleted), (0, 0));
 }
 
+/// The failure: a scan removes the copy of a host's write being read in beside its name (where the folder it goes in is
+/// another volume than the state folder: `.seedwell.writing-<pid>-<n>.tmp`), as it removes a temp file no pull wants:
+/// read with the folder's core free, while scans run, the write then fails ("the copy went away"). A scan keeps this
+/// process's copy and removes one of another process (a run that stopped).
+#[test]
+fn a_scan_keeps_a_host_write_being_read_in_beside_its_name_and_removes_one_left_over() {
+    let key = rw();
+    let mut a = dev("A", 1, &key);
+    let mine = format!(".seedwell.writing-{}-7.tmp", std::process::id());
+    let other = format!(".seedwell.writing-{}-7.tmp", std::process::id().wrapping_add(1));
+    a.fs.create_dir("docs").unwrap();
+    write_all(&a.fs, "docs/a.txt", b"a").unwrap();
+    for t in [&mine, &other] {
+        write_all(&a.fs, &format!("docs/{t}"), b"half").unwrap();
+    }
+    a.core.scan("").unwrap();
+    assert!(a.fs.lstat(&format!("docs/{mine}")).unwrap().is_some(), "this process's write being read in is kept");
+    assert!(a.fs.lstat(&format!("docs/{other}")).unwrap().is_none(), "another run's is removed");
+}
+
 /// A pull's temp file is kept while its path still needs pulling (the next pull resumes from it) and
 /// removed by the next scan once the path needs nothing (deleted on the other side meanwhile), a
 /// long name's hashed temp too; the one still wanted is finished by the pull.

@@ -33,7 +33,7 @@ that changes saved state (a page marks what it shows read) saves it on the core'
 `ui_wait_tests` saves to a slow disk while it times them; `SEEDWELL_QA_SLOW_SAVES=<ms>` does the same in a QA run. The host keeps blocking system calls (file system looks at user paths, system
 services) off its UI thread too, quits on a thread of its own with a deadline, and runs the core's hang watchdog
 (`ui_watchdog`, `Core::ui_stall`, `Core::ui_stutter`: a stall over a second is logged, and so is a stutter, shorter stalls that
-hold the UI thread up for 60 % of three seconds; a test run that hangs two seconds, or stutters, fails). The renderer's
+hold the UI thread up for 60 % of three seconds; a test run that hangs two seconds, or stutters, fails; a stall during which the watch thread's own sleeps overslept, each by a whole ping or more, is the machine pausing the whole process, and only the rest counts, `ui_watch_paused_part`, `ui_stall_verdict` (its `fails`, the hosts' decision; tests with limits of their own: `ui_stall_fails`), `Core::ui_stall_paused`). The renderer's
 own captures are neither a stall nor a stutter: the time the UI thread spends drawing a snapshot or QA shot (the Mac's
 `SnapshotWindow.settled` draws a window at 2x every 50 ms until two drawings match, a few hundred milliseconds each,
 over two seconds under load) is marked as it runs (`RendererCaptures`), and each capture's first `capture_excused_ms`

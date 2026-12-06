@@ -69,10 +69,10 @@ struct DeveloperLogTests {
         var s = core.settingsLoad()
         #expect(!s.advanced.developerMode)
         s.advanced.developerMode = true
-        try await core.settingsSave(settings: s)
+        try await core.settingsSaveSince(base: core.settingsLoad(), settings: s)
         #expect(core.settingsLoad().advanced.developerMode)
         s.advanced.developerMode = false
-        try await core.settingsSave(settings: s)
+        try await core.settingsSaveSince(base: core.settingsLoad(), settings: s)
         #expect(!core.settingsLoad().advanced.developerMode)
     }
 

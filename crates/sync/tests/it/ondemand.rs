@@ -355,6 +355,36 @@ fn evicting_frees_the_space_and_a_fetch_brings_it_back_but_an_only_copy_is_kept(
     assert_eq!(evict(&mut b, "mine.txt", &[&a]).files, 1);
 }
 
+/// The failure: a host's write read off the folder's lock (`od_write`: copied aside and hashed with the core free) was
+/// read again when it was recorded, with the core held, so the minutes a big file's read takes came back under the core
+/// and every other call of the host waited for them. It is recorded from what was read, as long as it is the file that
+/// was read (same size, time and file id after the rename). Here the clock stands still, so bytes changed after the read
+/// leave those as they were: the record has the chunks that were read, not those of the bytes there now.
+#[test]
+fn a_host_write_read_apart_is_recorded_from_what_was_read() {
+    use seedwell_sync::scan::HashTask;
+    let fs = MemFs::with_options(MemFsOptions { clock: Arc::new(|| 1_767_225_600_000_000_000), ..MemFsOptions::default() });
+    fs.create_dir(".seedwell").unwrap();
+    let mut core = core_on(&fs, 2, &rw(), true, false, Box::new(MemStore::new(2)));
+    let chunks_of = |bytes: &[u8]| {
+        write_all(&fs, ".seedwell/probe", bytes).unwrap();
+        let tier = seedwell_sync::chunk::choose_tier(bytes.len() as u64, None).0;
+        seedwell_sync::chunk::chunk_file(&*fs.open_read(".seedwell/probe").unwrap(), bytes.len() as u64, tier, 1 << 20).unwrap()
+    };
+    let (read_then, there_now) = (chunks_of(b"what was read"), chunks_of(b"what is there"));
+    assert_ne!(read_then, there_now);
+    write_all(&fs, ".seedwell/aside.tmp", b"what was read").unwrap();
+    let meta = fs.lstat(".seedwell/aside.tmp").unwrap().unwrap();
+    let hashed = HashTask::written(".seedwell/aside.tmp", &meta, None).run(&fs);
+    fs.rename(".seedwell/aside.tmp", "new.txt").unwrap();
+    fs.open_rw("new.txt").unwrap().write_at(0, b"what is there").unwrap();
+    let meta = fs.lstat("new.txt").unwrap().unwrap();
+    let pre = hashed.renamed("new.txt", &meta).expect("the file that was read");
+    core.host_written_hashed("new.txt", Some(pre)).unwrap();
+    let rec = core.store().local("new.txt").unwrap().expect("recorded");
+    assert_eq!(rec.file.info.chunks, read_then, "recorded from what was read, not read again");
+}
+
 #[test]
 fn a_file_changed_elsewhere_stays_online_only_if_it_was_and_is_updated_if_it_was_here() {
     let mut a = full_with_files();

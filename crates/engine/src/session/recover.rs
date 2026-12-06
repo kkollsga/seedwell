@@ -151,6 +151,7 @@ impl Session {
 
     pub(super) fn retry_fault(&mut self, id: TorrentId) {
         let Some(r) = self.retries.get(&id).cloned() else { return };
+        self.sh.diag.retries_run.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let Some(e) = self.table.get(&id) else {
             self.retries.remove(&id);
             return;
@@ -165,8 +166,12 @@ impl Session {
         let minute = self.sh.cfg().retry_minute;
         match (r.kind, want) {
             (RetryKind::Missing, Want::Error) if is_missing => {
-                // A finished torrent has no actor to find out: look at its folder before saying it is back.
-                if complete && !self.root_present(save_root) {
+                // A finished torrent has no actor to find out: look at its folder before saying it is back. A staged
+                // one (its files not moved yet) also needs the folder its incomplete folder lives in: started without
+                // it, it would wait again at best.
+                let stage_gone = e.cold.has(F_STAGED)
+                    && self.staging_for(&e.cold).and_then(|s| s.parent().map(Path::to_path_buf)).is_some_and(|p| !path_present(&p));
+                if (complete && !self.root_present(save_root)) || stage_gone {
                     self.bump_retry(id, minute);
                     return;
                 }
@@ -404,18 +409,40 @@ fn stall_interval(after: Duration) -> Duration {
     (after / 6).clamp(Duration::from_millis(50), Duration::from_secs(10))
 }
 
-/// The folder is there. Only "not found" counts as gone: a permission error or a busy volume is
-/// not an unplugged drive.
-fn path_present(p: &Path) -> bool {
+/// The folder is there. "Not found" and a volume that cannot be reached (Windows: a mapped network
+/// drive that is disconnected, which answers with network errors) count as gone; a permission error
+/// or a busy volume is not an unplugged drive.
+pub(super) fn path_present(p: &Path) -> bool {
     match std::fs::metadata(p) {
         Ok(_) => true,
-        Err(e) => !seedwell_platform::fs::is_not_found(&e),
+        Err(e) => !gone(&e),
     }
+}
+
+/// The error of a folder that is not there for [`path_present`].
+fn gone(e: &std::io::Error) -> bool {
+    seedwell_platform::fs::is_not_found(e) || seedwell_platform::fs::is_unreachable_volume(e)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The failure: a save folder on a network drive that is disconnected (Windows: it answers with network errors
+    /// such as ERROR_LOGON_FAILURE 1326, not "not found") counts as present, so the mount check never marks its
+    /// torrents "Drive not connected" and a finished one is put back to seeding at every retry while the drive is away.
+    /// A permission error still counts as present (it is not an unplugged drive).
+    #[test]
+    fn a_folder_on_an_unreachable_drive_is_gone_not_present() {
+        assert!(gone(&std::io::Error::from(std::io::ErrorKind::NotFound)));
+        assert!(!gone(&std::io::Error::from(std::io::ErrorKind::PermissionDenied)));
+        for code in [53, 64, 67, 1201, 1326, 2250] {
+            assert_eq!(gone(&std::io::Error::from_raw_os_error(code)), cfg!(windows), "os error {code}");
+        }
+        // The same on every system with a stand-in code (`TreatAsUnreachable`).
+        let _stand_in = seedwell_platform::fs::TreatAsUnreachable::new(30_584);
+        assert!(gone(&std::io::Error::from_raw_os_error(30_584)));
+    }
 
     #[test]
     fn missing_data_backs_off_1_5_15_60_minutes() {

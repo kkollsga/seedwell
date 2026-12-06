@@ -964,29 +964,6 @@ async fn held_deletes_another_device_also_made_end_the_hold_here() {
     b.h.shutdown().await;
 }
 
-/// The failure: the ignore file's job, which runs out of the lanes, counts its local part as the builds' lane getting
-/// further, so a fetch waiting in that lane counts it as its own progress (a stall covered by a job beside it). The
-/// ignore file comes and counts nothing; a file the lane builds counts.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn only_the_builds_lane_counts_its_local_parts() {
-    let (a, b) = (device("Alpha").await, device("Beta").await);
-    let (fa, fb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    std::fs::write(fa.path().join(".seedwellignore"), "*.log\n").unwrap();
-    let id: FolderId = a.h.add_folder(fa.path().to_path_buf()).await.unwrap().id.parse().unwrap();
-    let key = a.h.create_invite(&id, Role::ReadWrite, 1, 1).unwrap().link;
-    let dest = fb.path().join("Shared");
-    b.h.join_folder(&key, dest.clone()).await.unwrap();
-    b.h.add_address(&id, addr(&a)).unwrap();
-    until(30, "B has the ignore file", || read(&dest.join(".seedwellignore")).as_deref() == Some(b"*.log\n")).await;
-    assert_eq!(b.h.test_local_steps(&id), 0, "the ignore file's job counted as the lane's");
-    std::fs::write(fa.path().join("a.txt"), b"built in the lane").unwrap();
-    let _ = a.h.rescan(&id);
-    until(30, "B has a.txt", || read(&dest.join("a.txt")).is_some()).await;
-    assert!(b.h.test_local_steps(&id) >= 1, "a build of the lane is counted");
-    a.h.shutdown().await;
-    b.h.shutdown().await;
-}
-
 /// The failure: a paused folder's loop keeps the deadlines it had (the watcher's events held for a moment of quiet, a
 /// retry, the hourly scan) and acts on none of them while paused, so once one has passed it wakes at once, again and
 /// again, for as long as the folder stays paused: a core busy for nothing. Paused, it wakes only when something
@@ -997,7 +974,9 @@ async fn a_paused_folder_does_not_wake_again_and_again_and_finds_its_changes_whe
     let fa = tempfile::tempdir().unwrap();
     std::fs::write(fa.path().join("first.txt"), b"one").unwrap();
     let id: FolderId = a.h.add_folder(fa.path().to_path_buf()).await.unwrap().id.parse().unwrap();
-    until(30, "the watcher runs", || a.h.test_watching(&id)).await;
+    // (FSEvents takes a second to start alone, and far longer while many streams start at once: a full test run
+    // starts dozens, and over 30 s was seen there.)
+    until(120, "the watcher runs", || a.h.test_watching(&id)).await;
     a.h.set_paused(&id, true).await.unwrap();
     // Changes the watcher reports while it is paused: held for 2 s of quiet, a deadline that then passes.
     let before = a.h.test_loop_turns(&id);

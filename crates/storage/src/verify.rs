@@ -416,7 +416,7 @@ impl TorrentHandle {
                     out.push(None);
                     continue;
                 }
-                let (p, _) = t.resolve(&layout, i, t.location());
+                let (p, _) = t.current_path(&layout, i);
                 match std::fs::metadata(&p) {
                     Ok(m) => out.push(Some(fingerprint_of(&m))),
                     Err(e) if is_not_found(&e) => out.push(None),
@@ -443,7 +443,7 @@ impl TorrentHandle {
                     status.push(FileStatus::Ok);
                     continue;
                 }
-                let (p, _) = t.resolve(&layout, i as u32, t.location());
+                let (p, _) = t.current_path(&layout, i as u32);
                 let m = match std::fs::metadata(&p) {
                     Ok(m) => m,
                     Err(e) if is_not_found(&e) => {

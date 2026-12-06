@@ -130,6 +130,14 @@ pub trait ChunkSource: Sync {
         Err(StreamFail::Unavailable)
     }
 
+    /// The bytes to ask for in the next call to [`Self::fetch_each`] of chunks that `holders` have, at most `max`: as
+    /// much as the link to them carries in a few seconds, so a window never holds up what comes after it (a file a host
+    /// asks for, given way to between windows) for longer than that. The default: `max`.
+    fn window(&self, holders: &[ShortId], max: u64) -> u64 {
+        let _ = holders;
+        max
+    }
+
     /// One result per request, in order.
     fn fetch(&self, reqs: &[ChunkRequest]) -> Vec<Result<Vec<u8>, FetchError>>;
 
@@ -210,7 +218,7 @@ pub struct Puller<'a> {
     pub exec_bits: bool,
     /// Archive replaced and deleted versions.
     pub archive: bool,
-    /// Most bytes asked of the source in one call.
+    /// Most bytes asked of the source in one call (the source may ask fewer: [`ChunkSource::window`]).
     pub window: u64,
     /// Steps found unsupported before, by path: skipped (and reported again) while the wanted version
     /// is the same one.
@@ -1805,13 +1813,14 @@ impl Puller<'_> {
             }
             missing.push((off, *c));
         }
-        // Peers, in windows of at most `window` bytes.
+        // Peers, in windows of at most `window` bytes (as many as the link carries in a few seconds).
         let mut i = 0;
         let mut waiting = false;
         while i < missing.len() {
+            let window = self.source.window(&n.holders, self.window);
             let mut j = i;
             let mut bytes = 0u64;
-            while j < missing.len() && (j == i || bytes + u64::from(missing[j].1.len) <= self.window) {
+            while j < missing.len() && (j == i || bytes + u64::from(missing[j].1.len) <= window) {
                 bytes += u64::from(missing[j].1.len);
                 j += 1;
             }

@@ -388,17 +388,15 @@ impl Torrent {
 
     // ---- pieces -------------------------------------------------------------------------
 
-    pub(super) fn on_piece_hashed(&mut self, piece: u32, result: Result<PieceOutcome, String>) {
+    pub(super) fn on_piece_hashed(&mut self, piece: u32, result: Result<PieceOutcome, (crate::peer::FaultKind, String)>) {
         match result {
             Ok(PieceOutcome::Verified(p)) => self.piece_verified(p),
             Ok(PieceOutcome::HashFailed(p)) => self.piece_failed(p),
             // Late duplicate blocks can make storage verify a piece twice; once we are a seed
             // its write is refused, which is harmless.
             Err(_) if self.complete() => {}
-            Err(e) => match crate::peer::fault_kind_of_text(&e) {
-                crate::peer::FaultKind::Blocked => self.on_disk_blocked(format!("storage error: {e}")),
-                kind => self.report(TorrentReport::Fault { kind, message: format!("storage error: {e}") }),
-            },
+            Err((crate::peer::FaultKind::Blocked, e)) => self.on_disk_blocked(format!("storage error: {e}")),
+            Err((kind, e)) => self.report(TorrentReport::Fault { kind, message: format!("storage error: {e}") }),
         }
         let _ = piece;
     }
@@ -609,29 +607,66 @@ impl Torrent {
         } else {
             d.handle.clone()
         };
-        let staging = self.staging.clone().unwrap_or_else(|| self.save_path.join(".incomplete"));
-        let name = if partial { format!("{}.p.journal", crate::util::hex(&self.id)) } else { format!("{}.journal", crate::util::hex(&self.id)) };
-        let journal = staging.join(name);
-        // A journal from a run with a different set of skipped files cannot be replayed: the
-        // file system tells the truth anyway, so start a new one.
-        if partial {
-            let _ = std::fs::remove_file(&journal);
-        }
+        let (full, part) = self.move_journals();
+        // A partial move's journal is kept from run to run, whatever is skipped now: it says which files a move put at
+        // their final place, and the next start trusts those without a recheck (a run that stops before it moves
+        // anything, such as one waiting for room, must not throw that away). Its header names the final paths, not
+        // what is skipped; one written for other final paths is started anew by the move.
+        let journal = if partial { part } else { full };
         // Skipped files can still be ticked while the finished ones move: their first writes would
         // land in the staging tree the move is emptying. Hold the torrent's writes from before the
         // first rename until `on_finalized` has switched the location (the held blocks are asked
         // for again by the peer tasks).
         let hold = partial.then(|| d.handle.clone());
         let tx = self.tx.clone();
+        let save = self.save_path.clone();
+        // A move that copies (another volume) leaves the same room free as a download (the space rule): one that does
+        // not fit fails before it copies anything, and waits for room.
+        let opts = seedwell_storage::FinalizeOptions {
+            force_copy: self.cfg.force_copy_moves,
+            reserve_bytes: crate::space::RESERVE,
+            free_space: self.cfg.smart_add.free_space_override,
+            // A partial move runs on a handle of its own: the torrent's reads the files it placed at their final place
+            // (a move cut off partway keeps serving them, in either mode).
+            on_placed: partial.then(|| {
+                let main = d.handle.clone();
+                Arc::new(move |i| main.mark_placed(i)) as seedwell_storage::PlacedHook
+            }),
+            ..Default::default()
+        };
         tokio::spawn(async move {
             let r = async {
                 if let Some(h) = &hold {
                     h.quiesce_writes()?.await?;
                 }
-                handle.finalize(journal, seedwell_storage::FinalizeOptions::default())?.await.map(|_| ())
+                handle.finalize(journal, opts)?.await.map(|_| ())
             }
             .await
-            .map_err(|e| e.to_string());
+            .map_err(|e| {
+                let message = match &e {
+                    seedwell_storage::StorageError::InsufficientSpace { needed, available } => format!(
+                        "Not enough space to move the finished files: {} needed, {} available",
+                        crate::util::human_bytes(*needed),
+                        crate::util::human_bytes(*available)
+                    ),
+                    // The folder the files go to is not there (its drive away, or the folder deleted): which, and the
+                    // way out (it holds nothing of the torrent's yet, so it may be made again).
+                    e @ (seedwell_storage::StorageError::MissingRoot | seedwell_storage::StorageError::UnreachableRoot { .. }) => {
+                        let line = if save.is_dir() {
+                            "a folder the finished files go to is not available: connect its drive, or create the folder again"
+                                .to_string()
+                        } else {
+                            crate::util::folder_away("save", &save, true)
+                        };
+                        match e {
+                            seedwell_storage::StorageError::UnreachableRoot { source } => format!("{line} ({source})"),
+                            _ => line,
+                        }
+                    }
+                    e => format!("moving the finished files failed: {e}"),
+                };
+                (crate::peer::fault_kind(&e), message)
+            });
             if r.is_err()
                 && let Some(h) = &hold {
                     h.resume_writes();
@@ -640,7 +675,11 @@ impl Torrent {
         });
     }
 
-    pub(super) fn on_finalized(&mut self, r: Result<(), String>) {
+    /// The move's result. A failure is the same kind of fault as one met while downloading: the
+    /// save location's volume gone (unplugged, a network drive that is disconnected) or a file
+    /// missing waits for it and tries again (SPEC §5A, "Missing data"); a disk that refuses writes
+    /// waits for room; anything else is an error until the user acts.
+    pub(super) fn on_finalized(&mut self, r: Result<(), (crate::peer::FaultKind, String)>) {
         match r {
             Ok(()) => {
                 let complete = self.complete();
@@ -662,13 +701,23 @@ impl Torrent {
                     self.spawn_fingerprints();
                 }
             }
-            Err(e) => {
+            Err((crate::peer::FaultKind::Blocked, message)) => {
+                // The destination has no room (or refuses writes): keep serving what is verified while the session
+                // waits for room (upload mode, SPEC §5A); its retry restarts the actor, whose move checks the room
+                // before it copies anything. A file the move placed already is read at its final place (the handle
+                // was told of each), also by a torrent with skipped files, which stays in download mode.
+                self.finalizing = false;
+                if self.complete()
+                    && let Some(d) = self.ctx.disk.get() {
+                        d.handle.set_mode(Mode::Seed);
+                    }
+                self.ctx.hold_uploads.store(false, Ordering::Relaxed);
+                self.on_disk_blocked(message);
+            }
+            Err((kind, message)) => {
                 self.finalizing = false;
                 self.ctx.hold_uploads.store(false, Ordering::Relaxed);
-                self.report(TorrentReport::Fault {
-                    kind: crate::peer::FaultKind::Other,
-                    message: format!("moving the finished files failed: {e}"),
-                });
+                self.report(TorrentReport::Fault { kind, message });
             }
         }
     }

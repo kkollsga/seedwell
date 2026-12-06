@@ -95,6 +95,31 @@ pub fn test_slow_saves(wait: std::time::Duration) {
     SAVE_WAIT_MS.store(wait.as_millis() as u64, Ordering::SeqCst);
 }
 
+/// **Tests only:** saves held at the gate ([`test_hold_saves`]).
+static SAVES_HELD: AtomicBool = AtomicBool::new(false);
+/// **Tests only:** saves waiting at the gate now, and saves that waited there and went on.
+static SAVES_AT_GATE: AtomicU64 = AtomicU64::new(0);
+static SAVES_PASSED: AtomicU64 = AtomicU64::new(0);
+/// **Tests only:** counts the gate's openings: a save held before one goes on even when the gate closes again at once.
+static SAVES_OPENED: AtomicU64 = AtomicU64::new(0);
+
+/// **Tests only:** while `held`, every save of folder sync's and chat's state (each [`slow_disk`]) waits before it is
+/// done, for as long as the test likes: a call that waits for a save then never answers while it is held, however
+/// fast or slow the machine is. [`test_saves_at_gate`] says what waits. For the whole process.
+#[doc(hidden)]
+pub fn test_hold_saves(held: bool) {
+    SAVES_HELD.store(held, Ordering::SeqCst);
+    if !held {
+        SAVES_OPENED.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// **Tests only:** how many saves wait at the gate now, and how many waited there and went on so far.
+#[doc(hidden)]
+pub fn test_saves_at_gate() -> (u64, u64) {
+    (SAVES_AT_GATE.load(Ordering::SeqCst), SAVES_PASSED.load(Ordering::SeqCst))
+}
+
 /// **QA only:** `SEEDWELL_QA_SLOW_SAVES=<ms>` makes every save of folder sync's and chat's state (the configuration, a
 /// membership, a channel's or conversation's messages, a room's files and images) take that many milliseconds longer,
 /// as on a disk whose virus scanner reads each new file first ([`test_slow_saves`]), so a QA check sees a call that
@@ -119,6 +144,15 @@ pub(crate) fn slow_disk() {
     let ms = SAVE_WAIT_MS.load(Ordering::Relaxed);
     if ms > 0 {
         std::thread::sleep(std::time::Duration::from_millis(ms));
+    }
+    let opened = SAVES_OPENED.load(Ordering::SeqCst);
+    if SAVES_HELD.load(Ordering::SeqCst) {
+        SAVES_AT_GATE.fetch_add(1, Ordering::SeqCst);
+        while SAVES_HELD.load(Ordering::SeqCst) && SAVES_OPENED.load(Ordering::SeqCst) == opened {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        SAVES_AT_GATE.fetch_sub(1, Ordering::SeqCst);
+        SAVES_PASSED.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -350,6 +384,10 @@ pub struct FolderShared {
     pub pulls_over: std::sync::atomic::AtomicU64,
     /// How many times the folder's loop woke so far (tests: a loop that wakes at once, again and again).
     pub loop_turns: std::sync::atomic::AtomicU64,
+    /// **Tests:** the scopes of the scans the watcher's events started while [`Ctx::record_watch_scans`] was on, `None`
+    /// for a scan of everything (the watcher lost track: dropped or coalesced events) (a download's own writes that
+    /// start a scan). Empty otherwise: a running app never records them.
+    pub watch_scans: Mutex<Vec<Option<String>>>,
     /// The step of the pull's retry as the last pull ended, in ms (0: none) (tests: a path waiting for a device left
     /// without a retry, or with one backed off for each change).
     pub retry_step_ms: AtomicU64,
@@ -641,8 +679,9 @@ pub struct Streamer {
     pub current: Vec<String>,
     /// A task runs the lane.
     pub running: bool,
-    /// Batches taken so far ([`Self::take_batch`]): a lane that took another got further.
-    pub taken: u64,
+    /// The asks [`Self::order`] was last put in order for ([`Self::put_first`]); `None` once a job came since. Until
+    /// either changes, the order stands and nothing is scanned again.
+    sorted_for: Option<Vec<String>>,
 }
 
 impl Streamer {
@@ -654,6 +693,7 @@ impl Streamer {
         match self.queued.entry(job.path().to_string()) {
             std::collections::hash_map::Entry::Occupied(mut q) => Some(std::mem::replace(q.get_mut(), job)),
             std::collections::hash_map::Entry::Vacant(q) => {
+                self.sorted_for = None;
                 self.order.push_back(q.key().clone());
                 q.insert(job);
                 None
@@ -676,6 +716,30 @@ impl Streamer {
         self.order.is_empty()
     }
 
+    /// The jobs of the paths a host waits for now go first, in their turn among themselves; the others keep theirs
+    /// after them. A host's fetch never waits its turn behind background work (a kept folder filling, other files'
+    /// batches). Costs nothing while no host waits, and goes through the queue only when the asks changed or a job came
+    /// since the last time (taking the next jobs keeps the order).
+    pub fn put_first(&mut self, asked: &Asked) {
+        if asked.is_empty() || self.sorted_for.as_ref() == Some(&asked.0) {
+            return;
+        }
+        let (mut first, rest): (std::collections::VecDeque<String>, _) = self.order.drain(..).partition(|p| asked.covers(p));
+        first.extend(rest);
+        self.order = first;
+        self.sorted_for = Some(asked.0.clone());
+    }
+
+    /// A job of a path a host waits for now waits its turn here (puts them first: then it is the next one). As cheap
+    /// as [`Self::put_first`].
+    pub fn holds_asked(&mut self, asked: &Asked) -> bool {
+        if asked.is_empty() {
+            return false;
+        }
+        self.put_first(asked);
+        self.order.front().is_some_and(|p| asked.covers(p))
+    }
+
     /// The jobs to run next, in their turn: the first, and the hashed files' builds that follow it as long as there are
     /// at most `files` of them and `bytes` of their files ([`seedwell_sync::lazy::build_chunks_many`] runs them
     /// together); a stream, or a build bigger than that, alone. Empty when none waits.
@@ -695,7 +759,6 @@ impl Streamer {
             let path = self.order.pop_front().expect("a front");
             out.push(self.queued.remove(&path).expect("queued with its path"));
         }
-        self.taken += u64::from(!out.is_empty());
         out
     }
 }
@@ -729,20 +792,125 @@ pub struct Fetches {
     /// The requests a fetch made, by path: how many pull passes had begun when the core took it. Its files that are in
     /// no lane yet wait for this device (a pass to queue their jobs) until a pass begun after that is over.
     pub passes: std::collections::HashMap<String, u64>,
+    /// The fetch's own files, by path: the files below it seen not here and asked for since its first ask. Only their
+    /// bytes count as it getting further: a file that was here already (freed meanwhile, or written here) never does.
+    pub own: std::collections::HashMap<String, std::collections::HashSet<String>>,
 }
 
-/// How far a fetch being waited for got, and since when ([`Fetches::watch`]).
+impl Fetches {
+    /// A look at the fetch of `path` now (its first ask, or a host's call): its watch starts at the first ask, and anew
+    /// (with no file of its own yet) when nobody looked for longer than `cap` (the host gave up on it long ago).
+    /// Returns it and the time since the look before.
+    pub fn look(&mut self, path: &str, now: std::time::Instant, cap: std::time::Duration) -> (&mut FetchWatch, std::time::Duration) {
+        let anew = self.watch.get(path).is_none_or(|e| now.saturating_duration_since(e.seen) > cap);
+        if anew {
+            self.watch.insert(path.to_string(), FetchWatch::new(now));
+            self.own.remove(path);
+        }
+        let e = self.watch.get_mut(path).expect("inserted");
+        let gap = now.saturating_duration_since(e.seen);
+        e.seen = now;
+        (e, gap)
+    }
+
+    /// The fetch's own files, read apart, go back to the note: only while the fetch is on (another call may have ended
+    /// it meanwhile, and they would stay noted for good).
+    pub fn put_own_back(&mut self, path: &str, own: std::collections::HashSet<String>) {
+        if !own.is_empty() && self.watch.contains_key(path) {
+            self.own.entry(path.to_string()).or_default().extend(own);
+        }
+    }
+
+    /// What is noted of the fetch of `path` goes (it is over, or let go of).
+    pub fn forget(&mut self, path: &str) {
+        self.asks.remove(path);
+        self.watch.remove(path);
+        self.passes.remove(path);
+        self.own.remove(path);
+    }
+
+    /// What is noted of the fetches of `path` and of every path below it goes (a cancel of it), their requests still on
+    /// their way to the core included (not made then).
+    pub fn forget_below(&mut self, path: &str) {
+        let below = Asked(vec![path.to_string()]);
+        self.requesting.retain(|p, _| !below.covers(p));
+        let gone: std::collections::HashSet<String> =
+            self.asks.keys().chain(self.watch.keys()).chain(self.passes.keys()).chain(self.own.keys()).filter(|p| below.covers(p)).cloned().collect();
+        for p in gone {
+            self.forget(&p);
+            self.request_failed.remove(&p);
+        }
+    }
+
+    /// The fetches nobody looked at for longer than `cap` go (a host that stopped asking without a cancel: its next ask
+    /// would start the fetch anew anyway). Run whenever a fetch is asked for, so nothing grows with the fetches let go
+    /// of, without a timer.
+    pub fn sweep(&mut self, now: std::time::Instant, cap: std::time::Duration) {
+        let watch = &self.watch;
+        let dead = |p: &String| watch.get(p).is_none_or(|w| now.saturating_duration_since(w.seen) > cap);
+        let gone: std::collections::HashSet<String> =
+            self.asks.keys().chain(self.watch.keys()).chain(self.passes.keys()).chain(self.own.keys()).filter(|p| dead(p)).cloned().collect();
+        for p in gone {
+            // (A request still on its way stays: its own task ends it.)
+            self.forget(&p);
+            self.request_failed.remove(&p);
+        }
+    }
+
+    /// The paths a host waits for now: asked for, and looked at within `cap` (a host that stopped asking without a
+    /// cancel no longer counts once the cap is past, as its fetch would start anew).
+    pub fn asked_now(&self, now: std::time::Instant, cap: std::time::Duration) -> Asked {
+        let fresh = |p: &String| self.watch.get(p).is_none_or(|w| now.saturating_duration_since(w.seen) <= cap);
+        // (In order: a lane compares them with the asks it last put its jobs in order for.)
+        let mut v: Vec<String> = self.asks.keys().filter(|p| fresh(p)).cloned().collect();
+        v.sort();
+        Asked(v)
+    }
+}
+
+/// The paths a host waits for now ([`Fetches::asked_now`], sorted): each a file, or a folder and every file below it.
+#[derive(Default, Debug)]
+pub struct Asked(pub Vec<String>);
+
+impl Asked {
+    /// `path` is one of them, or below one.
+    pub fn covers(&self, path: &str) -> bool {
+        self.0.iter().any(|a| a.is_empty() || path.strip_prefix(a.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')))
+    }
+
+    /// No host waits.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+/// How far a fetch being waited for got, and since when ([`Fetches::watch`]): kept for the fetch's life (from the
+/// host's first ask for the path until it is over or let go of), whatever the gaps between the host's calls.
 #[derive(Clone, Copy, Debug)]
 pub struct FetchWatch {
-    /// What counts as getting further: the file data that came from the devices asked, the files here, and how far
-    /// the lanes its files are in got ([`crate::service::SyncHandle`]'s fetch state: `queue_mark`).
-    pub mark: (u64, u64, (u64, u64, u64)),
-    /// When `mark` last moved (or the wait began, or this device last held the fetch up).
+    /// The most of the fetch's own bytes here so far ([`Fetches::own`]: in its files' temp files, and its files placed
+    /// since). A retry that fetches the same bytes again never raises it, nor does anything else's traffic.
+    pub high: u64,
+    /// When the fetch was first asked for, or `high` last rose: the cap counts from it.
     pub since: std::time::Instant,
-    /// Why the count started again then, in words (a fetch that gives up says it).
+    /// Which of those, in words (a fetch that gives up says it).
     pub restarted: &'static str,
-    /// When a caller last looked: a fetch nobody waited on for a while starts its count again.
+    /// From when the stall counts: `since`, moved on by the time this device held the fetch up itself ([`Self::held`]):
+    /// that time is not the devices' silence.
+    pub quiet: std::time::Instant,
+    /// The last look found the fetch held up by this device itself: its request on its way to the folder's core, or
+    /// all of it here and waiting to be recorded. The time until the next look does not count toward the stall.
+    pub held: bool,
+    /// When a caller last looked: one that comes back after longer than the cap ([`Ctx::fetch_cap`]) starts a new
+    /// fetch.
     pub seen: std::time::Instant,
+}
+
+impl FetchWatch {
+    /// A fetch first asked for `now`, with none of its bytes here.
+    pub fn new(now: std::time::Instant) -> Self {
+        FetchWatch { high: 0, since: now, restarted: "the wait began", quiet: now, held: false, seen: now }
+    }
 }
 
 /// A flag that goes up once it is dropped and every [`Hold`] of it is too (see [`FolderShared::closed`]).
@@ -830,6 +998,9 @@ pub struct Live {
     pub conflicts: BTreeMap<String, String>,
     /// Paths and bytes still needed (as of the last scan or pull, moved by each pull round that placed something).
     pub need: (u64, u64),
+    /// The generation of `need` ([`seedwell_sync::lazy::Streams::need_taken`]): the bytes that stopped counting as
+    /// here since it was worked out still count for the time left, as `need` still counts them.
+    pub need_gen: u64,
     /// Of the paths and bytes the index counts as needed, those `need` leaves out (unsupported steps, versions no
     /// device can give), as of the last time it was worked out exactly (settling): a round moves `need` from the
     /// index's counters less these.
@@ -979,6 +1150,7 @@ impl Default for Live {
             last_synced_s: None,
             conflicts: BTreeMap::new(),
             need: (0, 0),
+            need_gen: 0,
             need_left_out: (0, 0),
             unavailable: 0,
             pending: (Vec::new(), false),
@@ -1047,6 +1219,11 @@ pub struct PeerHandle {
     pub(crate) asides: Arc<tokio::sync::Semaphore>,
     /// Bytes of our requests not answered yet (to spread requests over peers).
     pub inflight: AtomicU64,
+    /// How fast it answers our requests (sizes the puller's windows: `NetSource::window`).
+    pub link: crate::limit::LinkRate,
+    /// When the last answer to one of our requests came (a chunk, a piece of a stream), for a fetch that gives up to
+    /// say ([`Self::answering`]).
+    last_answer: Mutex<Option<std::time::Instant>>,
     /// Bytes received and sent over this connection.
     pub rx_bytes: AtomicU64,
     /// Bytes sent.
@@ -1316,6 +1493,7 @@ impl PeerHandle {
             relay_room: Arc::new(tokio::sync::Semaphore::new(RELAY_FRAMES)),
             asides: Arc::new(tokio::sync::Semaphore::new(ASIDES_MAX)),
             inflight: AtomicU64::new(0),
+            link: crate::limit::LinkRate::default(),
             rx_bytes: AtomicU64::new(0),
             tx_bytes: AtomicU64::new(0),
             closed,
@@ -1327,6 +1505,7 @@ impl PeerHandle {
             renames_pending: Mutex::new(HashMap::new()),
             blobs_pending: Mutex::new(HashMap::new()),
             streams_pending: Mutex::new(HashMap::new()),
+            last_answer: Mutex::new(None),
             stale: Mutex::new(BTreeSet::new()),
             joined: Mutex::new(BTreeSet::new()),
             got: Mutex::new(BTreeSet::new()),
@@ -1464,8 +1643,26 @@ impl PeerHandle {
     /// A response arrived.
     pub fn answer(&self, resp: Response) {
         if let Some(tx) = lock(&self.pending).remove(&resp.id) {
+            *lock(&self.last_answer) = Some(std::time::Instant::now());
             let _ = tx.send(resp);
         }
+    }
+
+    /// How the peer answers this device's requests, in words, for a fetch that gives up to say: when its last answer
+    /// came, and what is asked of it and not answered yet (none asked: the lanes stopped asking it; asked and no answer
+    /// for long: it stopped answering).
+    pub fn answering(&self, now: std::time::Instant) -> String {
+        let last = match *lock(&self.last_answer) {
+            Some(t) => format!("last answer {:?} ago", now.saturating_duration_since(t)),
+            None => "no answer yet".to_string(),
+        };
+        format!(
+            "{}: {last}; asked and not answered: {} chunks ({} bytes), {} stream pieces",
+            self.name,
+            lock(&self.pending).len(),
+            self.inflight.load(Ordering::Relaxed),
+            lock(&self.streams_pending).len()
+        )
     }
 
     /// Asks for a piece of an unhashed file (SPEC §7G.11; its id set here); the piece arrives on the returned receiver
@@ -1491,6 +1688,7 @@ impl PeerHandle {
     pub fn answer_stream(&self, d: seedwell_sync_proto::msg::StreamData) {
         self.rx_bytes.fetch_add(d.data.len() as u64, Ordering::Relaxed);
         if let Some(tx) = lock(&self.streams_pending).remove(&d.id) {
+            *lock(&self.last_answer) = Some(std::time::Instant::now());
             let _ = tx.send(d);
         }
     }
@@ -1841,6 +2039,9 @@ pub struct Ctx {
     /// **Tests:** a pause at the start of each fetch of a pull, before it asks, the folder's core held (a slow disk
     /// under a pull: a round that takes long).
     pub fetch_wait: Mutex<std::time::Duration>,
+    /// **Tests:** the last window the puller was given (`NetSource::window`), with what it was sized from: the links'
+    /// rates and the download limit that applied.
+    pub window_last: Mutex<Option<crate::limit::WindowSized>>,
     /// **Tests:** a pause before each piece of an unhashed file this device serves is read (a slow first download).
     pub stream_wait: Mutex<std::time::Duration>,
     /// **Tests:** a pause before each chunk this device serves is read (a slow link, a slow device).
@@ -1864,6 +2065,9 @@ pub struct Ctx {
     pub job_hold: Mutex<std::time::Duration>,
     /// **Tests:** how many jobs are in that pause now.
     pub jobs_held: std::sync::atomic::AtomicUsize,
+    /// **Tests:** a pause after each file of a lane's batch is whole, the batch going on after it (a loaded machine
+    /// writing a batch's files one after another, every byte of them come already).
+    pub build_file_wait: Mutex<std::time::Duration>,
     /// **Tests:** a fetch's read of where it stands, having read a file's record (not here, asked for), waits until that
     /// record is committed as here before it reads what the file needs: the thread let go of the CPU there while the
     /// pull round committed the file (under load).
@@ -1871,6 +2075,14 @@ pub struct Ctx {
     /// **Tests:** a pull round with a finished download to place starts after a pause this long, the folder's core let
     /// go (a round late under load: the bytes are here, their record is not yet).
     pub place_wait: Mutex<std::time::Duration>,
+    /// **Tests:** a pull round that placed something pauses this long before it works out the bytes needed it left,
+    /// the folder's core held (a slow disk under load: the file is placed, the bytes needed the folder shows not moved yet).
+    pub need_pause: Mutex<std::time::Duration>,
+    /// **Tests:** every build of peers' chunks ends with its temp file gone (something that takes the file away as the
+    /// build ends, again and again): the next round fetches all of it again.
+    pub build_fail: AtomicBool,
+    /// **Tests:** each folder notes the scopes of the scans its watcher's events start ([`FolderShared::watch_scans`]).
+    pub record_watch_scans: AtomicBool,
     /// **Tests:** while set, a pull round with a finished download to place does not start (until the test lets it go).
     pub place_gate: AtomicBool,
     /// **Tests:** hold queries and rename requests go unanswered, as an earlier Seedwell leaves them.
@@ -1918,6 +2130,28 @@ pub struct Ctx {
     pub chat_answers: AtomicU64,
     /// **Tests:** each frame a session writes waits this long first (a slow link; for sessions started after).
     pub write_pause: Mutex<std::time::Duration>,
+    /// **Tests:** a session that came up pauses this long right after its dialer stops counting it as connecting,
+    /// before its folders link (counted in [`Self::sessions_paused`] meanwhile).
+    pub session_up_pause: Mutex<std::time::Duration>,
+    /// **Tests:** sessions in that pause now.
+    pub sessions_paused: AtomicU64,
+    /// **Tests:** a fetch's request, with the folder's core, waits this long after it found itself still wanted and
+    /// before the core takes it (a busy machine between the two).
+    pub request_pause: Mutex<std::time::Duration>,
+    /// **Tests:** what the last fetch that gave up said of itself ([`crate::SyncHandle::test_last_give_up`]).
+    pub last_give_up: Mutex<Option<String>>,
+    /// **Tests:** while set, a host's write (`od_write`) waits with the user's content copied aside, before it is read
+    /// in (as a big file's read and hash takes).
+    pub write_read_hold: Arc<AtomicBool>,
+    /// **Tests:** the folder a host's write goes in is another volume than the state folder (`test_write_crosses`).
+    pub write_crosses: AtomicBool,
+    /// **Tests:** a host's write cannot be renamed into place (`EXDEV`) wherever it was read in
+    /// (`test_write_rename_crosses`).
+    pub write_rename_crosses: AtomicBool,
+    /// **Tests:** host's writes waiting at `write_read_hold` now.
+    pub writes_at_hold: Arc<AtomicU64>,
+    /// **Tests:** host's writes recorded without what was read of them (read again with the core held).
+    pub writes_read_again: AtomicU64,
     /// **Tests:** a session started while writes are held has its outgoing queue filled (as by a full index send).
     pub writes_filled: AtomicBool,
     /// **Tests:** sessions write nothing while set, and a session's outgoing queue is full when its channels link (a
@@ -1943,10 +2177,16 @@ pub struct Ctx {
     /// Sessions may still be coming up until then (the service started, the network changed, a session began): a
     /// fetch whose file no connected device has waits for them until then, and says so after (SPEC §7G.11).
     pub settling: Mutex<std::time::Instant>,
+    /// The devices this one is connecting to now (a dial, then the session's setup, until it is up or fails), with how
+    /// many attempts each: a fetch whose file only such a device has waits for it ([`Ctx::reaching`]).
+    pub reaching: Mutex<BTreeMap<DeviceId, usize>>,
+    /// The longest a fetch may get none of its own bytes further, whatever it waits on, from the host's first ask
+    /// ([`crate::service::FETCH_CAP`]; shorter in tests).
+    pub fetch_cap: Mutex<std::time::Duration>,
     /// How long that is after each of those ([`crate::service::FETCH_GRACE`]; shorter in tests).
     pub fetch_grace: Mutex<std::time::Duration>,
-    /// How long a fetch may get no byte further from the devices it asks before it gives up
-    /// ([`crate::service::FETCH_STALL`]; shorter in tests).
+    /// How long a fetch may get none of its own bytes further before it gives up (but while all of it is here to
+    /// record, which starts the count anew: [`crate::service::FETCH_STALL`]; shorter in tests).
     pub fetch_stall: Mutex<std::time::Duration>,
     /// Whether other devices can reach this one ([`crate::inbound`]).
     pub reach: crate::inbound::Reach,
@@ -1958,6 +2198,24 @@ pub struct Ctx {
 /// set up with, and of a member of a folder, channel or device group here that was refused because the two cannot
 /// talk; never of a device that only dialed in. Called on the service's runtime, so it returns at once.
 pub type PeerClientHook = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// A connection attempt to a device ([`Ctx::reaching`]), counted until dropped.
+pub struct Reaching {
+    ctx: Arc<Ctx>,
+    device: DeviceId,
+}
+
+impl Drop for Reaching {
+    fn drop(&mut self) {
+        let mut r = lock(&self.ctx.reaching);
+        if let Some(n) = r.get_mut(&self.device) {
+            *n -= 1;
+            if *n == 0 {
+                r.remove(&self.device);
+            }
+        }
+    }
+}
 
 impl Ctx {
     /// The speed limits apply to a session (`lan`: it stays on the local network, which is never limited, but in an
@@ -1972,6 +2230,18 @@ impl Ctx {
         let until = std::time::Instant::now() + *lock(&self.fetch_grace);
         let mut s = lock(&self.settling);
         *s = (*s).max(until);
+    }
+
+    /// This device is connecting to `device` until the guard goes (the session is up, or the attempt failed).
+    pub fn reaching(self: &Arc<Self>, device: DeviceId) -> Reaching {
+        *lock(&self.reaching).entry(device).or_default() += 1;
+        Reaching { ctx: self.clone(), device }
+    }
+
+    /// Whether this device is connecting now to one of the devices `holders` names: a dial under way, whenever it
+    /// began (each ends within `session::HANDSHAKE_TIMEOUT`, a refusal at once), then the session's setup.
+    pub fn reaching_any(&self, holders: &std::collections::BTreeSet<seedwell_sync_proto::ids::ShortId>) -> bool {
+        lock(&self.reaching).keys().any(|d| holders.contains(&d.short()))
     }
 
     /// **Tests:** a device offering none of the on-demand feature bits plays Seedwell 0.1.11 in its sessions: it
@@ -2333,6 +2603,71 @@ mod tests {
         assert!(lane.push(sized_job("s0", 1000)).is_none());
         assert_eq!(paths(&lane.take_batch(100, 5000)), ["t1", "s0"]);
         assert!(lane.take_batch(100, 5000).is_empty());
+    }
+
+    /// The failures of putting a host's fetch first: it still waits its turn behind background work queued before it (a
+    /// kept folder filling), a folder asked for does not cover the files below it (or covers a sibling such as `docs2`
+    /// for `docs`), the jobs a host waits for lose their order among themselves, or the background jobs lose theirs.
+    #[test]
+    fn the_jobs_a_host_waits_for_go_first_in_their_turn() {
+        let mut lane = Streamer::default();
+        for p in ["kept/a", "docs2/x", "kept/b", "docs/n1", "q.txt", "kept/c", "docs/n0"] {
+            lane.push(sized_job(p, 1000));
+        }
+        let asked = Asked(vec!["docs".into(), "q.txt".into()]);
+        assert!(lane.holds_asked(&asked));
+        lane.put_first(&asked);
+        assert_eq!(paths(&lane.take_batch(3, 1 << 20)), ["docs/n1", "q.txt", "docs/n0"], "the asked ones first, in their turn");
+        assert!(!lane.holds_asked(&asked), "none of them waits now");
+        lane.put_first(&asked);
+        assert_eq!(paths(&lane.take_batch(10, 1 << 20)), ["kept/a", "docs2/x", "kept/b", "kept/c"], "the rest in their turn");
+        // The whole folder asked for (the root): everything is the host's.
+        assert!(Asked(vec![String::new()]).covers("any/file"));
+        assert!(!Asked::default().covers("any/file"));
+    }
+
+    /// The failure (review): a fetch's own files, taken out of the note while a call reads them, were put back whatever
+    /// happened meanwhile, so a fetch that another call ended (here, given up) got its own files noted again, for good.
+    #[test]
+    fn a_fetch_over_meanwhile_gets_no_own_files_back() {
+        let (now, cap) = (std::time::Instant::now(), std::time::Duration::from_secs(50));
+        let mut x = Fetches::default();
+        x.look("docs", now, cap);
+        x.own.entry("docs".into()).or_default().insert("docs/a".into());
+        let own = x.own.remove("docs").unwrap_or_default();
+        x.forget("docs");
+        x.put_own_back("docs", own);
+        assert!(x.own.is_empty(), "an ended fetch's own files came back");
+        // A fetch still on: they go back.
+        x.look("docs", now, cap);
+        x.put_own_back("docs", ["docs/a".to_string()].into());
+        assert_eq!(x.own["docs"].len(), 1);
+    }
+
+    /// The failure (review): with a host waiting, every check whether a background batch gives way (one per window or
+    /// piece of every batch) and every turn of the lane went through the whole queue against the asks, under the lane's
+    /// lock: a pull that queued 200 000 jobs made each check cost as much as queuing them. Here 10 000 checks with the
+    /// same asks on 200 000 queued jobs, then a job of an asked path is queued, and found at the next check: well under
+    /// the bound (10 000 scans of the queue take minutes).
+    #[test]
+    fn checks_for_a_host_waiting_cost_nothing_while_the_asks_and_the_queue_stay() {
+        let n = 200_000;
+        let mut lane = Streamer::default();
+        for i in 0..n {
+            lane.push(chunk_job(&format!("kept/d{}/f{i}", i % 100)));
+        }
+        let asked = Asked(vec!["docs".into(), "q.txt".into()]);
+        let t = std::time::Instant::now();
+        for _ in 0..10_000 {
+            assert!(!lane.holds_asked(&asked));
+            lane.put_first(&asked);
+        }
+        lane.push(chunk_job("docs/n0"));
+        assert!(lane.holds_asked(&asked), "a job queued since the last check is found");
+        lane.put_first(&asked);
+        assert_eq!(paths(&lane.take_batch(1, 1 << 40)), ["docs/n0"]);
+        // (A debug build does this in well under a second; under load a few. A scan at each check: minutes.)
+        assert!(t.elapsed() < std::time::Duration::from_secs(20), "{:?} for 10 000 checks", t.elapsed());
     }
 
     /// The failure: queuing a job looks for a queued job of its path one by one, so a pull that queues the builds of

@@ -704,12 +704,22 @@ fn condition_rows(i: &RulesEditorInput, r: &RuleRecord, prefix: &str) -> Vec<Set
     let trackers = i
         .profiles
         .iter()
-        .map(|x| SettingsCheck { id: x.id.clone(), title: x.name.clone(), checked: r.tracker_ids.contains(&x.id) })
-        .chain(std::iter::once(SettingsCheck { id: PUBLIC.into(), title: "Public (no tracker profile)".into(), checked: r.tracker_ids.iter().any(|t| t == PUBLIC) }))
+        .map(|x| SettingsCheck { id: x.id.clone(), title: x.name.clone(), checked: r.tracker_ids.contains(&x.id), help: String::new() })
+        .chain(std::iter::once(SettingsCheck {
+            id: PUBLIC.into(),
+            title: "Public (no tracker profile)".into(),
+            checked: r.tracker_ids.iter().any(|t| t == PUBLIC),
+            help: String::new(),
+        }))
         .collect();
     let tracker_title = if r.tracker_ids.is_empty() { "Any".into() } else { r.tracker_ids.iter().map(|t| tracker_name(t, &i.profiles)).collect::<Vec<_>>().join(", ") };
-    let mut chips = vec![SettingsCheck { id: "any".into(), title: "Any".into(), checked: r.categories.is_empty() }];
-    chips.extend(CATEGORIES.iter().map(|&c| SettingsCheck { id: category_id(c).into(), title: category_label(c), checked: r.categories.contains(&c) }));
+    // Each chip's tooltip says what a click does.
+    let chip = |id: &str, title: String, checked: bool| {
+        let help = if checked { format!("Stop matching {title}") } else { format!("Match {title}") };
+        SettingsCheck { id: id.into(), title, checked, help }
+    };
+    let mut chips = vec![chip("any", "Any".into(), r.categories.is_empty())];
+    chips.extend(CATEGORIES.iter().map(|&c| chip(category_id(c), category_label(c), r.categories.contains(&c))));
     vec![
         row(&format!("{prefix}.trackers"), "Tracker", Some("Torrents of these trackers. None ticked = any."), vec![SettingsControl::Checklist {
             key: SettingKey::RuleTrackers,
@@ -719,8 +729,6 @@ fn condition_rows(i: &RulesEditorInput, r: &RuleRecord, prefix: &str) -> Vec<Set
         row(&format!("{prefix}.types"), "Content type", None, vec![SettingsControl::Chips {
             key: SettingKey::RuleCategories,
             checks: chips,
-            help_on: "Stop matching {}".into(),
-            help_off: "Match {}".into(),
         }]),
         row(&format!("{prefix}.private"), "Private torrents", None, vec![choice(
             SettingKey::RulePrivate,
@@ -883,8 +891,10 @@ fn content_editor(i: &RulesEditorInput, g: &ContentGroupRecord) -> Vec<SettingsG
             name_row("content.name", &r.name),
             row("content.icon", "Icon", Some("Shown where the torrent's content type shows: its row, the notifier, Get Info."), vec![SettingsControl::IconGrid {
                 key: SettingKey::ContentIcon,
-                icons: CONTENT_ICONS.iter().map(|(id, title)| SettingsCheck { id: (*id).into(), title: (*title).into(), checked: *id == icon }).collect(),
-                help: "{}".into(),
+                icons: CONTENT_ICONS
+                    .iter()
+                    .map(|(id, title)| SettingsCheck { id: (*id).into(), title: (*title).into(), checked: *id == icon, help: (*title).into() })
+                    .collect(),
             }]),
             enabled_row("content.enabled", "group", r.enabled),
         ],

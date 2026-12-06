@@ -929,6 +929,125 @@ fn unique_id(base: String, taken: &dyn Fn(&str) -> bool) -> String {
         .unwrap_or(base)
 }
 
+/// One field, three ways: `mine` where the host changed it (it differs from `base`, what the host read), else `cur`
+/// (the file's value now).
+fn pick<T: PartialEq + Clone>(mine: &T, base: &T, cur: &T) -> T {
+    if mine != base { mine.clone() } else { cur.clone() }
+}
+
+/// A record of the view model, field by field ([`pick`]). The struct literal names every field, so a field added to
+/// the record and not here does not compile.
+macro_rules! pick_fields {
+    ($ty:ident { $($f:ident),* $(,)? }, $m:expr, $b:expr, $c:expr) => {
+        $ty { $($f: pick(&$m.$f, &$b.$f, &$c.$f)),* }
+    };
+}
+
+/// The per-category locations: entry by entry, field by field, while all three list the same categories in the same
+/// order (always, as [`from_config`] makes them); else the list as a whole.
+fn pick_categories(mine: &[CategoryLocationSetting], base: &[CategoryLocationSetting], cur: &[CategoryLocationSetting]) -> Vec<CategoryLocationSetting> {
+    let same = |a: &[CategoryLocationSetting], b: &[CategoryLocationSetting]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.category == y.category);
+    if !(same(mine, base) && same(base, cur)) {
+        return pick(&mine.to_vec(), &base.to_vec(), &cur.to_vec());
+    }
+    mine.iter()
+        .zip(base)
+        .zip(cur)
+        .map(|((m, b), c)| CategoryLocationSetting {
+            category: c.category,
+            incomplete_dir: pick(&m.incomplete_dir, &b.incomplete_dir, &c.incomplete_dir),
+            finished_dir: pick(&m.finished_dir, &b.finished_dir, &c.finished_dir),
+        })
+        .collect()
+}
+
+/// The settings a host edited (`mine`, from `base`, what it read or last saved) on `cur` (the settings as they are
+/// now): each field the host changed takes its value, every other keeps `cur`'s, so a change made elsewhere meanwhile
+/// (the menu's speed limit, an agent's `settings set`, a category's folder cleared) is kept, and a value the host
+/// cleared stays cleared. Typed, field by field: every field of the view model, none skipped.
+pub(crate) fn merge_settings(mine: &AppSettings, base: &AppSettings, cur: &AppSettings) -> AppSettings {
+    let (m, b, c) = (&mine.folders, &base.folders, &cur.folders);
+    AppSettings {
+        general: pick_fields!(
+            GeneralSettings {
+                launch_at_login,
+                notify_finished,
+                notify_errors,
+                notify_goal,
+                menu_bar_show_speed,
+                menu_bar_split_by_tracker,
+                prevent_sleep_while_downloading,
+                keep_awake_for_agents,
+                on_battery,
+                play_with,
+            },
+            mine.general,
+            base.general,
+            cur.general
+        ),
+        transfers: pick_fields!(
+            TransferSettings {
+                download_limit,
+                upload_limit,
+                alt_download_limit,
+                alt_upload_limit,
+                schedule_enabled,
+                schedule_days,
+                schedule_from_minute,
+                schedule_to_minute,
+                max_active_downloads,
+                max_connections_per_host,
+                ask_before_adding,
+                large_torrent_gb,
+                start_delay_secs,
+                private_min_seed_secs,
+                idle_min_upload_bytes,
+                idle_window_hours,
+            },
+            mine.transfers,
+            base.transfers,
+            cur.transfers
+        ),
+        folders: FolderSettings {
+            download_dir: pick(&m.download_dir, &b.download_dir, &c.download_dir),
+            incomplete_dir: pick(&m.incomplete_dir, &b.incomplete_dir, &c.incomplete_dir),
+            categories: pick_categories(&m.categories, &b.categories, &c.categories),
+            by_status: pick(&m.by_status, &b.by_status, &c.by_status),
+            torrent_after_add: pick(&m.torrent_after_add, &b.torrent_after_add, &c.torrent_after_add),
+            archive_dir: pick(&m.archive_dir, &b.archive_dir, &c.archive_dir),
+            watch: pick(&m.watch, &b.watch, &c.watch),
+            skip_junk: pick(&m.skip_junk, &b.skip_junk, &c.skip_junk),
+            ask_when_unsure: pick(&m.ask_when_unsure, &b.ask_when_unsure, &c.ask_when_unsure),
+            confidence_threshold: pick(&m.confidence_threshold, &b.confidence_threshold, &c.confidence_threshold),
+            online_lookup: pick(&m.online_lookup, &b.online_lookup, &c.online_lookup),
+        },
+        network: pick_fields!(
+            NetworkSettings {
+                listen_port,
+                allow_lan_trackers,
+                port_mapping,
+                dht,
+                pex,
+                max_connections,
+                max_connections_per_torrent,
+                encryption,
+                utp,
+            },
+            mine.network,
+            base.network,
+            cur.network
+        ),
+        agents: pick_fields!(AgentSettings { permission, notify_changes }, mine.agents, base.agents, cur.agents),
+        updates: pick_fields!(UpdatePreferences { check, auto_install, dev_builds, dev_folder }, mine.updates, base.updates, cur.updates),
+        advanced: pick_fields!(
+            AdvancedSettings { write_cache_mib, preallocation, verify_on_completion, background_scrub, developer_mode },
+            mine.advanced,
+            base.advanced,
+            cur.advanced
+        ),
+    }
+}
+
 fn problems(errs: &[FieldError]) -> CoreError {
     CoreError::Invalid { problems: errs.iter().map(ToString::to_string).collect() }
 }
@@ -988,11 +1107,25 @@ struct CachedDoc<T: seedwell_state::Document> {
     last: std::sync::Mutex<Option<(Stamp, seedwell_state::Loaded<T>)>>,
     /// How often the file was read and parsed (tests).
     reads: std::sync::atomic::AtomicUsize,
+    /// Tests: while set, a save waits before it writes (as on a slow disk), with [`CachedDoc::writing`] set.
+    #[cfg(test)]
+    hold: std::sync::atomic::AtomicBool,
+    /// Tests: a save is waiting at [`CachedDoc::hold`].
+    #[cfg(test)]
+    writing: std::sync::atomic::AtomicBool,
 }
 
 impl<T: seedwell_state::Document> CachedDoc<T> {
     fn new(dir: &Path) -> Self {
-        CachedDoc { store: DocStore::<T>::new(dir), last: std::sync::Mutex::new(None), reads: Default::default() }
+        CachedDoc {
+            store: DocStore::<T>::new(dir),
+            last: std::sync::Mutex::new(None),
+            reads: Default::default(),
+            #[cfg(test)]
+            hold: Default::default(),
+            #[cfg(test)]
+            writing: Default::default(),
+        }
     }
 
     fn load(&self) -> seedwell_state::Loaded<T> {
@@ -1018,10 +1151,35 @@ impl<T: seedwell_state::Document> CachedDoc<T> {
         loaded
     }
 
-    fn save(&self, value: &T) -> Result<(), DocError> {
-        let mut last = self.last.lock().unwrap_or_else(|p| p.into_inner());
-        *last = None;
-        self.store.save(value)
+    /// Reads the document, lets `change` change it (`false`: nothing changed, nothing saved) and saves it, with no
+    /// other save or update between the read and the save: two at once (the Limit Speed toggle and the proxy's key
+    /// test) each keep the other's change. A plain read never waits for this. The document as it is after.
+    ///
+    /// The file's lock is [`DocStore::update`]'s, the same for every store of the file in this process (the control
+    /// server's, the engine's poller): a change made there waits for this one, and this one for it. It is never held by
+    /// what a read takes: a save writes three synced files (the backup, a dated copy, the file itself), which took
+    /// 347 ms on a loaded Mac, and the hosts read on their UI thread. A read meanwhile gets the file as it was; the copy
+    /// it may keep carries the old file's stamp, so the next read after the save reads anew.
+    fn update<E>(&self, change: impl FnOnce(&mut T) -> Result<bool, E>, failed: impl FnOnce(&DocError) -> E) -> Result<T, E> {
+        self.store.update(
+            |value| {
+                if !change(value)? {
+                    return Ok(false);
+                }
+                *self.last.lock().unwrap_or_else(|p| p.into_inner()) = None;
+                #[cfg(test)]
+                {
+                    use std::sync::atomic::Ordering::SeqCst;
+                    self.writing.store(true, SeqCst);
+                    while self.hold.load(SeqCst) {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    self.writing.store(false, SeqCst);
+                }
+                Ok(true)
+            },
+            |e| failed(&e),
+        )
     }
 }
 
@@ -1047,36 +1205,90 @@ impl SettingsStore {
         from_config(&self.config())
     }
 
-    pub fn save_settings(&self, s: &AppSettings) -> Result<(), CoreError> {
-        let mut c = self.config();
-        apply_to_config(s, &mut c);
-        let errs = c.validate();
-        if !errs.is_empty() {
-            return Err(problems(&errs));
-        }
-        self.cfg.save(&c).map_err(|e| doc_err(&e))
+    /// Saves the fields of `s` that differ from `base` (the settings the host read, or last saved, and edited into
+    /// `s`): a field the host did not change keeps the file's value, so a change made meanwhile elsewhere (the menu's
+    /// speed limit, an agent's `settings set`, the engine's watch-folder stamps) is kept ([`merge_settings`]). Written
+    /// as [`Self::save_settings`] writes (the file's unknown keys and what the view model does not carry kept). Nothing
+    /// changed: nothing is written.
+    pub fn save_settings_since(&self, base: &AppSettings, s: &AppSettings) -> Result<(), CoreError> {
+        self.cfg.update(
+            |c| {
+                let cur = from_config(c);
+                let merged = merge_settings(s, base, &cur);
+                if merged == cur {
+                    return Ok(false);
+                }
+                apply_to_config(&merged, c);
+                let errs = c.validate();
+                if !errs.is_empty() {
+                    return Err(problems(&errs));
+                }
+                Ok(true)
+            },
+            doc_err,
+        )?;
+        Ok(())
+    }
+
+    /// The update preferences (`[updates]`), changed by `change` on the file as it is now: every other setting keeps
+    /// the file's value (a speed limit an agent set meanwhile included). Nothing changed: nothing is written.
+    pub fn save_updates(&self, change: impl FnOnce(&mut seedwell_state::config::Updates)) -> Result<(), CoreError> {
+        self.cfg.update(
+            |c| {
+                let was = c.updates.clone();
+                change(&mut c.updates);
+                if c.updates == was {
+                    return Ok(false);
+                }
+                let errs = c.validate();
+                if !errs.is_empty() {
+                    return Err(problems(&errs));
+                }
+                Ok(true)
+            },
+            doc_err,
+        )?;
+        Ok(())
+    }
+
+    /// **Tests:** a save of `config.toml` from here waits before it writes (as on a slow disk) while `on`.
+    #[cfg(test)]
+    pub(crate) fn test_hold_saves(&self, on: bool) {
+        self.cfg.hold.store(on, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// **Tests:** a save of `config.toml` from here waits at [`Self::test_hold_saves`].
+    #[cfg(test)]
+    pub(crate) fn test_save_held(&self) -> bool {
+        self.cfg.writing.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// The Limit Speed toggle (`transfers.alt.enabled`), kept in `config.toml` as the CLI keeps it: the
     /// engine applies the file again after every change of it, and the next start reads it.
     pub fn save_alt_speed(&self, on: bool) -> Result<(), CoreError> {
-        let mut c = self.config();
-        if c.transfers.alt.enabled == on {
-            return Ok(());
-        }
-        c.transfers.alt.enabled = on;
-        self.cfg.save(&c).map_err(|e| doc_err(&e))
+        self.cfg.update(|c| Ok(std::mem::replace(&mut c.transfers.alt.enabled, on) != on), doc_err)?;
+        Ok(())
+    }
+
+    /// The speed limits (`transfers.download_limit` and `upload_limit`, bytes a second, 0 = none), as the menu's limit
+    /// sets them.
+    pub fn save_limits(&self, down: u64, up: u64) -> Result<(), CoreError> {
+        self.cfg.update(
+            |c| {
+                let was = (c.transfers.download_limit, c.transfers.upload_limit);
+                (c.transfers.download_limit, c.transfers.upload_limit) = (down, up);
+                Ok(was != (down, up))
+            },
+            doc_err,
+        )?;
+        Ok(())
     }
 
     /// The torrent proxy's settings (`network.proxy`, SPEC §7H): on or off, the kind, a custom proxy's host and port.
     /// Never the key, which is in the secret store.
     pub fn save_proxy(&self, p: &seedwell_state::config::TorrentProxy) -> Result<(), CoreError> {
-        let mut c = self.config();
-        if c.network.proxy == *p {
-            return Ok(());
-        }
-        c.network.proxy = p.clone();
-        self.cfg.save(&c).map_err(|e| doc_err(&e))
+        self.cfg.update(|c| Ok(std::mem::replace(&mut c.network.proxy, p.clone()) != *p), doc_err)?;
+        Ok(())
     }
 
     pub fn load_rules_set(&self) -> RuleSet {
@@ -1125,12 +1337,17 @@ impl SettingsStore {
     }
 
     pub fn save_rules(&self, doc: &RulesDoc) -> Result<RulesDoc, CoreError> {
-        let set = self.build_rules(doc);
-        let errs = set.validate();
-        if !errs.is_empty() {
-            return Err(problems(&errs));
-        }
-        self.rules.save(&set).map_err(|e| doc_err(&e))?;
+        let set = self.rules.update(
+            |set| {
+                *set = self.build_rules_on(std::mem::take(set), doc);
+                let errs = set.validate();
+                if !errs.is_empty() {
+                    return Err(problems(&errs));
+                }
+                Ok(true)
+            },
+            doc_err,
+        )?;
         Ok(rules_to_doc(&set))
     }
 
@@ -1150,7 +1367,12 @@ impl SettingsStore {
     }
 
     pub fn save_profiles(&self, list: &[ProfileRecord]) -> Result<Vec<ProfileRecord>, CoreError> {
-        let mut set = self.load_profiles_set();
+        let set = self.profiles.update(|set| Self::profiles_from(set, list).map(|()| true), doc_err)?;
+        Ok(set.profiles.iter().map(profile_to).collect())
+    }
+
+    /// `list` made the profiles of `set` (ids given to new ones), validated.
+    fn profiles_from(set: &mut TrackerProfiles, list: &[ProfileRecord]) -> Result<(), CoreError> {
         let mut taken: Vec<String> = Vec::new();
         let mut out = Vec::new();
         for p in list {
@@ -1198,8 +1420,7 @@ impl SettingsStore {
         if !errs.is_empty() {
             return Err(problems(&errs));
         }
-        self.profiles.save(&set).map_err(|e| doc_err(&e))?;
-        Ok(set.profiles.iter().map(profile_to).collect())
+        Ok(())
     }
 
     /// Whether peer exchange is allowed for the private torrents of a tracker, by the id the app
@@ -1217,9 +1438,7 @@ impl SettingsStore {
 
     /// Allow or forbid peer exchange for a tracker's private torrents.
     pub fn set_tracker_pex(&self, tracker_id: &str, allow: bool) -> Result<(), CoreError> {
-        let mut set = self.load_profiles_set();
-        set.set_pex(tracker_id, allow).map_err(|e| problems(&e))?;
-        self.profiles.save(&set).map_err(|e| doc_err(&e))?;
+        self.profiles.update(|set| set.set_pex(tracker_id, allow).map(|()| true).map_err(|e| problems(&e)), doc_err)?;
         Ok(())
     }
 
@@ -1331,6 +1550,217 @@ fn record_locations(p: &ProfileRecord) -> (seedwell_state::config::LocationOverr
 mod tests {
     use super::*;
 
+    /// The failure: **a settings change is lost** when changes are made at once. Each reads the settings, changes its
+    /// own fields and saves; a read during another's save (three synced files, never waited for by a read) gets the file
+    /// before that save, and the later save writes the earlier one's fields back as they were. The writers of
+    /// config.toml in the app's process: its settings (the Limit Speed toggle, the proxy, the speed limits the menu
+    /// sets, which saved through a store of their own) and the control server's (`seedwell settings set`, an agent's
+    /// limits), each with a store of its own. Here the toggle's save is held before it writes and the others start
+    /// meanwhile: every change stays. No timing: the toggle's save is let go only once the others have had 2 s to read.
+    #[test]
+    fn settings_changes_at_once_each_keep_the_others() {
+        use std::sync::atomic::Ordering::SeqCst;
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(SettingsStore::new(dir.path()));
+        let mut proxy = store.config().network.proxy;
+        assert!(!proxy.enabled);
+        proxy.enabled = true;
+        store.cfg.hold.store(true, SeqCst);
+        let s = store.clone();
+        let alt = std::thread::spawn(move || s.save_alt_speed(true));
+        while !store.cfg.writing.load(SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let s = store.clone();
+        let other = std::thread::spawn(move || s.save_proxy(&proxy));
+        let s = store.clone();
+        let limits = std::thread::spawn(move || s.save_limits(500_000, 200_000));
+        let d = dir.path().to_path_buf();
+        let control = std::thread::spawn(move || {
+            seedwell_state::DocStore::<Config>::new(&d).update(
+                |c| {
+                    c.transfers.alt.download_limit = 77_000;
+                    Ok::<_, DocError>(true)
+                },
+                |e| e,
+            )
+        });
+        std::thread::sleep(Duration::from_secs(2));
+        store.cfg.hold.store(false, SeqCst);
+        alt.join().unwrap().unwrap();
+        other.join().unwrap().unwrap();
+        limits.join().unwrap().unwrap();
+        control.join().unwrap().unwrap();
+        let c = SettingsStore::new(dir.path()).config();
+        assert!(c.transfers.alt.enabled, "the Limit Speed toggle was lost");
+        assert!(c.network.proxy.enabled, "the proxy setting was lost");
+        assert_eq!((c.transfers.download_limit, c.transfers.upload_limit), (500_000, 200_000), "the speed limits were lost");
+        assert_eq!(c.transfers.alt.download_limit, 77_000, "the control server's change was lost");
+    }
+
+    /// The failure: **a Settings window's save puts back a change made elsewhere**. A host holds the settings it read
+    /// (until the engine's poller says the file changed: seconds) and saved all of them, so a speed limit set meanwhile
+    /// from the menu or by an agent (`seedwell settings set`) went back to what the window read. Here an agent sets the
+    /// limit while a snapshot is open, the window saves an unrelated field: the agent's limit stays, the window's field
+    /// is saved. And the window's edit not saved yet, rebased on the file read anew, keeps both.
+    #[test]
+    fn a_settings_save_keeps_a_change_made_elsewhere_since_the_window_read_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SettingsStore::new(dir.path());
+        let base = store.load_settings();
+        let mut mine = base.clone();
+        mine.general.notify_finished = !base.general.notify_finished;
+        // An agent's `settings set` (the control server's store of the file).
+        DocStore::<Config>::new(dir.path())
+            .update(
+                |c| {
+                    c.transfers.download_limit = 123_000;
+                    Ok::<_, DocError>(true)
+                },
+                |e| e,
+            )
+            .unwrap();
+        let onto = store.load_settings();
+        let shown = merge_settings(&mine, &base, &onto);
+        assert_eq!((shown.transfers.download_limit, shown.general.notify_finished), (123_000, mine.general.notify_finished), "rebased");
+        store.save_settings_since(&base, &mine).unwrap();
+        let c = SettingsStore::new(dir.path()).config();
+        assert_eq!(c.transfers.download_limit, 123_000, "the agent's limit was put back");
+        assert_eq!(c.general.notify_finished, mine.general.notify_finished, "the window's change was not saved");
+    }
+
+    /// Sets fields of config.toml in `dir` the way another writer does (an agent's `settings set`, the menu).
+    fn set_elsewhere(dir: &std::path::Path, change: impl FnOnce(&mut Config)) {
+        DocStore::<Config>::new(dir)
+            .update(
+                |c| {
+                    change(c);
+                    Ok::<_, DocError>(true)
+                },
+                |e| e,
+            )
+            .unwrap();
+    }
+
+    /// An absolute folder on this system, as the settings check it: a drive letter in front on Windows.
+    fn abs(p: &str) -> String {
+        if cfg!(windows) { format!("C:{p}") } else { p.to_string() }
+    }
+
+    fn movie(s: &AppSettings) -> &CategoryLocationSetting {
+        s.folders.categories.iter().find(|c| c.category == Category::Movie).unwrap()
+    }
+
+    fn movie_mut(s: &mut AppSettings) -> &mut CategoryLocationSetting {
+        s.folders.categories.iter_mut().find(|c| c.category == Category::Movie).unwrap()
+    }
+
+    /// The failure: **a value the window cleared comes back**. A merge over config.toml's serialized form saw no
+    /// change where a cleared value is left out of it (the archive folder, a category's finished folder), so the save
+    /// said Ok and the file kept the old folder. Here both are set, the window clears them (and changes the download
+    /// folder): all three are saved, and a window that clears nothing leaves another's folder as it is.
+    #[test]
+    fn a_settings_save_clears_the_values_the_window_cleared() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SettingsStore::new(dir.path());
+        set_elsewhere(dir.path(), |c| {
+            c.folders.archive_dir = Some(abs("/Volumes/Archive/torrents"));
+            c.folders.categories.get_mut(seedwell_classify::Category::Movie).finished_dir = Some(abs("/Volumes/Films"));
+        });
+        let base = store.load_settings();
+        assert_eq!(movie(&base).finished_dir, Some(abs("/Volumes/Films")));
+        let mut mine = base.clone();
+        mine.folders.archive_dir = None;
+        movie_mut(&mut mine).finished_dir = None;
+        mine.folders.download_dir = abs("/Volumes/Downloads");
+        store.save_settings_since(&base, &mine).unwrap();
+        let c = SettingsStore::new(dir.path()).config();
+        assert_eq!(c.folders.archive_dir, None, "the cleared archive folder came back");
+        assert_eq!(c.folders.categories.get(seedwell_classify::Category::Movie).finished_dir, None, "the cleared Movies folder came back");
+        assert_eq!(c.folders.download_dir, abs("/Volumes/Downloads"));
+    }
+
+    /// The failure: **a window's save erases the keys this version does not know** (a newer Seedwell's settings, kept
+    /// by every other save): the merge went through the typed config, which does not carry them. Here the file has
+    /// keys of a newer version; the window saves a speed limit: they are still in the file.
+    #[test]
+    fn a_settings_save_keeps_the_keys_a_newer_version_wrote() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SettingsStore::new(dir.path());
+        store.save_limits(1, 1).unwrap();
+        let path = dir.path().join("config.toml");
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, format!("{text}\n[future_table]\nnew_key = \"kept\"\n")).unwrap();
+        let base = store.load_settings();
+        let mut mine = base.clone();
+        mine.transfers.download_limit = 2_500_000;
+        store.save_settings_since(&base, &mine).unwrap();
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert!(after.contains("new_key = \"kept\""), "a newer version's key was erased:\n{after}");
+        assert_eq!(SettingsStore::new(dir.path()).config().transfers.download_limit, 2_500_000);
+    }
+
+    /// The failure: **a folder removed elsewhere fails the window's save, and comes back**. While a Settings window
+    /// held the settings, a category's folder was cleared elsewhere (an agent, the other window); the window's save of
+    /// an unrelated field could not merge ("could not be merged"), and its reload then showed its own old copy, so the
+    /// next save wrote the folder back. Here the save succeeds, the clearing stays, and what the window shows next has
+    /// the folder cleared and its own edit kept.
+    #[test]
+    fn a_folder_cleared_elsewhere_while_a_window_holds_it_stays_cleared() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SettingsStore::new(dir.path());
+        set_elsewhere(dir.path(), |c| {
+            c.folders.categories.get_mut(seedwell_classify::Category::Movie).finished_dir = Some(abs("/Volumes/Films"));
+            c.folders.categories.get_mut(seedwell_classify::Category::Movie).incomplete_dir = Some(abs("/Volumes/Partial"));
+        });
+        let base = store.load_settings();
+        let mut mine = base.clone();
+        mine.transfers.upload_limit = 750_000;
+        set_elsewhere(dir.path(), |c| {
+            *c.folders.categories.get_mut(seedwell_classify::Category::Movie) = Default::default();
+        });
+        let onto = store.load_settings();
+        let shown = merge_settings(&mine, &base, &onto);
+        assert_eq!((movie(&shown).finished_dir.as_deref(), movie(&shown).incomplete_dir.as_deref()), (None, None), "the window shows the old folders");
+        assert_eq!(shown.transfers.upload_limit, 750_000, "the window's edit was dropped");
+        store.save_settings_since(&base, &mine).expect("the window's save failed");
+        let c = SettingsStore::new(dir.path()).config();
+        let m = c.folders.categories.get(seedwell_classify::Category::Movie);
+        assert_eq!((m.finished_dir.as_deref(), m.incomplete_dir.as_deref()), (None, None), "the folder cleared elsewhere came back");
+        assert_eq!(c.transfers.upload_limit, 750_000);
+    }
+
+    /// The failure: **a settings read waits for a save** in progress. The hosts read config.toml on their UI thread
+    /// (the proxy icon's model at every refresh, each Settings tab drawn), and a save writes three synced files; on a
+    /// loaded Mac the proxy icon's look waited 347 ms for the save its key test made. A read made while a save is held
+    /// before it writes answers (with the settings as they were) while the save is still held, and the read after the
+    /// save sees what was saved. No timing: a read that waits for the save never answers while it is held (given 10 s).
+    #[test]
+    fn a_settings_read_never_waits_for_a_save() {
+        use std::sync::atomic::Ordering::SeqCst;
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(SettingsStore::new(dir.path()));
+        assert!(!store.config().transfers.alt.enabled);
+        store.cfg.hold.store(true, SeqCst);
+        let s = store.clone();
+        let save = std::thread::spawn(move || s.save_alt_speed(true));
+        while !store.cfg.writing.load(SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let s = store.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(s.config().transfers.alt.enabled);
+        });
+        let read = rx.recv_timeout(Duration::from_secs(10));
+        store.cfg.hold.store(false, SeqCst);
+        assert_eq!(read, Ok(false), "a read made while a save was held answered only after it (or not as the file was)");
+        save.join().unwrap().unwrap();
+        assert!(store.config().transfers.alt.enabled, "the read after the save sees it");
+    }
+
     /// Failure: a new rule's id collided with a content group's (ids are one space: the save was refused, or one
     /// shadowed the other), or a group named "Default" took the Default rule's reserved id. New ids are made apart from
     /// every rule's and group's id and from `default`, whichever list is saved first.
@@ -1383,7 +1813,7 @@ mod tests {
         // A save through the store, then a broken file: never a kept copy of either.
         let mut s = store.load_settings();
         s.transfers.max_active_downloads = 5;
-        store.save_settings(&s).unwrap();
+        store.save_settings_since(&store.load_settings(), &s).unwrap();
         assert_eq!(store.config().transfers.max_active_downloads, 5);
         std::fs::write(&path, "this is [not toml").unwrap();
         let notes = store.load_notes();
@@ -1409,7 +1839,7 @@ mod tests {
         let mut s = store.load_settings();
         s.transfers.upload_limit = 5_000_000;
         s.general.notify_goal = true;
-        store.save_settings(&s).unwrap();
+        store.save_settings_since(&store.load_settings(), &s).unwrap();
         let again = store.load_settings();
         assert_eq!(again.transfers.upload_limit, 5_000_000);
         assert!(again.general.notify_goal);
@@ -1424,7 +1854,7 @@ mod tests {
         let mut s = store.load_settings();
         assert!(!s.network.allow_lan_trackers, "off by default");
         s.network.allow_lan_trackers = true;
-        store.save_settings(&s).unwrap();
+        store.save_settings_since(&store.load_settings(), &s).unwrap();
         assert!(store.config().network.allow_lan_trackers);
         assert!(store.load_settings().network.allow_lan_trackers);
         // A config.toml that older builds wrote (the key was an unknown key) reads the same.
@@ -1433,7 +1863,7 @@ mod tests {
         // Turning it off writes it off.
         let mut s = store.load_settings();
         s.network.allow_lan_trackers = false;
-        store.save_settings(&s).unwrap();
+        store.save_settings_since(&store.load_settings(), &s).unwrap();
         assert!(!store.config().network.allow_lan_trackers);
     }
 
@@ -1451,7 +1881,7 @@ mod tests {
         ] {
             s.network.encryption = e;
             s.network.utp = e != EncryptionSetting::Require;
-            store.save_settings(&s).unwrap();
+            store.save_settings_since(&store.load_settings(), &s).unwrap();
             assert_eq!(store.config().network.encryption, want);
             assert_eq!(store.config().network.utp, e != EncryptionSetting::Require);
             assert_eq!(store.load_settings().network.encryption, e);
@@ -1462,7 +1892,7 @@ mod tests {
         let mut s = store.load_settings();
         assert_eq!(s.network.encryption, EncryptionSetting::Require);
         s.network.dht = !s.network.dht;
-        store.save_settings(&s).unwrap();
+        store.save_settings_since(&store.load_settings(), &s).unwrap();
         let c = store.config();
         assert!(!c.network.lsd && !c.network.ipv6);
         assert_eq!(c.network.encryption, Encryption::Require);
@@ -1475,12 +1905,12 @@ mod tests {
         let mut s = store.load_settings();
         assert_eq!(s.general.play_with, "auto");
         s.general.play_with = "org.videolan.vlc".into();
-        store.save_settings(&s).unwrap();
+        store.save_settings_since(&store.load_settings(), &s).unwrap();
         let text = std::fs::read_to_string(dir.path().join("config.toml")).unwrap();
         assert!(text.contains("play_with = \"org.videolan.vlc\""), "{text}");
         assert_eq!(store.load_settings().general.play_with, "org.videolan.vlc");
         s.general.play_with = "two words".into();
-        assert!(matches!(store.save_settings(&s), Err(CoreError::Invalid { .. })));
+        assert!(matches!(store.save_settings_since(&store.load_settings(), &s), Err(CoreError::Invalid { .. })));
     }
 
     #[test]
@@ -1489,7 +1919,7 @@ mod tests {
         let store = SettingsStore::new(dir.path());
         let mut s = store.load_settings();
         s.folders.download_dir = "relative/path".into();
-        let Err(CoreError::Invalid { problems }) = store.save_settings(&s) else { panic!("expected invalid") };
+        let Err(CoreError::Invalid { problems }) = store.save_settings_since(&store.load_settings(), &s) else { panic!("expected invalid") };
         assert!(problems[0].contains("download_dir"), "{problems:?}");
     }
 
@@ -1647,7 +2077,7 @@ mod tests {
         let mut s = store.load_settings();
         s.folders.download_dir = dir.path().join("done").display().to_string();
         s.folders.incomplete_dir = dir.path().join("inc").display().to_string();
-        store.save_settings(&s).unwrap();
+        store.save_settings_since(&store.load_settings(), &s).unwrap();
         assert_eq!(volume_warnings(&store.config()), vec![]);
     }
 }

@@ -74,31 +74,38 @@ struct HangDetector {
         case ping
         /// A beat is on its way.
         case wait
-        /// The main thread has not answered for this many milliseconds: the run fails.
-        case fail(ms: UInt64)
+        /// The main thread has not answered for `ms` milliseconds, `pausedMs` of them with the whole process paused, and
+        /// the rest (the app's part) reached the limit: the run fails.
+        case fail(ms: UInt64, pausedMs: UInt64)
     }
 
     /// What late beats came to: one stall, or many short ones in a row.
     enum Late: Equatable {
-        /// The main thread did not answer for this many milliseconds.
-        case stall(ms: UInt64)
+        /// The main thread did not answer for `ms` milliseconds, `pausedMs` of them with the whole process paused (the
+        /// watch thread's own sleeps overslept that much: the machine, not the app; see the core's `ui_stall_verdict`).
+        case stall(ms: UInt64, pausedMs: UInt64)
         /// The main thread was held up for `busyMs` of the last `windowMs`, in stalls each too short to be one: the app
         /// stutters (it feels frozen) while no single stall shows.
         case stutter(busyMs: UInt64, windowMs: UInt64)
 
-        /// The core's line for it ("the UI thread did not answer for 1.4 s (last action: Pause)").
+        /// The core's line for it ("the UI thread did not answer for 1.4 s (last action: Pause)"; with the process
+        /// paused, the core's verdict says how much of it was the machine).
         func line(lastAction: String, failing: Bool) -> String {
             switch self {
-            case .stall(let ms): uiStallLine(stalledMs: ms, lastAction: lastAction, failing: failing)
+            case .stall(let ms, let paused): uiStallVerdict(stalledMs: ms, pausedMs: paused, lastAction: lastAction, testRun: failing).line
             case .stutter(let busy, let window): uiStutterLine(busyMs: busy, windowMs: window, lastAction: lastAction, failing: failing)
             }
         }
     }
 
+    /// Whether a stall of this many ms, so many of them with the whole process paused, fails the run (`nil`: never).
+    /// The core decides: the app passes its verdict (`HangWatchdog.coresVerdict`), tests with limits of their own the
+    /// core's rule with theirs (`uiStallFails`).
+    typealias Fails = @Sendable (_ stalledMs: UInt64, _ pausedMs: UInt64) -> Bool
+
     /// A beat later than this is a stall (seconds).
     let report: Double
-    /// A stall this long fails the run (`nil`: never).
-    let fail: Double?
+    let fails: Fails?
     /// A stutter: held up for `busyShare` (0…1) of any `stutterWindow` seconds in shorter stalls.
     let stutterWindow: Double
     let busyShare: Double
@@ -106,14 +113,17 @@ struct HangDetector {
     let captureExcused: Double
     /// When the beat on its way was asked for.
     private(set) var askedAt: Double?
+    /// How long the whole process was paused since then, in ms: what the watch thread's own sleeps overslept by a ping
+    /// or more (`slept`).
+    private(set) var pausedMs: UInt64 = 0
     private var failed = false
     /// The short stalls in the last `stutterWindow`, each from its ping to its beat: only the time the main thread
     /// surely was busy (a beat waiting for it) is counted, never more.
     private var held: [(from: Double, to: Double)] = []
 
-    init(report: Double, fail: Double?, stutterWindow: Double = 3, busyShare: Double = 0.6, captureExcused: Double = 4) {
+    init(report: Double, fails: Fails?, stutterWindow: Double = 3, busyShare: Double = 0.6, captureExcused: Double = 4) {
         self.report = report
-        self.fail = fail
+        self.fails = fails
         self.stutterWindow = stutterWindow
         self.busyShare = busyShare
         self.captureExcused = captureExcused
@@ -131,18 +141,27 @@ struct HangDetector {
         return max(0, to - from - own)
     }
 
+    /// The watch thread slept: asked for `askedMs`, it took `tookMs`. The part the core counts as the whole process
+    /// paused (`ui_watch_paused_part`: lateness of a ping or more; a loaded machine's ordinary tens of milliseconds
+    /// count nothing) goes to the beat on its way.
+    mutating func slept(askedMs: UInt64, tookMs: UInt64) {
+        guard askedAt != nil else { return }
+        pausedMs += uiWatchPausedPart(askedMs: askedMs, tookMs: tookMs)
+    }
+
     /// The watch thread's turn at `now`. `excused`: the renderer's captures (`RendererCaptures`), whose first
     /// `captureExcused` seconds each do not count toward the limit: a QA shot drawing under load does not fail the run,
     /// the app holding the main thread around it, or a capture that hangs, does.
     mutating func turn(now: Double, excused: [(from: Double, to: Double)] = []) -> Turn {
         guard let asked = askedAt else {
             askedAt = now
+            pausedMs = 0
             return .ping
         }
-        let held = Self.appTime(from: asked, to: now, excused: excusedParts(excused))
-        if let fail, !failed, held >= fail {
+        let held = UInt64(Self.appTime(from: asked, to: now, excused: excusedParts(excused)) * 1000)
+        if !failed, let fails, fails(held, pausedMs) {
             failed = true
-            return .fail(ms: UInt64(held * 1000))
+            return .fail(ms: held, pausedMs: min(pausedMs, held))
         }
         return .wait
     }
@@ -155,12 +174,16 @@ struct HangDetector {
         guard let asked = askedAt else { return nil }
         askedAt = nil
         failed = false
+        let paused = pausedMs
+        pausedMs = 0
         let parts = excusedParts(excused)
         let late = Self.appTime(from: asked, to: now, excused: parts)
         if late >= report {
-            // Said as a stall: the time around it is not said again as a stutter.
+            // Said as a stall: the time around it is not said again as a stutter. Whether it was the app's or the
+            // machine's is the core's verdict (`ui_stall_paused`).
             held.removeAll()
-            return .stall(ms: UInt64(late * 1000))
+            let ms = UInt64(late * 1000)
+            return .stall(ms: ms, pausedMs: min(paused, ms))
         }
         guard now > asked else { return nil }
         let start = now - stutterWindow
@@ -179,8 +202,11 @@ struct HangDetector {
 /// short stalls that hold the main thread up for `stutter_busy_pct` of `stutter_window_ms` are a stutter, told the same
 /// way; the main thread's time in the renderer's own captures (`captures`, the first `capture_excused_ms` of each) is left
 /// out of both. With `failing`
-/// (snapshot renders and QA runs), a stall that reaches `fail_ms` goes to `onFail` at once, from the watch thread (a
-/// hang may never end), and so does a stutter, from the main thread. Cheap: one block every quarter second.
+/// (snapshot renders and QA runs), a stall whose app part reaches `fail_ms` goes to `onFail` at once, from the watch
+/// thread (a hang may never end), and so does a stutter, from the main thread. The app part is the stall less the time
+/// the whole process was paused, which the watch thread knows from its own sleeps (the core's contract,
+/// `ui_stall_verdict`): a sleep late by a ping or more means the machine stopped the process, and the UI thread was late
+/// for that too. Cheap: one block every quarter second.
 final class HangWatchdog: @unchecked Sendable {
     private let lock = NSLock()
     private var detector: HangDetector
@@ -196,8 +222,20 @@ final class HangWatchdog: @unchecked Sendable {
     private let lastAction: @Sendable () -> String
     private let onLate: @Sendable (_ late: HangDetector.Late, _ action: String) -> Void
     private let onFail: @Sendable (_ late: HangDetector.Late, _ action: String) -> Void
+    /// The watch thread's sleep between turns (tests: one that oversleeps, as a paused process does).
+    private let sleep: @Sendable (_ seconds: Double) -> Void
 
-    init(policy: UiWatchdog = uiWatchdog(), failing: Bool, queue: DispatchQueue = .main, captures: RendererCaptures = .shared,
+    /// The app's decision whether a stall fails a test run: the core's verdict (the policy's `fail_ms`, less the time
+    /// the whole process was paused).
+    static let coresVerdict: HangDetector.Fails = { stalled, paused in
+        uiStallVerdict(stalledMs: stalled, pausedMs: paused, lastAction: "", testRun: true).fails
+    }
+
+    /// `fails`: with `failing`, whether a stall fails the run (the core's verdict; a test with a `policy` of its own
+    /// passes the core's rule with its own limit, `uiStallFails`). The policy's `fail_ms` is not read here.
+    init(policy: UiWatchdog = uiWatchdog(), failing: Bool, fails: @escaping HangDetector.Fails = HangWatchdog.coresVerdict,
+         queue: DispatchQueue = .main, captures: RendererCaptures = .shared,
+         sleep: @escaping @Sendable (_ seconds: Double) -> Void = { Thread.sleep(forTimeInterval: $0) },
          lastAction: @escaping @Sendable () -> String = { UIAction.current },
          onLate: @escaping @Sendable (_ late: HangDetector.Late, _ action: String) -> Void,
          onFail: @escaping @Sendable (_ late: HangDetector.Late, _ action: String) -> Void = HangWatchdog.endRun) {
@@ -207,11 +245,12 @@ final class HangWatchdog: @unchecked Sendable {
         self.captures = captures
         stutterWindow = Double(policy.stutterWindowMs) / 1000
         self.lastAction = lastAction
-        detector = HangDetector(report: Double(policy.reportMs) / 1000, fail: failing ? Double(policy.failMs) / 1000 : nil,
+        detector = HangDetector(report: Double(policy.reportMs) / 1000, fails: failing ? fails : nil,
                                 stutterWindow: Double(policy.stutterWindowMs) / 1000, busyShare: Double(policy.stutterBusyPct) / 100,
                                 captureExcused: Double(policy.captureExcusedMs) / 1000)
         self.onLate = onLate
         self.onFail = onFail
+        self.sleep = sleep
     }
 
     func start() {
@@ -247,10 +286,16 @@ final class HangWatchdog: @unchecked Sendable {
                 queue.async { [self] in beat() }
             case .wait:
                 break
-            case .fail(let ms):
-                onFail(.stall(ms: ms), lastAction())
+            case .fail(let ms, let paused):
+                onFail(.stall(ms: ms, pausedMs: paused), lastAction())
             }
-            Thread.sleep(forTimeInterval: ping)
+            // Same clock as the beats: a pause of the whole process shows in this sleep as in the beat's lateness.
+            let before = CFAbsoluteTimeGetCurrent()
+            sleep(ping)
+            let took = CFAbsoluteTimeGetCurrent() - before
+            lock.lock()
+            detector.slept(askedMs: UInt64((ping * 1000).rounded()), tookMs: UInt64(max(0, took) * 1000))
+            lock.unlock()
         }
     }
 

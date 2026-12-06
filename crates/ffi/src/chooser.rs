@@ -382,7 +382,8 @@ struct Filter {
     on: Vec<u32>,
     /// Folders the user closed while this filter is on; clearing the filter brings the folds back as they were.
     closed: HashSet<usize>,
-    /// The paths the keystroke that made this filter looked in (tests: a narrowing one looks only at the last matches).
+    /// The paths the keystroke that made this filter looked in, counted as it looks (tests: a narrowing one looks only
+    /// among the last matches).
     #[cfg(test)]
     searched: usize,
 }
@@ -736,6 +737,8 @@ impl State {
             visible: Vec::new(),
             revision: next_revision(),
         };
+        // (Counted once from the tree as it came; each change of the ticks moves the counts from there.)
+        s.recount();
         s.tick_files(&preselected);
         s.relayout();
         s
@@ -777,9 +780,18 @@ impl State {
         self.apply(&changes);
     }
 
+    /// Changes the ticks (`changes`: each a file whose tick changes). Costs those files and the folders above them, not
+    /// the whole torrent: the items' counts move by these files only (the filter's are counted again while it is on).
     fn apply(&mut self, changes: &[FilePriorityChange]) {
+        for c in changes {
+            let Some(i) = self.file_item.get(c.index as usize).copied().filter(|&i| i != NONE) else { continue };
+            let on = &mut self.item_on[i as usize];
+            *on = if c.priority == FilePriority::Skip { on.saturating_sub(1) } else { *on + 1 };
+        }
         self.tree.apply(changes);
-        self.recount();
+        if self.filter.active() {
+            self.count_matches();
+        }
         self.revision = next_revision();
     }
 
@@ -896,12 +908,23 @@ impl State {
                 self.folded = self.file_nodes.iter().map(|&n| search_fold(self.below_start(n))).collect();
             }
             let narrowing = self.filter.active() && needle.contains(self.filter.needle.as_str());
+            // Each path looked in goes through `holds` (counted in tests: a narrowing keystroke looks only among the
+            // last matches).
             #[cfg(test)]
-            let searched = if narrowing { self.filter.matched.len() } else { self.folded.len() };
+            let mut searched = 0;
+            let folded = &self.folded;
+            #[cfg_attr(not(test), allow(unused_mut))]
+            let mut holds = |k: usize| {
+                #[cfg(test)]
+                {
+                    searched += 1;
+                }
+                folded[k].contains(&needle)
+            };
             let matched: Vec<usize> = if narrowing {
-                self.filter.matched.iter().copied().filter(|&k| self.folded[k].contains(&needle)).collect()
+                self.filter.matched.iter().copied().filter(|&k| holds(k)).collect()
             } else {
-                (0..self.folded.len()).filter(|&k| self.folded[k].contains(&needle)).collect()
+                (0..folded.len()).filter(|&k| holds(k)).collect()
             };
             self.filter = Filter {
                 text: text.into(),
@@ -1594,20 +1617,21 @@ impl Choices {
     /// nothing.
     pub fn change_category(&self, id: String, category: Category) {
         let Some(c) = self.loaded(id.clone()) else { return self.source.set_category(&id, category) };
-        let (before, edited, awaiting, origin) = {
+        // (The ticks are read only when the user changed them: a pass over every file, under the lock.)
+        let (edited, awaiting, origin) = {
             let s = c.lock();
             if s.category == category {
                 return;
             }
-            (s.file_flags(), s.edited, s.awaiting, s.origin.clone())
+            (s.edited.then(|| s.file_flags()), s.awaiting, s.origin.clone())
         };
         self.source.set_category(&id, category);
         let Ok(info) = self.source.load(&id, !awaiting) else { return };
         let mut fresh = State::new(&info, &origin, self.home.as_deref());
         if info.awaiting {
             // Ticks the user never touched get the new plan's default (its free space too); touched ones stay.
-            if edited {
-                fresh.tick_files(&before);
+            if let Some(before) = &edited {
+                fresh.tick_files(before);
                 fresh.edited = true;
             } else {
                 fresh.tick_files(&choice_default_files(&info));

@@ -5,13 +5,17 @@ set -euo pipefail
 APP_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(cd "$APP_DIR/.." && pwd)"
 TARGET=aarch64-apple-darwin
+# Where cargo puts its output: CARGO_TARGET_DIR when set (a worktree building into the main checkout's folder; cargo
+# runs from $REPO below, so a relative one is relative to it), else target/.
+CARGO_OUT="${CARGO_TARGET_DIR:-target}"
+case "$CARGO_OUT" in /*) ;; *) CARGO_OUT="$REPO/$CARGO_OUT" ;; esac
 # SEEDWELL_PROFILE=dev (CI): debug Rust and Swift for the host target, sharing the artifacts `cargo test` and
 # `swift test` already built, so CI compiles everything once. Never for releases or measurements.
 if [ "${SEEDWELL_PROFILE:-release}" = "dev" ]; then
     [ "$(uname -m)" = "arm64" ] || { echo "SEEDWELL_PROFILE=dev needs an Apple silicon host" >&2; exit 1; }
-    CARGO_PROFILE_ARGS=(); RUST_OUT="$REPO/target/debug"; SWIFT_ARGS=(-c debug)   # no --arch: same build as `swift test`
+    CARGO_PROFILE_ARGS=(); RUST_OUT="$CARGO_OUT/debug"; SWIFT_ARGS=(-c debug)   # no --arch: same build as `swift test`
 else
-    CARGO_PROFILE_ARGS=(--release --target "$TARGET"); RUST_OUT="$REPO/target/$TARGET/release"; SWIFT_ARGS=(-c release --arch arm64)
+    CARGO_PROFILE_ARGS=(--release --target "$TARGET"); RUST_OUT="$CARGO_OUT/$TARGET/release"; SWIFT_ARGS=(-c release --arch arm64)
 fi
 BUILD="$APP_DIR/build"
 APP="$BUILD/Seedwell.app"

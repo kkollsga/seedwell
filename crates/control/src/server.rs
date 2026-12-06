@@ -1246,16 +1246,20 @@ async fn dispatch<B: Backend>(ctx: &Arc<Ctx<B>>, conn: &mut Conn, req: Request) 
             let st = ctx.state.clone();
             let id = p.id.clone();
             let saved = blocking(move || {
-                let mut set = st.profiles();
-                let Some(cur) = set.get(&id) else {
-                    return Err(format!("`{id}` is not a favorite tracker (Save as Favorite first)"));
-                };
-                let down = p.down_limit.or(cur.down_limit);
-                let up = p.up_limit.or(cur.up_limit);
-                set.set_limits(&id, down, up).map_err(|e| e.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "))?;
-                st.save_profiles(&set).map_err(|e| e.to_string())?;
+                let set = st.update_profiles(
+                    |set| {
+                        let Some(cur) = set.get(&id) else {
+                            return Err(format!("`{id}` is not a favorite tracker (Save as Favorite first)"));
+                        };
+                        let down = p.down_limit.or(cur.down_limit);
+                        let up = p.up_limit.or(cur.up_limit);
+                        set.set_limits(&id, down, up).map_err(|e| e.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "))?;
+                        Ok(true)
+                    },
+                    |e| e.to_string(),
+                )?;
                 let f = set.get(&id).cloned().unwrap_or_default();
-                Ok((f.down_cap(), f.up_cap()))
+                Ok::<_, String>((f.down_cap(), f.up_cap()))
             })
             .await?
             .map_err(|m| ApiError::params(&m))?;
@@ -1292,9 +1296,11 @@ async fn dispatch<B: Backend>(ctx: &Arc<Ctx<B>>, conn: &mut Conn, req: Request) 
             let allow = p.allow;
             let id3 = id.clone();
             blocking(move || -> Result<(), String> {
-                let mut set = st.profiles();
-                set.set_pex(&id3, allow).map_err(|e| e.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "))?;
-                st.save_profiles(&set).map_err(|e| e.to_string())
+                st.update_profiles(
+                    |set| set.set_pex(&id3, allow).map(|()| true).map_err(|e| e.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ")),
+                    |e| e.to_string(),
+                )
+                .map(|_| ())
             })
             .await?
             .map_err(|m| ApiError::params(&m))?;
@@ -1514,31 +1520,44 @@ async fn dispatch<B: Backend>(ctx: &Arc<Ctx<B>>, conn: &mut Conn, req: Request) 
                 let save_err = |e: seedwell_state::DocError| ApiError::invalid(clip(&e.to_string(), 300));
                 match (file, doc) {
                     (None, None) => {
-                        let cfg = st.config();
-                        let (new, changed) = crate::settings::apply(&cfg, &changes)?;
-                        if !changed.is_empty() {
-                            st.save_config(&new).map_err(save_err)?;
-                        }
+                        let mut changed = Vec::new();
+                        st.update_config(
+                            |cfg| {
+                                let (new, c) = crate::settings::apply(cfg, &changes)?;
+                                changed = c;
+                                *cfg = new;
+                                Ok(!changed.is_empty())
+                            },
+                            save_err,
+                        )?;
                         Ok::<_, ApiError>(changed)
                     }
                     (Some(file), Some(doc)) if changes.is_empty() => {
                         let same = match crate::settings::check_file(&file)? {
                             "rules" => {
-                                let old = st.rules();
-                                let new = crate::settings::set_rules(&old, doc)?;
-                                let same = new == old;
-                                if !same {
-                                    st.save_rules(&new).map_err(save_err)?;
-                                }
+                                let mut same = true;
+                                st.update_rules(
+                                    |old| {
+                                        let new = crate::settings::set_rules(old, doc)?;
+                                        same = new == *old;
+                                        *old = new;
+                                        Ok(!same)
+                                    },
+                                    save_err,
+                                )?;
                                 same
                             }
                             _ => {
-                                let old = st.profiles();
-                                let new = crate::settings::set_trackers(&old, doc)?;
-                                let same = new == old;
-                                if !same {
-                                    st.save_profiles(&new).map_err(save_err)?;
-                                }
+                                let mut same = true;
+                                st.update_profiles(
+                                    |old| {
+                                        let new = crate::settings::set_trackers(old, doc)?;
+                                        same = new == *old;
+                                        *old = new;
+                                        Ok(!same)
+                                    },
+                                    save_err,
+                                )?;
                                 same
                             }
                         };
@@ -1870,23 +1889,27 @@ async fn persist_limits<B: Backend>(ctx: &Arc<Ctx<B>>, p: &SetLimitsParams) {
     let st = ctx.state.clone();
     let p = p.clone();
     let _ = blocking(move || {
-        let mut cfg = st.config();
-        if let Some(v) = p.down_limit {
-            cfg.transfers.download_limit = v;
-        }
-        if let Some(v) = p.up_limit {
-            cfg.transfers.upload_limit = v;
-        }
-        if let Some(v) = p.alt_down_limit {
-            cfg.transfers.alt.download_limit = v;
-        }
-        if let Some(v) = p.alt_up_limit {
-            cfg.transfers.alt.upload_limit = v;
-        }
-        if let Some(v) = p.alt_speed {
-            cfg.transfers.alt.enabled = v;
-        }
-        let _ = st.save_config(&cfg);
+        st.update_config(
+            |cfg| {
+                if let Some(v) = p.down_limit {
+                    cfg.transfers.download_limit = v;
+                }
+                if let Some(v) = p.up_limit {
+                    cfg.transfers.upload_limit = v;
+                }
+                if let Some(v) = p.alt_down_limit {
+                    cfg.transfers.alt.download_limit = v;
+                }
+                if let Some(v) = p.alt_up_limit {
+                    cfg.transfers.alt.upload_limit = v;
+                }
+                if let Some(v) = p.alt_speed {
+                    cfg.transfers.alt.enabled = v;
+                }
+                Ok::<_, ()>(true)
+            },
+            |_| (),
+        )
     })
     .await;
 }

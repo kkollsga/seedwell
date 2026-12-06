@@ -562,7 +562,7 @@ impl FolderCore {
     }
 
     fn scan_with(&mut self, scope: &str, host_write: bool) -> Result<ScanReport, ScanError> {
-        self.scan_reusing(scope, host_write, None, true)
+        self.scan_reusing(scope, host_write, None, true, Vec::new())
     }
 
     /// Scans `scope` for a host's change in a full folder (the Mac's hub: the name before a write, both names before a
@@ -571,7 +571,7 @@ impl FolderCore {
     /// host's write in the middle of a big delete at the place (the Finder writes as it moves things to the Trash)
     /// never lets the first part of that delete out on its own.
     pub fn scan_deferred(&mut self, scope: &str) -> Result<ScanReport, ScanError> {
-        self.scan_reusing(scope, false, None, false)
+        self.scan_reusing(scope, false, None, false, Vec::new())
     }
 
     /// [`Self::scan_with`]; `reuse`: the file id the first new record gets (a host's new item that takes the place of
@@ -579,10 +579,11 @@ impl FolderCore {
     ///
     /// With `settle`, what it finds gone is decided over at once, with whatever earlier scans left
     /// ([`Self::settle_deletes`]): the report counts the deletes recorded in `deleted`, those held for the user in
-    /// `gone`. Without, it waits for the folder's next decision ([`Self::scan_deferred`]).
-    fn scan_reusing(&mut self, scope: &str, host_write: bool, reuse: Option<[u8; 16]>, settle: bool) -> Result<ScanReport, ScanError> {
+    /// `gone`. Without, it waits for the folder's next decision ([`Self::scan_deferred`]). `pre`: files read off the
+    /// folder's lock already ([`ScanJob::with_hashed`]).
+    fn scan_reusing(&mut self, scope: &str, host_write: bool, reuse: Option<[u8; 16]>, settle: bool, pre: Vec<crate::scan::Hashed>) -> Result<ScanReport, ScanError> {
         self.refresh_ignore()?;
-        let mut job = self.with_scanner_reusing(host_write, reuse, |s, store| s.scan_job(store, scope))?;
+        let mut job = self.with_scanner_reusing(host_write, reuse, |s, store| s.scan_prepared(store, ScanJob::with_hashed(scope, pre)))?;
         self.gone.extend(job.take_gone());
         self.arrived.extend(job.take_arrived());
         self.scanned.push(scope.to_string());
@@ -2214,6 +2215,12 @@ impl FolderCore {
     /// The host wrote `path` in the cache (a new file or directory, or new content): it becomes this device's
     /// version, as a scan of it would make. The driver puts the content in place first (written aside and renamed).
     pub fn host_written(&mut self, path: &str) -> Result<(), HostError> {
+        self.host_written_hashed(path, None)
+    }
+
+    /// [`Self::host_written`] of a file read off the folder's lock already (`pre`, [`crate::scan::Hashed::renamed`]): a
+    /// big file's content is recorded from what was read, not read again with the core held.
+    pub fn host_written_hashed(&mut self, path: &str, pre: Option<crate::scan::Hashed>) -> Result<(), HostError> {
         self.host_check(path)?;
         let kind = self.fs.lstat(path)?.map(|m| m.kind);
         let reuse = match kind {
@@ -2223,7 +2230,7 @@ impl FolderCore {
         // A full folder's (the Mac's hub) waits for the folder's loop to decide over anything found gone, as
         // [`Self::scan_deferred`]; an on-demand folder's cache has no watcher whose pass would, so it decides now.
         let settle = self.cfg.on_demand;
-        let scanned = self.scan_reusing(path, true, reuse, settle);
+        let scanned = self.scan_reusing(path, true, reuse, settle, pre.into_iter().collect());
         // The name is taken now (stored above): a delete there no longer waits to be announced. Not before: an
         // announcement made between would find the delete as the record there, and send it.
         self.replacing.forget(path);
@@ -2483,7 +2490,12 @@ impl FolderCore {
     /// there holds the content now at `copy`, so the host lets go of it (it is stale, SPEC §7G.11) and shows the
     /// version at `path`.
     pub fn host_written_copy(&mut self, copy: &str, path: &str) -> Result<(), HostError> {
-        self.host_written(copy)?;
+        self.host_written_copy_hashed(copy, path, None)
+    }
+
+    /// [`Self::host_written_copy`] of a file read off the folder's lock already ([`Self::host_written_hashed`]).
+    pub fn host_written_copy_hashed(&mut self, copy: &str, path: &str, pre: Option<crate::scan::Hashed>) -> Result<(), HostError> {
+        self.host_written_hashed(copy, pre)?;
         let Some(r) = self.store.local(copy)?.filter(|r| ondemand::live(r) && r.file.info.conflict_of.is_none()) else { return Ok(()) };
         let signer = self.signer.as_ref().ok_or(HostError::ReadOnly)?;
         let info = FileInfo { conflict_of: Some(path.to_string()), ..r.file.info.clone() };

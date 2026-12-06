@@ -155,6 +155,117 @@ fn read_starting() {
     STARTED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 }
 
+/// Where a read without an oplock is told ([`on_read_without_oplock`]).
+type UnlockedSink = Box<dyn Fn(String) + Send + Sync>;
+static UNLOCKED_SINK: Mutex<Option<UnlockedSink>> = Mutex::new(None);
+static UNLOCKED_RATE: Mutex<UnlockedRate> = Mutex::new(UnlockedRate { last: None, left_out: 0 });
+
+/// At most one line this often; the reads in between are counted in the next.
+const UNLOCKED_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// `note` is given a line each time an [`open_yielding`] read had no oplock at all (Windows: the system granted none, as
+/// on a disk without oplocks, or one could not be kept): the one case where the core's read stands in a writer's way, as
+/// any reader's does, so a program that saves the file sharing less than reading needs (PowerShell's `Set-Content`) is
+/// refused while it reads. The app sends it to the developer log, so a refused save (a CI failure) can be traced to
+/// the read. At most one line every 10 s; the next one counts the reads left out. Called from the reading thread:
+/// `note` must not block. `None`: no lines.
+pub fn on_read_without_oplock(note: Option<UnlockedSink>) {
+    *UNLOCKED_SINK.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = note;
+}
+
+/// The rate limit of [`on_read_without_oplock`]'s lines.
+struct UnlockedRate {
+    last: Option<std::time::Instant>,
+    left_out: u64,
+}
+
+impl UnlockedRate {
+    /// At `now`, whether a line may be given (none was less than [`UNLOCKED_EVERY`] ago), and if so how many reads
+    /// were left out since the last.
+    fn allow(&mut self, now: std::time::Instant) -> Option<u64> {
+        if self.last.is_some_and(|t| now.saturating_duration_since(t) < UNLOCKED_EVERY) {
+            self.left_out += 1;
+            return None;
+        }
+        self.last = Some(now);
+        Some(std::mem::take(&mut self.left_out))
+    }
+}
+
+/// A read of `path` had no oplock (`why`): told to [`on_read_without_oplock`]'s `note`, rate-limited.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn say_unlocked(path: &Path, why: &str) {
+    say_unlocked_at(std::time::Instant::now(), path, why);
+}
+
+fn say_unlocked_at(now: std::time::Instant, path: &Path, why: &str) {
+    if UNLOCKED_SINK.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_none() {
+        return;
+    }
+    let Some(more) = UNLOCKED_RATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).allow(now) else { return };
+    let more = if more > 0 { format!(" ({more} more such reads since the last line)") } else { String::new() };
+    let line = format!(
+        "read {} without an oplock ({why}): a program that opened it sharing less than reading needs while it was read \
+         was refused{more}",
+        file_kind(path)
+    );
+    if let Some(note) = UNLOCKED_SINK.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref() {
+        note(line);
+    }
+}
+
+/// What a read read, for the developer log: the kind of file and of volume, never its name or its folders (they hold
+/// the user's name and the names of the files they sync): "a .docx file on a network drive (NTFS)".
+fn file_kind(path: &Path) -> String {
+    let ext = path.extension().and_then(|e| e.to_str()).filter(|e| e.len() <= 8 && e.chars().all(|c| c.is_ascii_alphanumeric()));
+    let file = ext.map_or_else(|| "a file".to_string(), |e| format!("a .{} file", e.to_ascii_lowercase()));
+    format!("{file} on {}", volume_kind(path))
+}
+
+#[cfg(not(windows))]
+fn volume_kind(_path: &Path) -> String {
+    "a disk".to_string()
+}
+
+/// `path`'s volume: what kind of drive (`GetDriveTypeW`) and its file system (`GetVolumeInformationW`), the two things
+/// that decide whether it grants oplocks.
+#[cfg(windows)]
+fn volume_kind(path: &Path) -> String {
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetVolumeInformationW, GetVolumePathNameW};
+    let p: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut root = vec![0u16; 1024];
+    // SAFETY: `p` is NUL-terminated; `root` has room for the length given.
+    if unsafe { GetVolumePathNameW(p.as_ptr(), root.as_mut_ptr(), root.len() as u32) } == 0 {
+        return "a disk".to_string();
+    }
+    // SAFETY: `root` is the NUL-terminated root path the call above wrote.
+    let kind = match unsafe { GetDriveTypeW(root.as_ptr()) } {
+        2 => "a removable drive",
+        3 => "a fixed disk",
+        4 => "a network drive",
+        5 => "an optical drive",
+        6 => "a RAM disk",
+        _ => "a disk",
+    };
+    let mut fs = [0u16; 64];
+    // SAFETY: `root` is NUL-terminated; only the file system's name is asked for, into `fs` of the length given.
+    let named = unsafe {
+        GetVolumeInformationW(
+            root.as_ptr(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            fs.as_mut_ptr(),
+            fs.len() as u32,
+        )
+    } != 0;
+    let name = String::from_utf16_lossy(&fs[..fs.iter().position(|&c| c == 0).unwrap_or(fs.len())]);
+    if named && !name.is_empty() { format!("{kind} ({name})") } else { kind.to_string() }
+}
+
 /// **Tests:** giving-way reads started so far, in this process (Windows).
 #[cfg(all(test, windows))]
 pub(super) fn test_started() -> u64 {
@@ -364,13 +475,21 @@ mod win {
                 )
             };
             // SAFETY: plain call, right after the one it asks about.
-            let pending = ok == 0 && unsafe { GetLastError() } == ERROR_IO_PENDING;
+            let err = if ok == 0 { unsafe { GetLastError() } } else { 0 };
+            let pending = ok == 0 && err == ERROR_IO_PENDING;
             *lock(&shared.file) = Some(file);
             let mut y = Yielding { shared: ManuallyDrop::new(shared), wait: std::ptr::null_mut() };
             // Granted: the request stays pending until the oplock breaks. Anything else (refused, a file system without
-            // oplocks, done at once): no oplock, and the file reads as `File::open`'s would.
+            // oplocks, done at once): no oplock, and the file reads as `File::open`'s would. Said in the developer log:
+            // the one way this read stands in a writer's way.
             if !pending {
                 super::note_unlocked();
+                let why = if ok == 0 {
+                    format!("the system granted none: {}", io::Error::from_raw_os_error(err as i32))
+                } else {
+                    "the request ended at once, granting none".to_string()
+                };
+                super::say_unlocked(path, &why);
                 return Ok(y);
             }
             let context: *const Shared = &**y.shared;
@@ -382,8 +501,10 @@ mod win {
             };
             if registered == 0 {
                 // No one would close the handle when the oplock breaks: let the oplock go, and read without one.
+                let e = io::Error::last_os_error();
                 y.cancel(h);
                 super::note_unlocked();
+                super::say_unlocked(path, &format!("no wait for its break could be registered: {e}"));
                 return Ok(y);
             }
             y.wait = wait;
@@ -473,5 +594,38 @@ mod win {
                 unsafe { ManuallyDrop::drop(&mut self.shared) };
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    /// A read with no oplock stands in a writer's way (a save sharing less than reading needs is refused while it reads),
+    /// so a refused save on CI must be traceable to it. The failures: nothing is said (the path was a test counter only),
+    /// a file read again and again floods the log with a line each time, the reads left out are lost from the count, or
+    /// the line names the file's folders (a user profile's: the user's name) or the file.
+    #[test]
+    fn a_read_without_an_oplock_is_told_once_in_a_while_with_the_rest_counted() {
+        let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let l = lines.clone();
+        on_read_without_oplock(Some(Box::new(move |s| l.lock().unwrap().push(s))));
+        let t = Instant::now();
+        let path = Path::new("C:/Users/kristian/Seedwell/Private notes/plan.txt");
+        say_unlocked_at(t, path, "the system granted none: not supported");
+        say_unlocked_at(t + Duration::from_secs(1), path, "the system granted none");
+        say_unlocked_at(t + Duration::from_secs(9), path, "the system granted none");
+        say_unlocked_at(t + Duration::from_secs(11), path, "the system granted none");
+        on_read_without_oplock(None);
+        say_unlocked_at(t + Duration::from_secs(60), path, "the system granted none");
+        let lines = lines.lock().unwrap();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].contains("a .txt file on ") && lines[0].contains("without an oplock (the system granted none: not supported)"), "{lines:?}");
+        // Neither the user's name nor the synced file's or folder's.
+        assert!(lines.iter().all(|l| !l.contains("kristian") && !l.contains("Private") && !l.contains("plan")), "{lines:?}");
+        assert!(lines[0].contains("refused") && !lines[0].contains("more"), "{lines:?}");
+        assert!(lines[1].contains("(2 more such reads since the last line)"), "{lines:?}");
     }
 }

@@ -31,6 +31,12 @@ sealed class LibraryPane
     string signature = "";
     string sidebarKey = "";
     LibraryList? list;
+
+    /// <summary>QA: the list's rows whose content is drawn, of all its rows (none: no list shown).</summary>
+    internal (int Drawn, int Rows)? ListDrawn => list?.DrawnRows;
+
+    /// <summary>QA: a row of the list as it is drawn (see <see cref="LibraryList.QaRow"/>).</summary>
+    internal string QaListRow(string match) => list?.QaRow(match) ?? "no list";
     FolderSyncPage? syncPage;
     ChatPage? chatPage;
     // Get Info: the card shown, the row it is for, and the border it lies in.
@@ -1101,8 +1107,13 @@ sealed class LibraryPane
 
     // ------------------------------------------------------------------------------------------- page
 
+    // The page drawn last: Settings opens at its first tab when it is gone to, not when the sidebar changes under it.
+    LibraryPage? pageShown;
+
     UIElement Page(LibraryViewModel m)
     {
+        var before = pageShown;
+        pageShown = m.Page;
         // A conversation's page reads (and marks read) only while it is shown.
         if (m.Page != LibraryPage.Conversation)
         {
@@ -1119,8 +1130,10 @@ sealed class LibraryPane
         }
         if (m.Page == LibraryPage.Settings)
         {
+            // (The model's signature also changes with the sidebar's items, a torrent's flag among them: the page is
+            // drawn again then, on the tab the user is on.)
             if (SettingsPageShown is null) SettingsPageShown = new SettingsPage(app);
-            else SettingsPageShown.Opened();
+            else if (before != LibraryPage.Settings) SettingsPageShown.Opened();
             return SettingsPageShown.Root;
         }
         if (m.Page == LibraryPage.FolderSync)

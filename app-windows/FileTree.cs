@@ -216,9 +216,8 @@ sealed class FileTree
     FrameworkElement Icon(FileRow f, bool skipped)
     {
         var scale = app.LibraryWindowIfCreated?.Content?.XamlRoot?.RasterizationScale ?? 1;
-        FrameworkElement icon = FileIcons.For(f.IsFolder ? "" : f.Ext, scale) is ImageSource source
-            ? new Image { Source = source, Width = 16, Height = 16 }
-            : new FontIcon { Glyph = f.IsFolder ? "" : "", FontSize = 14 };
+        var folder = f.IsFolder;
+        var icon = FileIcons.Element(folder ? "" : f.Ext, scale, 16, () => new FontIcon { Glyph = folder ? "" : "", FontSize = 14 });
         icon.Opacity = skipped ? 0.5 : 1;
         icon.VerticalAlignment = VerticalAlignment.Center;
         return icon;
@@ -324,7 +323,7 @@ sealed class FileTree
     {
         if (store.Lists.File(torrent, node) is not TorrentFile file) return;
         if (library.MenuRows(torrent).FirstOrDefault(r => r.Id == torrent) is not TransferRow row) return;
-        Player.Play(app, row, file.Index, playerId);
+        _ = Player.Play(app, row, file.Index, playerId);
     }
 
     /// <summary>What a file menu's entry does (the core's table).</summary>

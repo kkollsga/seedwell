@@ -813,6 +813,7 @@ impl Backend for EngineBackend {
             ("mse_fallbacks", d.mse_fallbacks),
             ("verify_peak", d.verify_peak),
             ("boot_waiting", d.boot_waiting),
+            ("retries_run", d.retries_run),
             ("wakeups", d.wakeups),
         ]
         .into_iter()

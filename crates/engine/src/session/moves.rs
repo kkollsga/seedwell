@@ -535,6 +535,9 @@ impl Session {
             live,
             complete: self.table.get(&plan.id).is_some_and(|e| e.cold.complete()),
             journal: journal_path(&self.moves_dir(), &plan.id),
+            // The newest record, not the stored one: a download paused a moment ago has its last record still
+            // waiting to be written (`persist_debounce`), and its pieces verified since must be checked on the copy.
+            resume: self.newest_resume(&plan.id),
         };
         let sh = self.sh.clone();
         let id = plan.id;
@@ -831,11 +834,13 @@ struct ExecCtx {
     live: Option<crate::chan::Sender<TorrentMsg>>,
     complete: bool,
     journal: PathBuf,
+    /// The torrent's newest resume record when the move began ([`Session::newest_resume`]).
+    resume: Option<crate::persist::ResumeRecord>,
 }
 
-/// The verified-piece set a partial torrent's copy checks (`None`: the torrent is complete).
-fn have_of(sh: &Shared, id: &TorrentId, pieces: u32) -> Option<PieceSet> {
-    let rec = sh.store.load_resume(id).ok().flatten();
+/// The verified-piece set a partial torrent's copy checks (`None`: the torrent is complete), from its newest resume
+/// record `rec`.
+fn have_of(rec: Option<crate::persist::ResumeRecord>, pieces: u32) -> Option<PieceSet> {
     let mut set = PieceSet::new(pieces);
     if let Some(r) = rec {
         if r.complete {
@@ -860,7 +865,7 @@ impl Drop for WriteHold {
 }
 
 async fn exec(c: ExecCtx) -> ExecEnd {
-    let ExecCtx { sh, plan, progress, cancel, live, complete, journal } = c;
+    let ExecCtx { sh, plan, progress, cancel, live, complete, journal, resume } = c;
     let id = plan.id;
     let cfg = sh.cfg();
     let relocating = plan.dst.iter().any(Option::is_some);
@@ -913,7 +918,8 @@ async fn exec(c: ExecCtx) -> ExecEnd {
         }
         let pieces = plan.layout_old.piece_count();
         let (sh2, id2) = (sh.clone(), id);
-        let loaded = tokio::task::spawn_blocking(move || (piece_hashes(&sh2, &id2), have_of(&sh2, &id2, pieces))).await;
+        let rec = resume.clone();
+        let loaded = tokio::task::spawn_blocking(move || (piece_hashes(&sh2, &id2), have_of(rec, pieces))).await;
         let (hashes, have) = match loaded {
             Ok((Ok(h), have)) => (h, if complete { None } else { have }),
             Ok((Err(e), _)) => return ExecEnd::Failed(e),

@@ -119,6 +119,11 @@ impl ErrorCode {
     }
 }
 
+/// The message of the `unsupported` answer the chat and `sync.*` methods give while the folder sync service is not
+/// running: in the moments after the app starts (its control socket is up before the service), and while it stops.
+/// It passes; a client that waits for Seedwell (a `watch`) waits through it.
+pub const SYNC_NOT_RUNNING: &str = "folder sync is not running";
+
 /// An error answer.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ApiError {

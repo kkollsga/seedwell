@@ -413,6 +413,14 @@ impl RealBackend {
             .map_err(|e| failed(format!("The engine could not start: {e}")))?;
         let engine = host.handle();
         let store = host.store().clone();
+        // A read of a user's file that had no oplock (Windows) stood in a writer's way: said in the developer log.
+        let log = engine.devlog();
+        seedwell_platform::fs::on_read_without_oplock(Some(Box::new(move |note| {
+            if log.enabled() {
+                let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+                log.log(&seedwell_devlog::Entry { ts_ms: now, kind: seedwell_devlog::Kind::Decision, event: "read-without-oplock", note: Some(note), ..Default::default() });
+            }
+        })));
         let settings = SettingsStore::new(&o.dir);
         let cfg = settings.config();
 
@@ -1186,6 +1194,11 @@ impl Backend for RealBackend {
     }
 
     #[cfg(test)]
+    fn test_hold_engine(&self, held: Arc<std::sync::atomic::AtomicBool>, reached: Arc<std::sync::atomic::AtomicBool>) {
+        self.engine.test_hold(held, reached);
+    }
+
+    #[cfg(test)]
     fn test_free_space(&self, free: Option<u64>) {
         self.engine.update_config(move |c| c.smart_add.free_space_override = free);
     }
@@ -1522,10 +1535,7 @@ impl Backend for RealBackend {
     fn set_limits(&self, down: Option<u64>, up: Option<u64>) {
         // Written to config.toml so the limit survives a restart; the engine applies it at once.
         self.engine.set_limits(down, up);
-        let mut c = self.settings.config();
-        c.transfers.download_limit = down.unwrap_or(0);
-        c.transfers.upload_limit = up.unwrap_or(0);
-        let _ = DocStoreSave::save_config(&self.dir, &c);
+        let _ = self.settings.save_limits(down.unwrap_or(0), up.unwrap_or(0));
     }
 
     fn set_alt_speed(&self, on: bool) {
@@ -1889,14 +1899,6 @@ impl Backend for RealBackend {
 
     fn tracker_log_dropped(&self) -> u64 {
         self.engine.devlog().dropped()
-    }
-}
-
-struct DocStoreSave;
-
-impl DocStoreSave {
-    fn save_config(dir: &Path, c: &seedwell_state::Config) -> Result<(), seedwell_state::DocError> {
-        seedwell_state::DocStore::<seedwell_state::Config>::new(dir).save(c)
     }
 }
 

@@ -12,6 +12,9 @@ Each check below is a failure Windows CI found in 0.1.15 or 0.1.16. A test must 
   code of the crate gives as it is: the code made it, and a path it joins has `\\` on Windows. Build the expectation
   with Path::join (or compare Paths, which ignore the separator). Also a link whose path has no drive
   (`?path=/Users/…`): it is not absolute on Windows.
+- `config-path` (0.1.26): a settings folder set to a path with no drive (`download_dir = "/Volumes/x"`,
+  `WatchFolder { path: "/tmp/w" }`) in a test that then saves or checks the settings. The config wants absolute
+  folders, so Windows refuses the save before the test begins. Use a temp folder, or a `C:` in front on Windows.
 - `unix-only-helper`: a test helper that only `#[cfg(unix)]` (or `not(windows)`) code uses, without that cfg itself:
   dead code on Windows, which fails clippy's `-D warnings` there.
 - `home-env` (0.1.18; code that is not a test, the mock included): `$HOME` read directly. GitHub's Windows runner and a
@@ -281,6 +284,17 @@ def check(f, ctx):
         for word, fix in (("This Mac", 'concat!("This ", computer!())'), ("in Finder", "file_manager!()"), ("to Trash", "trash!()")):
             if word in s and expected:
                 report(a, "this-mac", f'"{s}": Windows says it otherwise: use {fix}')
+        if re.fullmatch(r"/(?:%s)(?:/[^/\s\"]+)*" % ROOTS, s):
+            # Set as a folder of the settings (`download_dir = "/Volumes/x"`, `path: "/tmp/w"`), which the config
+            # checks as absolute: Windows refuses it (no drive), so the save fails there before the test begins.
+            # Only where the test then saves or checks the settings (`.save(`, `.update(`, `validate(`, a
+            # `save_settings…`): a folder only read back as text is the `unix-path` check's.
+            before = f.code[f.code.rfind("\n", 0, a) + 1 : a]
+            start = f.bare.rfind("fn ", 0, a)
+            body = f.bare[start : block_end(f.bare, start)] if start >= 0 else ""
+            checked = re.search(r"\b(save|update|validate|save_settings\w*|update_\w+)\s*\(", body)
+            if checked and re.search(r"\b(\w*_dir|path)\s*[:=]\s*(Some\(\s*)?$", before):
+                report(a, "config-path", f'"{s}": a settings folder without a drive is not absolute on Windows (if cfg!(windows) {{ "C:/…" }} or a temp folder)')
         if re.search(r"[?&]\w+=/(%s)/" % ROOTS, s):
             report(a, "unix-path", f'"{s}": a path without a drive is not absolute on Windows')
         elif expected:

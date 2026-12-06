@@ -62,15 +62,17 @@ sealed class FilesStore
 
     internal bool IsSelected(string torrent, uint node) => Selection is { } s && s.TorrentId == torrent && s.Nodes.Contains(node);
 
-    internal void Toggle(string id)
+    /// <remarks>Done once the files read are drawn (QA).</remarks>
+    internal Task Toggle(string id)
     {
-        if (Lists.Toggle(id)) Load(id);
+        var read = Lists.Toggle(id) ? Load(id) : Task.CompletedTask;
         Redraw(id);
+        return read;
     }
 
     internal void Expand(string id)
     {
-        if (Lists.Expand(id)) Load(id);
+        if (Lists.Expand(id)) _ = Load(id);
         Redraw(id);
     }
 
@@ -90,7 +92,7 @@ sealed class FilesStore
     /// <summary>The window shows again: lists that were open are read again.</summary>
     internal void Resume()
     {
-        foreach (var id in Lists.Resume()) Load(id);
+        foreach (var id in Lists.Resume()) _ = Load(id);
         Redraw(null);
     }
 
@@ -104,20 +106,22 @@ sealed class FilesStore
     /// <summary>From the window's refresh: the lists the core says are due are read again.</summary>
     internal void Tick()
     {
-        foreach (var id in Lists.Due(App.Now())) Read(id);
+        foreach (var id in Lists.Due(App.Now())) _ = Read(id);
     }
 
     // ------------------------------------------------------------------------------------------------ reading
 
     /// <summary>Reads the files and builds the tree off the UI thread (thousands of files take a moment to sort).</summary>
-    internal void Load(string id)
+    /// <remarks>Done once they are drawn.</remarks>
+    internal async Task Load(string id)
     {
-        _ = Task.Run(async () =>
+        await Task.Run(async () =>
         {
             TorrentFile[]? files = null;
             try { files = await app.Core.Files(id); } catch (Exception e) { AppLog.Write($"files of {Short(id)} not read: {e.Message}"); }
             Lists.Loaded(id, files, App.Now());
-        }).ContinueWith(_ => app.Dispatch(() => Redraw(id)));
+        });
+        Redraw(id);
     }
 
     /// <summary>The tray's version of <see cref="Load"/>: the list is in place when this returns (the flyout is about to show it).</summary>
@@ -127,14 +131,15 @@ sealed class FilesStore
         Redraw(id);
     }
 
-    void Read(string id)
+    async Task Read(string id)
     {
-        _ = Task.Run(async () =>
+        var changed = await Task.Run(async () =>
         {
             TorrentFile[]? files = null;
             try { files = await app.Core.Files(id); } catch (Exception e) { AppLog.Write($"files of {Short(id)} not read: {e.Message}"); }
             return Lists.Read(id, files, App.Now());
-        }).ContinueWith(t => { if (t.IsCompletedSuccessfully && t.Result) app.Dispatch(() => Redraw(id)); });
+        });
+        if (changed) Redraw(id);
     }
 
     // ---------------------------------------------------------------------------------------------- selection
@@ -213,7 +218,7 @@ sealed class FilesStore
         {
             t = Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread().CreateTimer();
             t.IsRepeating = false;
-            t.Tick += (_, _) => Flush(id);
+            t.Tick += (_, _) => _ = Flush(id);
             flushTimers[id] = t;
         }
         t.Stop();
@@ -222,24 +227,24 @@ sealed class FilesStore
     }
 
     /// <summary>Sends the edits now (the engine call starts at once, off the UI thread).</summary>
-    internal void Flush(string id)
+    /// <remarks>Done once the list is read again and drawn (QA).</remarks>
+    internal async Task Flush(string id)
     {
         if (flushTimers.Remove(id, out var t)) t.Stop();
         if (Lists.TakeEdits(id) is not FileEdits edits) return;
         // Files were ticked: a finished torrent may become a download again (SPEC 8.3); it is not announced as new.
         if (edits.Ticked) app.Arrivals.UserReselected(id, (ulong)App.Now());
-        _ = Task.Run(() => app.Core.SetFilePriorities(id, edits.Changes)).ContinueWith(task => app.Dispatch(() =>
+        var sent = true;
+        try { await Task.Run(() => app.Core.SetFilePriorities(id, edits.Changes)); }
+        catch (Exception e) { sent = false; AppLog.Write($"file priorities of {Short(id)} not set: {CoreCalls.Message(e)}"); }
+        var next = Lists.Sent(id, sent);
+        Edited?.Invoke();
+        switch (next)
         {
-            if (!task.IsCompletedSuccessfully) AppLog.Write($"file priorities of {Short(id)} not set: {task.Exception?.InnerException?.Message}");
-            var next = Lists.Sent(id, task.IsCompletedSuccessfully);
-            Edited?.Invoke();
-            switch (next)
-            {
-                case FileListRead.Reload: Load(id); break;
-                case FileListRead.Read: Read(id); break;
-                default: Redraw(id); break;
-            }
-        }));
+            case FileListRead.Reload: await Load(id); break;
+            case FileListRead.Read: await Read(id); break;
+            default: Redraw(id); break;
+        }
     }
 
     // ---------------------------------------------------------------------------------------------- drawing

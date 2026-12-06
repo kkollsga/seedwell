@@ -208,9 +208,23 @@ pub fn is_ours(name: &str) -> bool {
     name == STATE_DIR || (name.starts_with(".seedwell.") && name.ends_with(".tmp"))
 }
 
+/// Is `name` a host's write being read in beside its place by this process (sync-net's `od_write`, where the folder it
+/// goes in is another volume than the state folder: `.seedwell.writing-<pid>-<n>.tmp`)? It is renamed into place once
+/// read, with the folder's core free meanwhile: a scan keeps it. One of another process is what a run that stopped left.
+pub fn is_host_write_of_this_process(name: &str) -> bool {
+    name.strip_prefix(".seedwell.writing-")
+        .and_then(|rest| rest.split_once('-'))
+        .is_some_and(|(pid, _)| pid == std::process::id().to_string())
+        && name.ends_with(".tmp")
+}
+
 /// Is the temp file `name` in `dir` the one a pull would resume (a path it would be the temp of still
-/// needs something)? A wanted temp is kept for that; any other is left over.
+/// needs something), or a host's write this process is reading in ([`is_host_write_of_this_process`])? A wanted temp
+/// is kept for that; any other is left over.
 fn temp_is_wanted(store: &dyn IndexStore, dir: &str, name: &str) -> io::Result<bool> {
+    if is_host_write_of_this_process(name) {
+        return Ok(true);
+    }
     let tmp = join(dir, name);
     let wanted = |p: &str, n: &NeedRecord| n.need != Need::Nothing && (crate::pull::temp_path(p) == tmp || crate::pull::stream_temp_path(p) == tmp);
     // The usual name: `.seedwell.<name>.tmp` next to the path, or a stream's `.seedwell.<name>.stream.tmp` (written
@@ -394,6 +408,12 @@ impl ScanJob {
         }
     }
 
+    /// A scan of `scope` that records the files of `hashed` (read off the folder's lock already: a host's write, read
+    /// while it was aside) from what was read, each as long as it is the file that was read ([`Hashed::renamed`]).
+    pub fn with_hashed(scope: &str, hashed: Vec<Hashed>) -> Self {
+        ScanJob { hashed, ..ScanJob::new(scope) }
+    }
+
     /// A scan of `scope` whose steps end after about `budget`, with files of `hash_apart_from` bytes and more left to
     /// be hashed apart.
     pub fn stepped(scope: &str, budget: Duration, hash_apart_from: u64) -> Self {
@@ -465,6 +485,14 @@ pub struct Hashed {
 }
 
 impl HashTask {
+    /// A file written aside at `rel` (as it is now: `meta`) to be read off the folder's lock and recorded at its own
+    /// name once it is there ([`Hashed::renamed`]). `memo`: the tier of the record at that name, so the chunks are cut
+    /// as a scan there would cut them.
+    pub fn written(rel: &str, meta: &Meta, memo: Option<TierMemo>) -> HashTask {
+        let (tier, chosen_at) = chunk::choose_tier(meta.size, memo.map(|t| (Tier { avg: t.avg }, t.chosen_at)));
+        HashTask { rel: rel.to_string(), stamp: stamp_of(meta), size: meta.size, tier, chosen_at }
+    }
+
     /// The file's size.
     pub fn size(&self) -> u64 {
         self.size
@@ -482,6 +510,17 @@ impl HashTask {
     }
 }
 
+impl Hashed {
+    /// The file read, renamed to `rel` (where it is now: `meta`). A rename keeps its size, time and file id and moves
+    /// its change time: what was read is its content there when those three are what they were. `None` when they are
+    /// not (it changed after it was read), or when it could not be read whole: the scan reads it there as any scan does.
+    pub fn renamed(self, rel: &str, meta: &Meta) -> Option<Hashed> {
+        let was = self.stamp;
+        (matches!(self.chunks, Ok(Some(_))) && was.size == meta.size && was.mtime_ns == meta.mtime_ns && was.inode == meta.inode)
+            .then(|| Hashed { rel: rel.to_string(), stamp: stamp_of(meta), ..self })
+    }
+}
+
 impl Scanner<'_> {
     /// Scans `scope` (a wire path, `""` = the whole folder) into `store`.
     pub fn scan(&self, store: &mut dyn IndexStore, scope: &str) -> Result<ScanReport, ScanError> {
@@ -490,7 +529,11 @@ impl Scanner<'_> {
 
     /// [`Self::scan`], handing back the finished job (with what it found gone: [`ScanJob::take_gone`]).
     pub fn scan_job(&self, store: &mut dyn IndexStore, scope: &str) -> Result<ScanJob, ScanError> {
-        let mut job = ScanJob::new(scope);
+        self.scan_prepared(store, ScanJob::new(scope))
+    }
+
+    /// [`Self::scan_job`] of a job made already ([`ScanJob::with_hashed`]).
+    pub fn scan_prepared(&self, store: &mut dyn IndexStore, mut job: ScanJob) -> Result<ScanJob, ScanError> {
         while !self.step(store, &mut job)? {
             let tasks = job.take_to_hash();
             job.hashed(tasks.iter().map(|t| t.run(self.fs)).collect());
