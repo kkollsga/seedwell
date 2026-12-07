@@ -169,6 +169,36 @@ import Observation
         changed(id)
     }
 
+    func askClearSkipped(_ id: String) {
+        lists.askClearSkipped(torrent: id)
+        changed(id)
+    }
+
+    func cancelClearSkipped(_ id: String) {
+        lists.cancelClearSkipped(torrent: id)
+        changed(id)
+    }
+
+    /// Flushes any pending priority edits for `id`, then deletes all disabled files from disk.
+    func confirmClearSkipped(_ id: String) {
+        flushTimers[id]?.invalidate()
+        flushTimers[id] = nil
+        lists.cancelClearSkipped(torrent: id)
+        changed(id)
+        guard let core else { return }
+        let pendingEdits = lists.takeEdits(torrent: id)
+        if let pendingEdits, pendingEdits.ticked { onTicked(id) }
+        Task { [weak self] in
+            if let pendingEdits {
+                let ok = (try? await core.setFilePriorities(id: id, changes: pendingEdits.changes)) != nil
+                _ = self?.lists.sent(torrent: id, ok: ok)
+            }
+            _ = try? await core.clearSkippedFiles(id: id)
+            self?.onEdited()
+            self?.load(id)
+        }
+    }
+
     /// The check of a row (and of the selection it is in).
     func toggleCheck(_ id: String, _ node: UInt32) {
         if lists.toggleCheck(torrent: id, node: node) { edited(id) }

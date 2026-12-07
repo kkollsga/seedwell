@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 /// Rows that scroll under the toolbar must never show through the title and buttons. The list runs
@@ -102,7 +103,8 @@ struct RowList<Header: View>: View {
     }
 
     private func key(_ k: LibraryKey, _ modifiers: KeyModifiers = KeyModifiers(shift: false, command: false, option: false, control: false)) -> KeyPress.Result {
-        model.key(k, modifiers, scope: .list) ? .handled : .ignored
+        if NSApp.keyWindow?.firstResponder is NSText { return .ignored }
+        return model.key(k, modifiers, scope: .list) ? .handled : .ignored
     }
 
     private func rowView(_ row: ListRow) -> TransferRowView {

@@ -301,10 +301,14 @@ pub(crate) fn hidden_edge(p: &Path) -> PathBuf {
     }
 }
 
+/// True when `p` lives inside the hidden edge-piece folder (`.seedwell-partial` or legacy `.dispatch-partial`).
+pub(crate) fn is_hidden_edge(p: &Path) -> bool {
+    p.parent().and_then(Path::file_name).is_some_and(is_edge_dir)
+}
+
 /// The clean destination of a file whose destination may be in [`EDGE_DIR`].
 pub(crate) fn proper_edge(p: &Path) -> PathBuf {
-    let in_edge = p.parent().and_then(Path::file_name).is_some_and(is_edge_dir);
-    match (in_edge, p.parent().and_then(Path::parent), p.file_name()) {
+    match (is_hidden_edge(p), p.parent().and_then(Path::parent), p.file_name()) {
         (true, Some(grand), Some(name)) => grand.join(name),
         _ => p.to_path_buf(),
     }

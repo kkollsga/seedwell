@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 @testable import SeedwellApp
 
@@ -43,5 +44,45 @@ import Testing
         let quiet = heldActions(hasSourceFile: false, active: false, canStart: false, startHelp: "Start")
         #expect(quiet.cancel.keys.isEmpty && quiet.keepFile == nil && quiet.start?.enabled == false)
         #expect(a.pause == nil, "a row has no Pause: leaving it alone is the same")
+    }
+
+    /// Failure: clicking Clear Disabled -> Delete right after unchecking a downloaded file ran before the
+    /// 250 ms priority debounce flushed, leaving the file un-skipped in the engine and undeleted on disk.
+    @Test func confirmClearSkippedFlushesPendingPriorityEditsBeforeClearing() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("seedwell-clear-test-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let core = try Core(options: CoreOptions(configDir: dir.path, mock: true, allowLoopbackTrackers: false, forbiddenRoot: nil))
+        let rows = core.snapshot().downloading + core.snapshot().recent
+        guard let torrent = rows.first(where: { $0.doneBytes > 0 && $0.fileCount > 1 }) else {
+            Issue.record("expected a multi-file mock torrent with downloaded bytes")
+            return
+        }
+        let store = FilesStore(place: .window)
+        store.core = core
+        store.expand(torrent.id)
+        for _ in 0..<50 {
+            if store.views[torrent.id]?.header != nil { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        guard let firstFile = store.views[torrent.id]?.rows.first(where: { !$0.file.isFolder && $0.file.fill > 0 }) else {
+            Issue.record("expected a downloaded file row")
+            return
+        }
+
+        // Disable the downloaded file and immediately confirm clear (before the 250 ms debounce fires).
+        store.toggleCheck(torrent.id, firstFile.file.id)
+        #expect(store.views[torrent.id]?.header?.clearSkipped?.title == "Clear Disabled")
+        store.askClearSkipped(torrent.id)
+        #expect(store.views[torrent.id]?.header?.clearSkippedConfirm?.confirmTitle == "Delete")
+
+        store.confirmClearSkipped(torrent.id)
+        for _ in 0..<100 {
+            if store.views[torrent.id]?.header?.clearSkipped == nil { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(store.views[torrent.id]?.header?.clearSkipped == nil, "cleared disabled file should no longer offer Clear Disabled")
+        #expect(store.views[torrent.id]?.header?.clearSkippedConfirm == nil)
     }
 }

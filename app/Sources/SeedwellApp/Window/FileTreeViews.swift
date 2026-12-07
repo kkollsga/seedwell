@@ -105,18 +105,25 @@ struct FilesHeader: View {
             Text(header.summary)
                 .font(Theme.caption).monospacedDigit().foregroundStyle(Color.secondary)
                 .lineLimit(1)
+                .layoutPriority(-1)
                 .help(header.summaryHelp)
             Spacer(minLength: 8)
+            if let clear = header.clearSkipped {
+                clearSkippedControl(clear: clear, confirm: header.clearSkippedConfirm)
+            }
             if let filter = header.filter { filterField(filter) }
             if let showSkipped = header.showSkipped {
                 Button(showSkipped.title) { store.toggleShowSkipped(id) }
                     .disabled(!showSkipped.enabled)
+                    .fixedSize()
                     .help(showSkipped.help)
             }
-            if let showAll = header.showAll { ShowAllButton(button: showAll) }
+            if let showAll = header.showAll { ShowAllButton(button: showAll).fixedSize() }
             Button(header.selectAll.title) { store.selectAll(id, true) }.disabled(!header.selectAll.enabled)
+                .fixedSize()
                 .help(header.selectAll.help)
             Button(header.selectNone.title) { store.selectAll(id, false) }.disabled(!header.selectNone.enabled)
+                .fixedSize()
                 .help(header.selectNone.help)
         }
         .buttonStyle(.plain)
@@ -126,12 +133,55 @@ struct FilesHeader: View {
         .padding(.top, 0).padding(.bottom, 3)
     }
 
+    private func clearSkippedControl(clear: FileListButton, confirm: ClearSkippedConfirm?) -> some View {
+        ZStack(alignment: .trailing) {
+            if let confirm {
+                HStack(spacing: 7) {
+                    Text(confirm.message)
+                        .font(Theme.caption).monospacedDigit()
+                        .foregroundStyle(Color.primary)
+                        .lineLimit(1)
+                    Button(confirm.cancelTitle) {
+                        withAnimation(.snappy(duration: 0.2)) { store.cancelClearSkipped(id) }
+                    }
+                    .foregroundStyle(Color.secondary)
+                    Button(confirm.confirmTitle) {
+                        withAnimation(.snappy(duration: 0.2)) { store.confirmClearSkipped(id) }
+                    }
+                    .fontWeight(.medium)
+                    .foregroundStyle(Color.red)
+                    .help(confirm.confirmHelp)
+                }
+                .fixedSize()
+                .padding(.horizontal, 8).padding(.vertical, 1.5)
+                .background(
+                    RoundedRectangle(cornerRadius: 5)
+                        .fill(Color.red.opacity(0.08))
+                        .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Color.red.opacity(0.22), lineWidth: 0.5))
+                )
+                .transition(.move(edge: .trailing).combined(with: .opacity))
+            } else {
+                Button(clear.title) {
+                    withAnimation(.snappy(duration: 0.2)) { store.askClearSkipped(id) }
+                }
+                .disabled(!clear.enabled)
+                .fixedSize()
+                .foregroundStyle(Color.accentColor)
+                .help(clear.help)
+                .transition(.opacity)
+            }
+        }
+        .clipped()
+        .animation(.snappy(duration: 0.2), value: confirm != nil)
+    }
+
     private func filterField(_ filter: FileFilterField) -> some View {
         HStack(spacing: 4) {
             Image(systemName: "magnifyingglass").font(.system(size: Theme.Icon.small)).foregroundStyle(Color.secondary)
             TextField(filter.placeholder, text: Binding(get: { filter.text }, set: { store.setFilter(id, $0) }))
                 .textFieldStyle(.plain).font(Theme.caption).foregroundStyle(Color.primary)
                 .frame(width: 110)
+                .onExitCommand { if !filter.text.isEmpty { store.setFilter(id, "") } }
             if !filter.text.isEmpty {
                 Button { store.setFilter(id, "") } label: { Image(systemName: "xmark.circle.fill").font(.system(size: Theme.Icon.small)).foregroundStyle(Color.secondary) }
                     .help(filter.clearHelp)

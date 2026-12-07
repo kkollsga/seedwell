@@ -533,3 +533,86 @@ async fn a_restart_while_the_stops_record_is_written_starts_from_it() {
     wait_done(&a, &t.id, 60).await;
     t.verify(a.dir.path(), &[]);
 }
+
+/// Clearing disabled files removes both non-edge and edge skipped files from their visible paths
+/// (pruning empty folders), preserves only the tiny shared boundary piece bytes in `.seedwell-partial`
+/// so adjacent wanted files stay seedable with zero errors, reports `done == 0` for cleared files
+/// without leaking `.seedwell-partial` into `FileInfo.path`, and lets a cleared edge file be re-enabled later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn clear_skipped_files_removes_disabled_files_and_keeps_wanted_seedable() {
+    let t = make_torrent(&TorrentSpec {
+        name: "clear-skipped-pack",
+        piece_len: 16_384,
+        files: &[
+            ("keep.bin", 20_000),
+            ("edge-skip.bin", 50_000),
+            ("sub/non-edge-skip.bin", 60_000),
+        ],
+        private: false,
+        announce: None,
+        seed: 919,
+    });
+    let seeder = seeded(&t, |_| {}).await;
+    let a = node(|_| {}).await;
+    a.h.add_torrent_file(t.bytes.clone(), AddOptions { peers: vec![seeder.addr()], ..Default::default() })
+        .await
+        .unwrap();
+    wait_done(&a, &t.id, 30).await;
+    t.verify(a.dir.path(), &[]);
+
+    // Disable both the edge file (shares piece 1 with keep.bin) and the non-edge file.
+    a.h.set_file_priorities(t.id, vec![FilePriority::Normal, FilePriority::Skip, FilePriority::Skip])
+        .await
+        .unwrap();
+    let before = a.h.torrent_detail(t.id).await.unwrap();
+    assert!(before.files[1].done > 0, "edge skipped file still occupies disk before clearing");
+    assert!(before.files[2].done > 0, "non-edge skipped file still occupies disk before clearing");
+
+    let cleared = a.h.clear_skipped_files(t.id).await.unwrap();
+    assert_eq!(cleared, 2, "both skipped files should be cleared");
+    assert!(t.file_path(a.dir.path(), 0).exists(), "wanted file must stay on disk");
+    assert!(!t.file_path(a.dir.path(), 1).exists(), "edge skipped file must leave its visible path");
+    assert!(!t.file_path(a.dir.path(), 2).exists(), "non-edge skipped file must be deleted");
+    assert!(!t.file_path(a.dir.path(), 2).parent().unwrap().exists(), "empty parent folder must be pruned");
+
+    let after = a.h.torrent_detail(t.id).await.unwrap();
+    assert_eq!(after.files[0].done, 20_000, "wanted file stays 100% done");
+    assert_eq!(after.files[1].done, 0, "cleared edge file reports 0 done");
+    assert_eq!(after.files[2].done, 0, "cleared non-edge file reports 0 done");
+    assert!(
+        !after.files[1].path.contains(".seedwell-partial"),
+        "hidden edge folder must not leak into UI file path: {}",
+        after.files[1].path
+    );
+    assert_eq!(a.h.clear_skipped_files(t.id).await.unwrap(), 0, "second clear is a no-op");
+
+    // A leecher asking only for keep.bin can download it cleanly from `a` (shared boundary piece 1 works).
+    let leecher = node(|_| {}).await;
+    leecher
+        .h
+        .add_torrent_file(
+            t.bytes.clone(),
+            AddOptions {
+                peers: vec![a.addr()],
+                file_priorities: vec![FilePriority::Normal, FilePriority::Skip, FilePriority::Skip],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    wait_done(&leecher, &t.id, 30).await;
+    assert_eq!(std::fs::read(t.file_path(leecher.dir.path(), 0)).unwrap(), t.files[0].1);
+    assert_ne!(a.state(&t.id).await, Some(TorrentState::MissingData));
+
+    // Re-enabling the cleared edge file restores it cleanly to its visible path.
+    a.h.set_file_priorities(t.id, vec![FilePriority::Normal, FilePriority::Normal, FilePriority::Skip])
+        .await
+        .unwrap();
+    a.h.add_peers(t.id, vec![seeder.addr()]);
+    wait_for("edge file restored", 30, || async {
+        let d = a.h.torrent_detail(t.id).await.ok()?;
+        (d.files[1].done == 50_000 && t.file_path(a.dir.path(), 1).exists()).then_some(())
+    })
+    .await;
+    assert_eq!(std::fs::read(t.file_path(a.dir.path(), 1)).unwrap(), t.files[1].1);
+}

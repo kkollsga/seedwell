@@ -128,9 +128,9 @@ sealed class LibraryPane
                 app.RunAppCommand(command);
                 e.Handled = true;
             }
-            else if (Key(e.Key) is LibraryKey key)
+            else if (Key(e.Key) is LibraryKey key && PressKey(key, mods))
             {
-                e.Handled = PressKey(key, mods);
+                e.Handled = true;
             }
         }), true);
         // Drag and drop onto the window: .torrent files and links go to the core like opened ones (it says why it

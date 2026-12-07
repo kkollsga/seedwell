@@ -13,6 +13,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use seedwell_control::display;
 use seedwell_platform::file_manager;
 
 use crate::files::{priority_label, FileCheck, FileRefresh, FileRow, Tree};
@@ -96,8 +97,20 @@ pub struct FileFilterField {
     pub clear_label: String,
 }
 
+/// Minimal inline confirmation sliding out to the left of the Clear Disabled button.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct ClearSkippedConfirm {
+    /// Short question, e.g. "Delete 2 files (1.8 GB)?" or "Delete 1 file (450 MB)?".
+    pub message: String,
+    /// Primary destructive button ("Delete").
+    pub confirm_title: String,
+    pub confirm_help: String,
+    /// Dismiss button ("Cancel").
+    pub cancel_title: String,
+}
+
 /// The line above the rows: "12 of 13 files · 14.2 GB of 15.1 GB selected", the filter, Show All Files / Selected Only
-/// (for subselected torrents), Show All, Select All and Select None.
+/// (for subselected torrents), Clear Disabled (when skipped files have data on disk), Show All, Select All and Select None.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct FileListHeader {
     pub summary: String,
@@ -107,6 +120,13 @@ pub struct FileListHeader {
     /// `None` when every file is selected or none is.
     #[uniffi(default = None)]
     pub show_skipped: Option<FileListButton>,
+    /// "Clear Disabled": shown when at least one skipped file has data on disk (`FileLists::ask_clear_skipped`).
+    #[uniffi(default = None)]
+    pub clear_skipped: Option<FileListButton>,
+    /// Minimal confirmation sliding out to the left after clicking Clear Disabled (`FileLists::cancel_clear_skipped`,
+    /// or `Core::clear_skipped_files` once confirmed).
+    #[uniffi(default = None)]
+    pub clear_skipped_confirm: Option<ClearSkippedConfirm>,
     /// "Show All" / "Show Less" (`FileLists::view`'s `show_all` is the host's remembered choice); `None` while the
     /// list fits.
     pub show_all: Option<FileListButton>,
@@ -250,6 +270,8 @@ struct List {
     filter: String,
     /// User asked to see skipped files too on a subselected torrent (default `false`: selected files only).
     show_skipped: bool,
+    /// Minimal inline confirmation for deleting disabled files on disk is slid out.
+    confirm_clear_skipped: bool,
     /// Edits made here and not sent yet, by file index.
     pending: BTreeMap<u32, FilePriority>,
     /// Sends the engine has not answered.
@@ -331,6 +353,18 @@ impl Lists {
         match &self.sel {
             Some(s) if s.torrent == torrent && s.nodes.contains(&node) => s.nodes.iter().map(|&n| n as usize).collect(),
             _ => vec![node as usize],
+        }
+    }
+
+    /// Resolves `raw` target nodes against an active file filter so toggling or changing a parent folder
+    /// while filtered only impacts its visible matching files.
+    fn visible_targets(&self, place: FileListPlace, torrent: &str, raw: &[usize]) -> Vec<usize> {
+        let Some(l) = self.lists.get(torrent) else { return raw.to_vec() };
+        let Some(t) = l.tree.as_ref() else { return raw.to_vec() };
+        if crate::files::SearchQuery::parse(&l.filter).is_active() {
+            t.matching_file_nodes(raw, &l.filter, l.selected_only(place))
+        } else {
+            raw.to_vec()
         }
     }
 
@@ -418,6 +452,9 @@ impl FileLists {
             if !l.is_subselected() {
                 l.show_skipped = true;
             }
+            if l.tree.as_ref().is_none_or(|t| t.clearable_skipped().0 == 0) {
+                l.confirm_clear_skipped = false;
+            }
             true
         });
         if changed {
@@ -484,6 +521,9 @@ impl FileLists {
     /// Closes `torrent`'s list; its file rows give up the selection.
     pub fn collapse(&self, torrent: String) {
         let mut s = self.lock();
+        if let Some(l) = s.list(&torrent) {
+            l.confirm_clear_skipped = false;
+        }
         s.expanded.retain(|e| *e != torrent);
         s.clear_selection_of(&torrent);
         s.drop_closed(&torrent);
@@ -557,6 +597,9 @@ impl FileLists {
         // Folders open as they start the first time, and again when the list changed shape.
         if l.tree.as_ref().is_none_or(|old| old.nodes.len() != t.nodes.len()) {
             l.reset_view(&t, menu);
+        }
+        if t.clearable_skipped().0 == 0 {
+            l.confirm_clear_skipped = false;
         }
         l.tree = Some(t);
         l.last_read_ms = Some(now_ms);
@@ -715,7 +758,8 @@ impl FileLists {
             let sel = s.sel.as_ref().filter(|x| !x.nodes.is_empty())?;
             (sel.torrent.clone(), sel.nodes.iter().map(|&n| n as usize).collect::<Vec<_>>())
         };
-        self.edit(&torrent, |_, t| t.toggle_changes(&nodes)).then_some(torrent)
+        let place = self.place;
+        self.edit(&torrent, |s, t| t.toggle_changes(&s.visible_targets(place, &torrent, &nodes))).then_some(torrent)
     }
 
     /// → on the selected row: opens a folder.
@@ -760,14 +804,42 @@ impl FileLists {
     // MARK: Edits
 
     /// The check of a row (of the selection, when the row is in it): what is unchecked gets checked, else skipped.
+    /// When a filter is active, toggling a folder only affects its visible matching files.
     /// `true` when something changed (the host draws again and sends after `flush_ms`).
     pub fn toggle_check(&self, torrent: String, node: u32) -> bool {
-        self.edit(&torrent, |s, t| t.toggle_changes(&s.targets(&torrent, node)))
+        let place = self.place;
+        self.edit(&torrent, |s, t| {
+            let targets = s.targets(&torrent, node);
+            t.toggle_changes(&s.visible_targets(place, &torrent, &targets))
+        })
     }
 
     /// The priority pop-up and the menu's Priority: the wanted files below change (all of them when none is).
+    /// When a filter is active, changing a folder only affects its visible matching files.
     pub fn set_priority(&self, torrent: String, node: u32, priority: FilePriority) -> bool {
-        self.edit(&torrent, |s, t| t.priority_changes(&s.targets(&torrent, node), priority))
+        let place = self.place;
+        self.edit(&torrent, |s, t| {
+            let targets = s.targets(&torrent, node);
+            t.priority_changes(&s.visible_targets(place, &torrent, &targets), priority)
+        })
+    }
+
+    /// Opens the minimal inline confirmation for clearing disabled files from disk.
+    pub fn ask_clear_skipped(&self, torrent: String) {
+        let mut s = self.lock();
+        if let Some(l) = s.list(&torrent)
+            && l.tree.as_ref().is_some_and(|t| t.clearable_skipped().0 > 0)
+        {
+            l.confirm_clear_skipped = true;
+        }
+    }
+
+    /// Dismisses the inline confirmation for clearing disabled files.
+    pub fn cancel_clear_skipped(&self, torrent: String) {
+        let mut s = self.lock();
+        if let Some(l) = s.list(&torrent) {
+            l.confirm_clear_skipped = false;
+        }
     }
 
     /// Select All (`on`) / Select None: what the filter shows, everything without one.
@@ -867,6 +939,24 @@ impl FileLists {
         let filter_text = !l.filter.is_empty();
         let filtering = crate::files::SearchQuery::parse(&l.filter).is_active();
         let subselected = totals.wanted_count > 0 && totals.wanted_count < totals.file_count;
+        let (clearable_count, clearable_bytes) = t.clearable_skipped();
+        let clear_skipped = (clearable_count > 0).then(|| {
+            let noun = if clearable_count == 1 { "file" } else { "files" };
+            FileListButton {
+                title: "Clear Disabled".into(),
+                help: format!("Delete {clearable_count} disabled {noun} from disk ({})", display::bytes(clearable_bytes)),
+                enabled: true,
+            }
+        });
+        let clear_skipped_confirm = (clearable_count > 0 && l.confirm_clear_skipped).then(|| {
+            let noun = if clearable_count == 1 { "file" } else { "files" };
+            ClearSkippedConfirm {
+                message: format!("Delete {clearable_count} {noun} ({})?", display::bytes(clearable_bytes)),
+                confirm_title: "Delete".into(),
+                confirm_help: format!("Permanently delete {clearable_count} disabled {noun} from disk"),
+                cancel_title: "Cancel".into(),
+            }
+        });
         let overflows = rows.len() as u32 > WINDOW_ROWS;
         v.header = Some(FileListHeader {
             summary: totals.summary.clone(),
@@ -893,6 +983,8 @@ impl FileLists {
                     }
                 }
             }),
+            clear_skipped,
+            clear_skipped_confirm,
             show_all: (overflows || show_all).then(|| file_list_show_all(show_all)),
             select_all: FileListButton {
                 title: "Select All".into(),

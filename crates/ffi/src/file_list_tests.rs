@@ -488,3 +488,177 @@ fn subselection_edits_prune_hidden_selection_and_avoid_snap_hide() {
     assert!(l.select_all("t".into(), false));
     assert_eq!(l.view("t".into(), false).unwrap().header.unwrap().wanted_count, 0);
 }
+
+/// Failure: clicking, pressing Space on, or changing priority on a parent folder while a file filter is active
+/// toggled or altered hidden non-matching files under that folder, or showed the unfiltered folder check state.
+#[test]
+fn filtered_parent_folder_toggle_only_impacts_visible_matching_files() {
+    let files = vec![
+        file(0, "James Bond/Dr No (1962).mkv", 1_000, 1_000, Normal),
+        file(1, "James Bond/Tomorrow Never Dies (1997).mkv", 1_000, 1_000, Normal),
+        file(2, "James Bond/Goldfinger (1964).mkv", 1_000, 1_000, Normal),
+    ];
+    let l = FileLists::new(FileListPlace::Window);
+    l.expand("t".into());
+    l.loaded("t".into(), Some(files), 0);
+
+    // Filter to "dr no": only Dr No is visible under James Bond.
+    l.set_filter("t".into(), "dr no".into());
+    assert_eq!(names(&l), ["James Bond", "Dr No (1962).mkv"]);
+    let folder = node(&l, "James Bond");
+
+    // Clicking parent folder disables ONLY Dr No; the other two films stay active.
+    assert!(l.toggle_check("t".into(), folder));
+    let v = l.view("t".into(), false).unwrap();
+    let folder_row = v.rows.iter().find(|r| r.file.id == folder).unwrap();
+    assert_eq!(folder_row.file.check, FileCheck::Off, "filtered folder check reflects only visible files");
+    assert_eq!(v.header.unwrap().wanted_count, 2, "only Dr No was disabled; the other 2 remain active");
+
+    // Pressing Space on the selected parent folder re-enables ONLY Dr No.
+    l.click("t".into(), folder, false, false);
+    assert_eq!(l.space().as_deref(), Some("t"));
+    let v = l.view("t".into(), false).unwrap();
+    assert_eq!(v.rows.iter().find(|r| r.file.id == folder).unwrap().file.check, FileCheck::On);
+    assert_eq!(v.header.unwrap().wanted_count, 3);
+
+    // Priority change on the parent folder while filtered only changes visible files.
+    assert!(l.set_priority("t".into(), folder, High));
+    l.set_filter("t".into(), String::new());
+    let v = l.view("t".into(), false).unwrap();
+    assert_eq!(v.rows.iter().find(|r| r.file.name.contains("Dr No")).unwrap().file.priority, Some(High));
+    assert_eq!(v.rows.iter().find(|r| r.file.name.contains("Goldfinger")).unwrap().file.priority, Some(Normal));
+}
+
+/// Failure: filter syntax ignored quotes around multi-word terms, did not treat `+` as OR, broke on unclosed
+/// quotes while typing, or let Chooser's `narrows()` skip OR candidates.
+#[test]
+fn filter_supports_quoted_phrases_plus_or_and_minus_exclude() {
+    let files = vec![
+        file(0, "James Bond/Dr No (1962).mkv", 1_000, 0, Normal),
+        file(1, "James Bond/Tomorrow Never Dies (1997).mkv", 1_000, 0, Normal),
+        file(2, "James Bond/Goldfinger (1964).mkv", 1_000, 0, Normal),
+    ];
+    let l = FileLists::new(FileListPlace::Window);
+    l.expand("t".into());
+    l.loaded("t".into(), Some(files), 0);
+
+    // dr no +"tomorrow never dies" matches BOTH films and excludes Goldfinger.
+    l.set_filter("t".into(), "dr no +\"tomorrow never dies\"".into());
+    assert_eq!(names(&l), ["James Bond", "Dr No (1962).mkv", "Tomorrow Never Dies (1997).mkv"]);
+
+    // Unclosed quote while typing still matches live.
+    l.set_filter("t".into(), "dr no +\"tomorrow never".into());
+    assert_eq!(names(&l), ["James Bond", "Dr No (1962).mkv", "Tomorrow Never Dies (1997).mkv"]);
+
+    // Quoted exclude -"dr no" excludes only Dr No while keeping spaces in the phrase.
+    l.set_filter("t".into(), "james -\"dr no\"".into());
+    assert_eq!(names(&l), ["James Bond", "Goldfinger (1964).mkv", "Tomorrow Never Dies (1997).mkv"]);
+
+    // Bare `+` or `+"` while typing does not clear existing matches.
+    l.set_filter("t".into(), "dr no +\"".into());
+    assert_eq!(names(&l), ["James Bond", "Dr No (1962).mkv"]);
+
+    // SearchQuery::narrows disables narrowing when `+` OR is present so Chooser never misses OR branches.
+    let q1 = crate::files::SearchQuery::parse("dr no");
+    let q2 = crate::files::SearchQuery::parse("dr no +\"tomorrow never dies\"");
+    assert!(!q2.narrows(&q1), "adding an OR term widens matches and must not narrow");
+}
+
+/// Failure: Clear Disabled button showed when no disabled files had bytes on disk, stayed hidden when disabled
+/// files were downloaded/partial, or left the slide-out confirmation open after cancel/re-enable/clear.
+#[test]
+fn clear_disabled_button_and_minimal_confirmation_lifecycle() {
+    let files = vec![
+        file(0, "Pack/a.mkv", 1_000_000, 1_000_000, Normal),
+        file(1, "Pack/b.mkv", 2_000_000, 500_000, Normal),
+        file(2, "Pack/c.mkv", 1_000_000, 0, Skip),
+    ];
+    let l = FileLists::new(FileListPlace::Window);
+    l.expand("t".into());
+    l.loaded("t".into(), Some(files.clone()), 0);
+
+    // c.mkv is skipped with 0 bytes on disk: no Clear Disabled button.
+    let h = l.view("t".into(), false).unwrap().header.unwrap();
+    assert!(h.clear_skipped.is_none());
+    assert!(h.clear_skipped_confirm.is_none());
+
+    // Disable partially downloaded b.mkv: Clear Disabled button appears immediately.
+    let b = node(&l, "b.mkv");
+    assert!(l.toggle_check("t".into(), b));
+    let h = l.view("t".into(), false).unwrap().header.unwrap();
+    let btn = h.clear_skipped.expect("Clear Disabled appears for partial disabled file");
+    assert_eq!(btn.title, "Clear Disabled");
+    assert!(h.clear_skipped_confirm.is_none());
+
+    // Clicking Clear Disabled opens minimal inline confirmation; Cancel closes it.
+    l.ask_clear_skipped("t".into());
+    let confirm = l.view("t".into(), false).unwrap().header.unwrap().clear_skipped_confirm.expect("confirmation opens");
+    assert_eq!(confirm.confirm_title, "Delete");
+    assert_eq!(confirm.cancel_title, "Cancel");
+    assert!(confirm.message.contains("1 file"), "{}", confirm.message);
+    l.cancel_clear_skipped("t".into());
+    assert!(l.view("t".into(), false).unwrap().header.unwrap().clear_skipped_confirm.is_none());
+
+    // Re-open confirmation, then reload with b.mkv cleared (done == 0): both button and confirmation disappear.
+    l.ask_clear_skipped("t".into());
+    let mut cleared = files;
+    cleared[1].priority = Skip;
+    cleared[1].done = 0;
+    l.loaded("t".into(), Some(cleared), 100);
+    let h = l.view("t".into(), false).unwrap().header.unwrap();
+    assert!(h.clear_skipped.is_none());
+    assert!(h.clear_skipped_confirm.is_none());
+}
+
+/// Failure: `<`/`>` numeric filters did not match progress percent (`<5%`, `>50%`, `>10%<20%`), file size
+/// (`>5mb`, `<500kb`, `>1.5gb`, `>5mb<50mb`), combinations with text/`+` OR, or flashed empty while typing.
+#[test]
+fn filter_supports_percent_and_size_numeric_ranges() {
+    let files = vec![
+        file(0, "Pack/tiny.nfo", 50_000, 0, Normal),                 // 50 KB, 0%
+        file(1, "Pack/dr_no_sample.mkv", 2_000_000, 300_000, Normal), // 2 MB, 15%
+        file(2, "Pack/dr_no.mkv", 10_000_000, 6_000_000, Normal),     // 10 MB, 60%
+        file(3, "Pack/tomorrow_never_dies.mkv", 2_000_000_000, 2_000_000_000, Normal), // 2 GB, 100%
+    ];
+    let l = FileLists::new(FileListPlace::Window);
+    l.expand("t".into());
+    l.loaded("t".into(), Some(files), 0);
+
+    // <5%: only tiny.nfo (0%).
+    l.set_filter("t".into(), "<5%".into());
+    assert_eq!(names(&l), ["Pack", "tiny.nfo"]);
+
+    // >50%: dr_no.mkv (60%) and tomorrow_never_dies.mkv (100%).
+    l.set_filter("t".into(), ">50%".into());
+    assert_eq!(names(&l), ["Pack", "dr_no.mkv", "tomorrow_never_dies.mkv"]);
+
+    // >10%<20%: only dr_no_sample.mkv (15%).
+    l.set_filter("t".into(), ">10%<20%".into());
+    assert_eq!(names(&l), ["Pack", "dr_no_sample.mkv"]);
+
+    // >5mb: dr_no.mkv (10 MB) and tomorrow_never_dies.mkv (2 GB).
+    l.set_filter("t".into(), ">5mb".into());
+    assert_eq!(names(&l), ["Pack", "dr_no.mkv", "tomorrow_never_dies.mkv"]);
+
+    // <500kb: only tiny.nfo (50 KB).
+    l.set_filter("t".into(), "<500kb".into());
+    assert_eq!(names(&l), ["Pack", "tiny.nfo"]);
+
+    // >1.5GB (case-insensitive): only tomorrow_never_dies.mkv (2 GB).
+    l.set_filter("t".into(), ">1.5GB".into());
+    assert_eq!(names(&l), ["Pack", "tomorrow_never_dies.mkv"]);
+
+    // >1mb<50mb: dr_no_sample.mkv (2 MB) and dr_no.mkv (10 MB).
+    l.set_filter("t".into(), ">1mb<50mb".into());
+    assert_eq!(names(&l), ["Pack", "dr_no.mkv", "dr_no_sample.mkv"]);
+
+    // Combined with text + OR: `dr no +"tomorrow" >5mb` filters out the 2 MB sample too.
+    l.set_filter("t".into(), "dr +\"tomorrow\" >5mb".into());
+    assert_eq!(names(&l), ["Pack", "dr_no.mkv", "tomorrow_never_dies.mkv"]);
+
+    // Live typing: incomplete numeric prefixes (`>5m`, `>10%<2`) do not flash empty results.
+    l.set_filter("t".into(), ">5m".into());
+    assert_eq!(names(&l).len(), 5, "incomplete >5m is ignored until unit completes");
+    l.set_filter("t".into(), ">10%<2".into());
+    assert_eq!(names(&l), ["Pack", "dr_no.mkv", "dr_no_sample.mkv", "tomorrow_never_dies.mkv"]);
+}

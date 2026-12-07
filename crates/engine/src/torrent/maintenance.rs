@@ -824,12 +824,16 @@ impl Torrent {
             for i in 0..m.layout.file_count() {
                 let len = m.layout.file_len(i);
                 let range = m.layout.pieces_of_file(i);
-                let done = if complete || len == 0 {
+                let path_ref = m.layout.file_path(i);
+                let hidden_edge = matches!(path_ref, seedwell_storage::PathRef::Absolute(p) if crate::organize::is_hidden_edge(std::path::Path::new(p)));
+                let skipped = m.file_prio.get(i).copied().unwrap_or(2) == 0;
+                let done = if skipped && hidden_edge {
+                    0
+                } else if complete || len == 0 {
                     len
                 } else if let Some(h) = have {
                     let total = range.len().max(1) as u64;
                     // A skipped file does not count pieces it only shares with a wanted neighbour.
-                    let skipped = m.file_prio.get(i).copied().unwrap_or(2) == 0;
                     let pk = m.picker.as_ref();
                     let got = range
                         .clone()
@@ -839,10 +843,20 @@ impl Torrent {
                 } else {
                     0
                 };
-                let path = match m.layout.file_path(i) {
-                    seedwell_storage::PathRef::Relative(p) | seedwell_storage::PathRef::Absolute(p) => {
-                        p.to_string_lossy().into_owned()
+                let path = match path_ref {
+                    seedwell_storage::PathRef::Relative(p) => p.to_string_lossy().into_owned(),
+                    seedwell_storage::PathRef::Absolute(p) if hidden_edge => {
+                        let proper = crate::organize::proper_edge(std::path::Path::new(p));
+                        match proper.strip_prefix(&self.save_path) {
+                            Ok(rel) => rel
+                                .components()
+                                .map(|c| c.as_os_str().to_string_lossy())
+                                .collect::<Vec<_>>()
+                                .join("/"),
+                            Err(_) => proper.to_string_lossy().into_owned(),
+                        }
                     }
+                    seedwell_storage::PathRef::Absolute(p) => p.to_string_lossy().into_owned(),
                 };
                 files.push(FileInfo {
                     path,

@@ -522,7 +522,7 @@ $checks.render = {
     if ($p.ExitCode -ne 0) { Fail "the $theme render ended with $($p.ExitCode): $(Get-Content "$dir\error-$theme.txt" -TotalCount 1) || $((Get-Content "$dir\logs\app.log" -ErrorAction SilentlyContinue | Where-Object { $_ -like '*ui stall*' -or $_ -like '*ui stutter*' }) -join ' || ')" }
   }
   $pictures = @(Get-ChildItem $dir -Filter *.png | ForEach-Object FullName)
-  foreach ($must in 'library-files-dark', 'library-files-light', 'menu-files-dark', 'library-chat-notes-dark', 'library-chat-notes-light', 'library-chat-hover-light', 'library-chat-reply-dark', 'chat-images-light', 'chat-gallery-dark', 'menu-dark', 'menu-sync-hover-dark', 'menu-sync-hover-light', 'menu-sync-confirm-light', 'row-menu-dark', 'remove-light', 'library-downloads-dark', 'library-info-light', 'library-removal-dark', 'library-foldersync-light', 'library-settings-dark', 'channel-menu-light', 'tray-menu-dark', 'new-channel-light', 'new-channel-join-dark', 'dialog-new-topic-dark', 'dialog-leave-light', 'dialog-agents-dark', 'library-foldersync-dark', 'foldersync-remove-light', 'add-folder-dark', 'add-folder-shared-light', 'edit-folder-dark', 'share-light', 'library-chat-dark', 'library-direct-light', 'chat-menu-dark', 'chat-files-light', 'prompt-add-request-dark', 'prompt-location-move-light', 'prompt-backlog-dark', 'settings-general-dark', 'settings-transfers-light', 'settings-folders-dark', 'settings-network-light', 'settings-agents-dark', 'settings-advanced-light', 'file-icons-dark', 'tray-both-32') {
+  foreach ($must in 'library-files-dark', 'library-files-light', 'library-files-clear-button-dark', 'library-files-clear-button-light', 'library-files-clear-confirm-dark', 'library-files-clear-confirm-light', 'menu-files-dark', 'library-chat-notes-dark', 'library-chat-notes-light', 'library-chat-hover-light', 'library-chat-reply-dark', 'chat-images-light', 'chat-gallery-dark', 'menu-dark', 'menu-sync-hover-dark', 'menu-sync-hover-light', 'menu-sync-confirm-light', 'row-menu-dark', 'remove-light', 'library-downloads-dark', 'library-info-light', 'library-removal-dark', 'library-foldersync-light', 'library-settings-dark', 'channel-menu-light', 'tray-menu-dark', 'new-channel-light', 'new-channel-join-dark', 'dialog-new-topic-dark', 'dialog-leave-light', 'dialog-agents-dark', 'library-foldersync-dark', 'foldersync-remove-light', 'add-folder-dark', 'add-folder-shared-light', 'edit-folder-dark', 'share-light', 'library-chat-dark', 'library-direct-light', 'chat-menu-dark', 'chat-files-light', 'prompt-add-request-dark', 'prompt-location-move-light', 'prompt-backlog-dark', 'settings-general-dark', 'settings-transfers-light', 'settings-folders-dark', 'settings-network-light', 'settings-agents-dark', 'settings-advanced-light', 'file-icons-dark', 'tray-both-32') {
     if (-not (Test-Path "$dir\$must.png")) { Fail "missing $must.png" }
   }
   $pictures
@@ -3531,7 +3531,26 @@ $checks.files = {
     Qa $dir @('shot', 'files-filter') | Out-Null
     Copy-Item "$dir\state\qa\files-filter.png" "$Out\files-filter.png"
     $pictures += "$Out\files-filter.png"
-    # No text: the filter cleared.
+    # Space while the filter TextBox is focused must NOT trigger Get Info or row Space actions.
+    $focused = Qa $dir @('files', 'filter-focus', 'QA-Files')
+    if ($focused -notmatch 'focused;') { Fail "could not focus filter field: $focused" }
+    $spaceInFilter = Qa $dir @('key', 'space', 'list')
+    if ($spaceInFilter -notmatch 'handled False') { Fail "Space inside filter TextBox was stolen by Library key handler: $spaceInFilter" }
+    # Escape in a non-empty filter TextBox clears it.
+    $esc = Qa $dir @('files', 'filter-escape', 'QA-Files')
+    if ($esc -notmatch 'cleared;' -or $esc -notmatch 'filter ""') { Fail "Escape did not clear non-empty filter field: $esc" }
+    # Extended filter syntax (+ OR, - exclude) and scoped folder toggle while filtered.
+    $orFilter = Qa $dir @('files', 'filter', 'QA-Files', '+"file-04" +"file-06"')
+    if ($orFilter -notmatch 'file-04\.txt' -or $orFilter -notmatch 'file-06\.txt' -or $orFilter -match 'file-07\.txt') { Fail "extended OR filter failed: $orFilter" }
+    $scoped = Qa $dir @('files', 'filter', 'QA-Files', 'part-1')
+    if ($scoped -notmatch 'part-1\.txt:On' -or $scoped -match 'part-2\.txt') { Fail "filter for part-1 did not isolate part-1: $scoped" }
+    Qa $dir @('files', 'check', 'QA-Files', 'sub') | Out-Null
+    Qa $dir @('files', 'filter', 'QA-Files', 'part') | Out-Null
+    $afterScoped = WaitFor { $s = Qa $dir @('files'); if ($s -match 'part-1\.txt:Off' -and $s -match 'pending False') { $s } } 5000 'scoped folder toggle to flush'
+    if ($afterScoped -notmatch 'part-2\.txt:On') { Fail "scoped filtered folder toggle leaked onto non-matching part-2.txt: $afterScoped" }
+    # Restore part-1.txt and clear filter so later assertions stay identical.
+    Qa $dir @('files', 'check', 'QA-Files', 'part-1.txt') | Out-Null
+    WaitFor { $s = Qa $dir @('files'); if ($s -match 'part-1\.txt:On' -and $s -match 'pending False') { $s } } 5000 'part-1.txt restored' | Out-Null
     Qa $dir @('files', 'filter', 'QA-Files') | Out-Null
 
     $clicked = Qa $dir @('files', 'click', 'QA-Files', 'file-07.txt')
@@ -3558,6 +3577,69 @@ $checks.files = {
     $redrawn = (& $made) - $before
     if ($redrawn -gt 1) { Fail "a change of place drew $redrawn rows again (only the open one may be)" }
   } finally { Stop-App $dir $p; Remove-Item -Recurse -Force $dir }
+
+  # Clear Disabled end-to-end on a real 25-file torrent with real data on disk (dark + light shots with filter box).
+  $clearDir = New-State 'control'
+  $clearTorrent = New-MultiTorrent "$clearDir\dl" 'QA-Clear' 25
+  $env:SEEDWELL_QA_THEME = 'dark'
+  $pc = Start-App $clearDir -QaControl -extra @($clearTorrent)
+  try {
+    WaitFor { List $clearDir | Where-Object { $_ -match 'QA-Clear' } } 10000 'QA-Clear added' | Out-Null
+    & $Cli --socket "$clearDir\state\control.sock" start 'QA-Clear' --suggested 2>&1 | Out-Null
+    WaitFor { (List $clearDir | Where-Object { $_ -match 'QA-Clear' }) -match '(?i)seeding|complete|100%' } 20000 'QA-Clear verified complete on disk' | Out-Null
+    Qa $clearDir @('window') | Out-Null
+    Qa $clearDir @('place', 'sharing') | Out-Null
+    WaitFor { (Qa $clearDir @('rowclick', 'QA-Clear')) -notmatch 'no such row' } 10000 'QA-Clear row in Sharing' | Out-Null
+    Qa $clearDir @('files', 'toggle', 'QA-Clear') | Out-Null
+    WaitFor { (Qa $clearDir @('files')) -match 'rows \d+ \[' } 10000 'QA-Clear files loaded' | Out-Null
+    # Uncheck all 3 files in sub/ so Clear Disabled appears with 3 clearable files on disk.
+    foreach ($leaf in 'part-1.txt', 'part-2.txt', 'part-3.txt') { Qa $clearDir @('files', 'check', 'QA-Clear', $leaf) | Out-Null }
+    $clearReady = WaitFor { $s = Qa $clearDir @('files'); if ($s -match 'clear-skipped "Clear Disabled"' -and $s -match 'pending False') { $s } } 10000 'Clear Disabled button to appear'
+    # Collapse + reopen so it defaults to Selected Only ("Show All Files"), matching the Mac layout.
+    Qa $clearDir @('files', 'toggle', 'QA-Clear') | Out-Null
+    Qa $clearDir @('files', 'toggle', 'QA-Clear') | Out-Null
+    WaitFor { (Qa $clearDir @('files')) -match 'clear-skipped "Clear Disabled"' } 10000 'Clear Disabled after reopen' | Out-Null
+    Qa $clearDir @('shot', 'clear-disabled-button-dark') | Out-Null
+    Copy-Item "$clearDir\state\qa\clear-disabled-button-dark.png" "$Out\clear-disabled-button-dark.png"
+    $pictures += "$Out\clear-disabled-button-dark.png"
+    $asked = Qa $clearDir @('files', 'clear-ask', 'QA-Clear')
+    if ($asked -notmatch 'clear-confirm "Delete 3 files \([^)]+\)\?"') { Fail "Clear Disabled confirmation did not open: $asked" }
+    Qa $clearDir @('shot', 'clear-disabled-confirm-dark') | Out-Null
+    Copy-Item "$clearDir\state\qa\clear-disabled-confirm-dark.png" "$Out\clear-disabled-confirm-dark.png"
+    $pictures += "$Out\clear-disabled-confirm-dark.png"
+    $cancelled = Qa $clearDir @('files', 'clear-cancel', 'QA-Clear')
+    if ($cancelled -notmatch 'clear-confirm none') { Fail "Cancel did not dismiss Clear Disabled confirmation: $cancelled" }
+
+    # Light theme shots of the exact same state, then confirm deletion on disk.
+    Stop-App $clearDir $pc; $pc = $null
+    $env:SEEDWELL_QA_THEME = 'light'
+    $pc = Start-App $clearDir -QaControl
+    Qa $clearDir @('window') | Out-Null
+    Qa $clearDir @('place', 'sharing') | Out-Null
+    WaitFor { (Qa $clearDir @('rowclick', 'QA-Clear')) -notmatch 'no such row' } 10000 'QA-Clear row in light Sharing' | Out-Null
+    Qa $clearDir @('files', 'toggle', 'QA-Clear') | Out-Null
+    WaitFor { (Qa $clearDir @('files')) -match 'clear-skipped "Clear Disabled"' } 10000 'Clear Disabled in light theme' | Out-Null
+    Qa $clearDir @('shot', 'clear-disabled-button-light') | Out-Null
+    Copy-Item "$clearDir\state\qa\clear-disabled-button-light.png" "$Out\clear-disabled-button-light.png"
+    $pictures += "$Out\clear-disabled-button-light.png"
+    Qa $clearDir @('files', 'clear-ask', 'QA-Clear') | Out-Null
+    Qa $clearDir @('shot', 'clear-disabled-confirm-light') | Out-Null
+    Copy-Item "$clearDir\state\qa\clear-disabled-confirm-light.png" "$Out\clear-disabled-confirm-light.png"
+    $pictures += "$Out\clear-disabled-confirm-light.png"
+
+    # Also test flushing a pending priority edit (file-04.txt) right before ConfirmClearSkipped runs.
+    Qa $clearDir @('files', 'check', 'QA-Clear', 'file-04.txt') | Out-Null
+    $confirmed = Qa $clearDir @('files', 'clear-confirm', 'QA-Clear') 20000
+    if ($confirmed -notmatch 'clear-skipped none' -or $confirmed -notmatch 'clear-confirm none') { Fail "ConfirmClearSkipped did not clear skipped files: $confirmed" }
+    foreach ($gone in "$clearDir\dl\QA-Clear\sub\part-1.txt", "$clearDir\dl\QA-Clear\sub\part-2.txt", "$clearDir\dl\QA-Clear\sub\part-3.txt", "$clearDir\dl\QA-Clear\file-04.txt") {
+      if (Test-Path $gone) { Fail "disabled file still exists on disk after Clear Disabled: $gone" }
+    }
+    if (-not (Test-Path "$clearDir\dl\QA-Clear\file-05.txt")) { Fail 'wanted file file-05.txt was deleted by Clear Disabled' }
+  } finally {
+    Remove-Item Env:SEEDWELL_QA_THEME -ErrorAction SilentlyContinue
+    if ($pc) { Stop-App $clearDir $pc }
+    Remove-Item -Recurse -Force $clearDir -ErrorAction SilentlyContinue
+  }
   $pictures
 }
 

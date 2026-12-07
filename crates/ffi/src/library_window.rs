@@ -398,7 +398,7 @@ impl LibraryState {
         context: &WindowContext,
         rows: impl FnOnce(&Self) -> Vec<TransferRow>,
     ) -> (KeyOutcome, Option<RemovalQuestion>) {
-        if self.place == LibraryPlace::Settings {
+        if self.place == LibraryPlace::Settings || context.editing {
             return (KeyOutcome::IGNORED, None);
         }
         let file_list = has(&self.host, Some(HostWindow::FileList));

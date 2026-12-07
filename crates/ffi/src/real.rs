@@ -1720,6 +1720,13 @@ impl Backend for RealBackend {
         r
     }
 
+    fn clear_skipped_files(&self, id: &str) -> Result<u32, CoreError> {
+        let tid = parse_id(id).ok_or_else(|| CoreError::NotFound { id: id.into() })?;
+        let r = self.rt.block_on(self.engine.clear_skipped_files(tid)).map_err(|e| engine_err(&e));
+        self.invalidate();
+        r
+    }
+
     fn stream_url(&self, id: &str, file_index: u32) -> Result<StreamInfo, CoreError> {
         let tid = parse_id(id).ok_or_else(|| CoreError::NotFound { id: id.into() })?;
         let files = self.files(id)?;

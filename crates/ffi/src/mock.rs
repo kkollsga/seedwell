@@ -71,6 +71,8 @@ struct State {
     lifetime: [(u64, u64); 3],
     /// Priorities set through `set_file_priorities`, by torrent id and file index.
     file_prios: std::collections::HashMap<(String, u32), crate::types::FilePriority>,
+    /// Files cleared from disk via `clear_skipped_files`, by torrent id and file index.
+    cleared_files: std::collections::HashSet<(String, u32)>,
     /// The `.torrent` file each torrent added from one came from (for Cancel's Trash).
     sources: std::collections::HashMap<String, std::path::PathBuf>,
     /// Paused by the app itself (on battery), as the engine's `pause_by_app`: the user's pause or
@@ -815,6 +817,7 @@ impl MockBackend {
                 rng: 0x9e37_79b9_7f4a_7c15,
                 next_order,
                 file_prios: std::collections::HashMap::new(),
+                cleared_files: std::collections::HashSet::new(),
                 sources: std::collections::HashMap::new(),
                 app_paused: std::collections::HashSet::new(),
                 alt_by_app: false,
@@ -1464,7 +1467,8 @@ impl Backend for MockBackend {
                 .enumerate()
                 .map(|(i, (p, length, wanted))| {
                     let priority = s.file_prios.get(&(id.to_owned(), i as u32)).copied().unwrap_or(*wanted);
-                    let done = if priority == FilePriority::Skip { 0 } else { left.min(*length) };
+                    let cleared = s.cleared_files.contains(&(id.to_owned(), i as u32));
+                    let done = if cleared || priority == FilePriority::Skip { 0 } else { left.min(*length) };
                     left -= done;
                     crate::play::FileFacts { path: p, disk: p, length: *length, done, priority, padding: false, uploaded: 0 }
                 })
@@ -1485,7 +1489,8 @@ impl Backend for MockBackend {
             .iter()
             .enumerate()
             .map(|(i, p)| {
-                let done = (it.done.saturating_sub(per * i as u64)).min(per);
+                let cleared = s.cleared_files.contains(&(id.to_owned(), i as u32));
+                let done = if cleared { 0 } else { (it.done.saturating_sub(per * i as u64)).min(per) };
                 let priority = s.file_prios.get(&(id.to_owned(), i as u32)).copied().unwrap_or(FilePriority::Normal);
                 crate::play::FileFacts { path: p, disk: p, length: per, done, priority, padding: false, uploaded: 0 }
             })
@@ -1500,8 +1505,24 @@ impl Backend for MockBackend {
         }
         for c in changes {
             s.file_prios.insert((id.to_owned(), c.index), c.priority);
+            if c.priority != FilePriority::Skip {
+                s.cleared_files.remove(&(id.to_owned(), c.index));
+            }
         }
         Ok(())
+    }
+
+    fn clear_skipped_files(&self, id: &str) -> Result<u32, CoreError> {
+        let files = self.files(id)?;
+        let mut s = self.lock();
+        let mut count = 0u32;
+        for f in files {
+            if f.priority == FilePriority::Skip && f.done > 0 {
+                s.cleared_files.insert((id.to_owned(), f.index));
+                count += 1;
+            }
+        }
+        Ok(count)
     }
 
     fn stream_url(&self, id: &str, file_index: u32) -> Result<StreamInfo, CoreError> {

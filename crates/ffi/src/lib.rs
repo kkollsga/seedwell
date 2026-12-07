@@ -553,6 +553,12 @@ impl Core {
         self.backend.set_file_priorities(&id, &changes)
     }
 
+    /// Deletes every skipped (`Skip`) file of a torrent from disk (preserving shared boundary piece data
+    /// in `.seedwell-partial` so adjacent wanted files stay verified and seedable).
+    pub fn clear_skipped_files(&self, id: String) -> Result<u32, CoreError> {
+        self.backend.clear_skipped_files(&id)
+    }
+
     /// A local URL to play a downloading file in the user's own player. Finished files do not need
     /// it (the app opens the file itself; `complete` says it finished meanwhile). A
     /// skipped file is selected for download first. Errors carry a plain sentence for the user.

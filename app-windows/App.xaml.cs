@@ -646,7 +646,16 @@ public partial class App : Application
             case "priority" when Torrent() is string t && Node(t) is uint n && Enum.TryParse<FilePriority>(arg(4), out var p): Files.SetPriority(t, n, p); break;
             case "all" when Torrent() is string t: Files.SelectAll(t, arg(3) == "on"); break;
             case "filter" when Torrent() is string t: Files.SetFilter(t, string.Join(' ', w.Skip(3))); break;
+            case "filter-focus" when Torrent() is string t:
+                done = pane.ListShown is LibraryList fl && fl.Files.QaFocusFilter(t) ? "focused; " : "no filter; ";
+                break;
+            case "filter-escape" when Torrent() is string t:
+                done = pane.ListShown is LibraryList fe && fe.Files.QaFilterEscape(t) ? "cleared; " : "not cleared; ";
+                break;
             case "show-skipped" when Torrent() is string t: Files.ToggleShowSkipped(t); break;
+            case "clear-ask" when Torrent() is string t: Files.AskClearSkipped(t); break;
+            case "clear-cancel" when Torrent() is string t: Files.CancelClearSkipped(t); break;
+            case "clear-confirm" when Torrent() is string t: await Files.ConfirmClearSkipped(t); break;
             case "flush" when Torrent() is string t: await Files.Flush(t); break;
             case "menu" when Torrent() is string t:
                 if (flyout is null) { done = "no tray; "; break; }
@@ -658,7 +667,7 @@ public partial class App : Application
         }
         string Rows(FileListView v) => string.Join(", ", v.Rows.Take(30).Select(r => $"{r.File.Name}:{r.File.Check}:{r.File.PriorityLabel}{(r.Selected ? "*" : "")}"));
         var lists = string.Join(" | ", Files.Views.Values.Select(v =>
-            $"{v.Status ?? v.Header?.Summary ?? ""} (filter {(v.Header?.Filter is null ? "none" : $"\"{v.Header.Filter.Text}\"")}, show-skipped {(v.Header?.ShowSkipped is null ? "none" : $"\"{v.Header.ShowSkipped.Title}\"")}, pending {Files.Lists.HasPending(v.TorrentId)}) rows {v.Rows.Length} [{Rows(v)}]"));
+            $"{v.Status ?? v.Header?.Summary ?? ""} (filter {(v.Header?.Filter is null ? "none" : $"\"{v.Header.Filter.Text}\"")}, show-skipped {(v.Header?.ShowSkipped is null ? "none" : $"\"{v.Header.ShowSkipped.Title}\"")}, clear-skipped {(v.Header?.ClearSkipped is null ? "none" : $"\"{v.Header.ClearSkipped.Title}\"")}, clear-confirm {(v.Header?.ClearSkippedConfirm is null ? "none" : $"\"{v.Header.ClearSkippedConfirm.Message}\"")}, pending {Files.Lists.HasPending(v.TorrentId)}) rows {v.Rows.Length} [{Rows(v)}]"));
         var menu = string.Join(" | ", MenuFiles.Expanded.Select(id => MenuFiles.Lists.MenuView(id) is FileMenuView m ? $"{m.Footer} rows {m.Rows.Length} [{string.Join(", ", m.Rows.Select(r => $"{r.Name}:{r.Check}"))}]" : "not read"));
         return $"{done}open {Files.Expanded.Length}, selected {Files.Selection?.Nodes.Length ?? 0}; lists {lists}; menu {menu}";
     }

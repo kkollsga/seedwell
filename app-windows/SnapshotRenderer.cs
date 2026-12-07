@@ -360,6 +360,37 @@ sealed class SnapshotRenderer(App app, FlyoutWindow flyout, string dir, string t
         {
             await Place(tracker.Place, "library-tracker");
         }
+        // Clear Disabled button and slid-out inline confirmation on a multi-file seeded torrent (dark + light).
+        await Place(new LibraryPlace.Sharing(), "library-sharing-clear-base");
+        if (pane.Model?.List?.Groups.SelectMany(g => g.Rows).FirstOrDefault(r => r.Disclosure == RowDisclosure.Files) is ListRow clearRow)
+        {
+            app.Files.Expand(clearRow.Id);
+            for (int i = 0; i < 60 && !(app.Files.Views.TryGetValue(clearRow.Id, out var cv) && cv.Status is null); i++) await Task.Delay(50);
+            if (app.Files.Views.TryGetValue(clearRow.Id, out var clearView))
+            {
+                foreach (var subFolder in clearView.Rows.Where(r => r.File.IsFolder && !r.File.IsOpen).Take(2).ToArray())
+                {
+                    app.Files.ToggleFolder(clearRow.Id, subFolder.File.Id);
+                }
+                if (app.Files.Views.TryGetValue(clearRow.Id, out clearView))
+                {
+                    foreach (var leaf in clearView.Rows.Where(r => !r.File.IsFolder && r.File.Fill > 0).Take(3).ToArray())
+                    {
+                        app.Files.ToggleCheck(clearRow.Id, leaf.File.Id);
+                    }
+                    // Show selected-only (matching the Mac reference shots' "Show All Files" button).
+                    app.Files.ToggleShowSkipped(clearRow.Id);
+                    await Settle();
+                    await Save(window.Content, "library-files-clear-button");
+                    app.Files.AskClearSkipped(clearRow.Id);
+                    await Settle();
+                    await Save(window.Content, "library-files-clear-confirm");
+                    app.Files.CancelClearSkipped(clearRow.Id);
+                }
+            }
+            app.Files.Collapse(clearRow.Id);
+            await Settle();
+        }
         // A category chip: the first row's pill, as its click would.
         await Place(new LibraryPlace.Downloads(), "library-downloads-again");
         if (pane.Model?.List?.Groups.SelectMany(g => g.Rows).FirstOrDefault() is ListRow first)

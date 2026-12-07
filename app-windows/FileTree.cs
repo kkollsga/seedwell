@@ -70,17 +70,21 @@ sealed class FileTree
 
     static TextBlock Line(string text, Thickness margin) => new() { Text = text, FontSize = Theme.Secondary, Foreground = Res("TextFillColorSecondaryBrush"), Margin = margin };
 
-    /// <summary>The line above the rows: the summary, the filter, Show All, Select All and Select None.</summary>
+    /// <summary>The line above the rows: the summary, Clear Disabled, the filter, Show All Files, Show All, Select All and Select None.</summary>
     UIElement Header(string id, FileListHeader h)
     {
         var g = new Grid { ColumnSpacing = 10, Margin = new Thickness(IconX, 0, 10, 3) };
         g.ColumnDefinitions.Add(new ColumnDefinition());
         g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        var summary = new TextBlock { Text = h.Summary, FontSize = Theme.Caption, Foreground = Res("TextFillColorSecondaryBrush"), VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
+        var summary = new TextBlock { Text = h.Summary, FontSize = Theme.Caption, Foreground = Res("TextFillColorSecondaryBrush"), VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis, MaxLines = 1 };
         ToolTipService.SetToolTip(summary, h.SummaryHelp);
         g.Children.Add(summary);
         var right = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, VerticalAlignment = VerticalAlignment.Center };
         Grid.SetColumn(right, 1);
+        if (h.ClearSkipped is FileListButton clearSkipped)
+        {
+            right.Children.Add(ClearSkippedControl(id, clearSkipped, h.ClearSkippedConfirm));
+        }
         if (h.Filter is FileFilterField f)
         {
             // The field lives across redraws (one per torrent), so typing keeps the caret.
@@ -89,6 +93,16 @@ sealed class FileTree
                 var created = new TextBox { FontSize = Theme.Caption, Width = 150, MinHeight = 26, Padding = new Thickness(8, 3, 8, 3) };
                 // Tag: the text the core has, so a redraw's own change is not sent back.
                 created.TextChanged += (_, _) => { if (created.Tag as string != created.Text) { created.Tag = created.Text; store.SetFilter(id, created.Text); } };
+                created.KeyDown += (_, e) =>
+                {
+                    if (e.Key == Windows.System.VirtualKey.Escape && created.Text.Length > 0)
+                    {
+                        created.Tag = "";
+                        created.Text = "";
+                        store.SetFilter(id, "");
+                        e.Handled = true;
+                    }
+                };
                 entry = (created, null);
             }
             var box = entry.Box;
@@ -116,6 +130,71 @@ sealed class FileTree
         right.Children.Add(Link(h.SelectNone, () => store.SelectAll(id, false)));
         g.Children.Add(right);
         return g;
+    }
+
+    UIElement ClearSkippedControl(string id, FileListButton clear, ClearSkippedConfirm? confirm)
+    {
+        if (confirm is null) return Link(clear, () => store.AskClearSkipped(id));
+        var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
+        row.Children.Add(new TextBlock
+        {
+            Text = confirm.Message,
+            FontSize = Theme.Caption,
+            Foreground = Res("TextFillColorPrimaryBrush"),
+            VerticalAlignment = VerticalAlignment.Center,
+            TextWrapping = TextWrapping.NoWrap,
+            MaxLines = 1,
+        });
+        var cancel = new HyperlinkButton
+        {
+            Content = confirm.CancelTitle,
+            FontSize = Theme.Caption,
+            Foreground = Res("TextFillColorSecondaryBrush"),
+            Padding = new Thickness(2, 1, 2, 1),
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        cancel.Click += (_, _) => store.CancelClearSkipped(id);
+        row.Children.Add(cancel);
+        var del = new HyperlinkButton
+        {
+            Content = confirm.ConfirmTitle,
+            FontSize = Theme.Caption,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = Res("SystemFillColorCriticalBrush"),
+            Padding = new Thickness(2, 1, 2, 1),
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        ToolTipService.SetToolTip(del, confirm.ConfirmHelp);
+        del.Click += (_, _) => _ = store.ConfirmClearSkipped(id);
+        row.Children.Add(del);
+        var pill = new Border
+        {
+            Child = row,
+            CornerRadius = new CornerRadius(5),
+            Padding = new Thickness(8, 2, 8, 2),
+            Background = new SolidColorBrush(Windows.UI.Color.FromArgb(0x1E, 0xE8, 0x11, 0x23)),
+            BorderBrush = new SolidColorBrush(Windows.UI.Color.FromArgb(0x40, 0xE8, 0x11, 0x23)),
+            BorderThickness = new Thickness(1),
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        if (!Quiet.On)
+        {
+            pill.Transitions = [new Microsoft.UI.Xaml.Media.Animation.EntranceThemeTransition { FromHorizontalOffset = 24, FromVerticalOffset = 0 }];
+        }
+        return pill;
+    }
+
+    /// <summary>QA: focuses the torrent's filter field (to verify Space types rather than opening Get Info).</summary>
+    internal bool QaFocusFilter(string id) => filters.TryGetValue(id, out var entry) && entry.Box.Focus(FocusState.Programmatic);
+
+    /// <summary>QA: Escape in a non-empty filter field clears it (matching the field's KeyDown handler).</summary>
+    internal bool QaFilterEscape(string id)
+    {
+        if (!filters.TryGetValue(id, out var entry) || entry.Box.Text.Length == 0) return false;
+        entry.Box.Tag = "";
+        entry.Box.Text = "";
+        store.SetFilter(id, "");
+        return true;
     }
 
     static HyperlinkButton Link(FileListButton b, Action click)
@@ -199,6 +278,14 @@ sealed class FileTree
     /// <summary>A click on a file or folder row (also QA's): the torrent rows give up the selection, the file takes it.</summary>
     internal void Click(string torrent, uint node)
     {
+        // Clicking a file row after typing in the filter field moves focus off the TextBox onto the list so Space toggles the row.
+        if (filters.TryGetValue(torrent, out var entry) && entry.Box.XamlRoot is XamlRoot xr
+            && ReferenceEquals(Microsoft.UI.Xaml.Input.FocusManager.GetFocusedElement(xr), entry.Box)
+            && app.LibraryWindowIfCreated?.Pane.ListShown?.Root is Control listControl)
+        {
+            listControl.IsTabStop = true;
+            listControl.Focus(FocusState.Programmatic);
+        }
         bool Down(Windows.System.VirtualKey k) => Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(k).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
         clearRows();
         store.Select(torrent, node, Down(Windows.System.VirtualKey.Control), Down(Windows.System.VirtualKey.Shift));

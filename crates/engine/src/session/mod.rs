@@ -106,6 +106,8 @@ pub(crate) enum SessionMsg {
     MoveRecovered { id: TorrentId, result: Result<String, String> },
     /// A countdown ended on a torrent that does not fit: whether its data is at its destination already.
     CountdownOnDisk { id: TorrentId, on_disk: bool },
+    /// Skipped files of `id` were removed from disk (off the actor).
+    SkippedCleared { id: TorrentId, result: Result<cmds::ClearSkippedResult, EngineError> },
 }
 
 /// Everything the chooser computation needs from the session (it runs off the actor).
@@ -151,6 +153,8 @@ pub(crate) enum Cmd {
     SetPriority(Vec<TorrentId>, Priority),
     /// The last field: some of what is chosen is at its destination already (`space::chosen_on_disk`).
     SetFilePriorities(TorrentId, Vec<FilePriority>, bool, oneshot::Sender<Result<(), EngineError>>),
+    /// Delete every skipped (`FilePriority::Skip`) file of `id` from disk (shrinking shared-piece edge files into `.seedwell-partial`).
+    ClearSkippedFiles(TorrentId, oneshot::Sender<Result<u32, EngineError>>),
     SetSeedGoal(Vec<TorrentId>, SeedGoal),
     ClearSeedGoal(Vec<TorrentId>),
     /// The goal and/or the priority of these torrents follow their rules again (Run on Existing).
@@ -245,18 +249,21 @@ enum Job {
 pub(crate) enum After {
     Nothing,
     Respawn { force_recheck: bool },
+    ClearSkipped,
     Remove { delete_files: bool },
 }
 
 impl After {
     /// What an actor that is already stopping with `self` does once it has gone when `next` is asked for too: the
     /// stronger of the two. A removal is never undone (the tracker was told, a `remove` call waits for it), and
-    /// asks to delete the files when either did; a restart wins over nothing and rechecks when either asked to.
+    /// asks to delete the files when either did; clearing skipped files runs before any restart; a restart wins over
+    /// nothing and rechecks when either asked to.
     pub(crate) fn then(self, next: After) -> After {
         match (self, next) {
             (After::Remove { delete_files: a }, After::Remove { delete_files: b }) => After::Remove { delete_files: a || b },
             (After::Remove { .. }, _) => self,
             (_, After::Remove { .. }) => next,
+            (After::ClearSkipped, _) | (_, After::ClearSkipped) => After::ClearSkipped,
             (After::Respawn { force_recheck: a }, After::Respawn { force_recheck: b }) => After::Respawn { force_recheck: a || b },
             (After::Respawn { .. }, After::Nothing) => self,
             (After::Nothing, _) => next,
@@ -431,6 +438,10 @@ pub(crate) struct Session {
     pub vols: crate::space::Volumes,
     /// When each volume was last told about downloads stopped for room (`space.rs`).
     pub space_told: HashMap<crate::space::VolKey, Instant>,
+    /// Torrents currently clearing skipped files from disk (actor stopped until done).
+    pub(super) clearing_skipped: HashSet<TorrentId>,
+    /// Callers waiting on `clear_skipped_files` for each torrent.
+    pub(super) clear_skipped_waits: HashMap<TorrentId, Vec<oneshot::Sender<Result<u32, EngineError>>>>,
 }
 
 impl Session {
@@ -496,6 +507,8 @@ impl Session {
             space_held: HashMap::new(),
             space_told: HashMap::new(),
             vols: crate::space::Volumes::default(),
+            clearing_skipped: HashSet::new(),
+            clear_skipped_waits: HashMap::new(),
         }
     }
 
@@ -659,6 +672,7 @@ impl Session {
             SessionMsg::EdgeRetry { id, tries } => self.edge_policy(id, tries),
             SessionMsg::MoveRecovered { id, result } => self.on_move_recovered(id, result),
             SessionMsg::CountdownOnDisk { id, on_disk } => self.countdown_on_disk(id, on_disk),
+            SessionMsg::SkippedCleared { id, result } => self.on_skipped_cleared(id, result),
         }
         false
     }
@@ -1054,6 +1068,11 @@ impl Session {
 
     pub(crate) fn dirty_resume(&mut self, id: TorrentId, r: Option<ResumeRecord>) {
         self.dirty.resume.insert(id, r);
+        self.schedule_persist();
+    }
+
+    pub(crate) fn dirty_placement(&mut self, id: TorrentId, p: Option<Placement>) {
+        self.dirty.placements.push((id, p));
         self.schedule_persist();
     }
 

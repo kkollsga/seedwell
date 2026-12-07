@@ -234,7 +234,9 @@ impl Session {
         let row = self.row(e, self.sh.policy().as_deref());
         let live_tx = e.live.as_ref().filter(|l| !l.stopping).map(|l| l.tx.clone());
         let has_meta = e.cold.has_metadata();
-        let (complete, prios) = (e.cold.finished(), e.cold.file_prios.clone());
+        let (all_complete, wanted_done, prios) = (e.cold.complete(), e.cold.finished(), e.cold.file_prios.clone());
+        let resume = if live_tx.is_none() && has_meta && !all_complete { self.newest_resume(&id) } else { None };
+        let save_path = self.save_path(&e.cold);
         let store = self.sh.store.clone();
         let (ttx, trx) = oneshot::channel();
         self.tracker_send(TrackerCmd::Info(id, ttx));
@@ -249,7 +251,7 @@ impl Session {
                         None
                     }
                 }
-                None if has_meta => tokio::task::spawn_blocking(move || cold_parts(&*store, &id, complete, prios.as_deref()))
+                None if has_meta => tokio::task::spawn_blocking(move || cold_parts(&*store, &id, &save_path, all_complete, wanted_done, prios.as_deref(), resume.as_ref()))
                     .await
                     .ok()
                     .flatten(),
@@ -267,30 +269,93 @@ impl Session {
     }
 }
 
-/// Detail of a Cold torrent, read from its stored `.torrent`.
-fn cold_parts(store: &dyn crate::persist::Store, id: &TorrentId, complete: bool, prios: Option<&[u8]>) -> Option<DetailParts> {
+/// Detail of a Cold torrent, read from its stored `.torrent` and resume bitfield.
+fn cold_parts(
+    store: &dyn crate::persist::Store,
+    id: &TorrentId,
+    save_path: &std::path::Path,
+    all_complete: bool,
+    wanted_done: bool,
+    prios: Option<&[u8]>,
+    resume: Option<&crate::persist::ResumeRecord>,
+) -> Option<DetailParts> {
     let bytes = store.load_torrent_file(id).ok()??;
     let mi = Metainfo::from_bytes(&bytes).ok()?;
     // Placed files are reported at their absolute destination, like a live torrent's layout does.
     let placed = store.load_placement(id).ok().flatten().map(|p| p.files).unwrap_or_default();
+    let piece_count = mi.piece_count() as u32;
+    let piece_len = mi.piece_length.max(1);
+    let fp: Vec<u8> = (0..mi.file_count()).map(|i| prios.and_then(|p| p.get(i)).copied().unwrap_or(2)).collect();
+    let piece_wanted: Vec<bool> = crate::picker::piece_priorities(
+        piece_len,
+        piece_count,
+        mi.files().map(|f| (f.offset, f.length, fp[f.index], f.is_padding())),
+    )
+    .into_iter()
+    .map(|p| p > 0)
+    .collect();
+    let have = if all_complete {
+        None
+    } else {
+        resume.and_then(|r| {
+            if r.complete {
+                let mut bf = seedwell_wire::Bitfield::new(piece_count);
+                bf.set_all();
+                Some(bf)
+            } else {
+                seedwell_wire::Bitfield::from_wire(&r.bitfield, piece_count).ok()
+            }
+        })
+    };
+    let pl_u64 = u64::from(piece_len);
     let files = mi
         .files()
-        .map(|f| FileInfo {
-            path: match placed.get(f.index) {
-                Some(Some(abs)) => abs.to_string_lossy().into_owned(),
-                _ => f.path.to_owned(),
-            },
-            length: f.length,
-            priority: FilePriority::from_u8(prios.and_then(|p| p.get(f.index)).copied().unwrap_or(2)),
-            done: if complete && prios.and_then(|p| p.get(f.index)).copied().unwrap_or(2) > 0 { f.length } else { 0 },
-            padding: f.is_padding(),
-            uploaded: 0,
+        .map(|f| {
+            let p_u8 = fp[f.index];
+            let skipped = p_u8 == 0;
+            let hidden_edge = placed.get(f.index).and_then(Option::as_ref).is_some_and(|p| crate::organize::is_hidden_edge(p));
+            let done = if skipped && hidden_edge {
+                0
+            } else if all_complete || f.length == 0 {
+                f.length
+            } else if let Some(h) = &have {
+                let first = (f.offset / pl_u64) as u32;
+                let last = ((f.offset + f.length - 1) / pl_u64) as u32;
+                let total = u64::from(last - first + 1);
+                let got = (first..=last)
+                    .filter(|&p| h.has(p) && !(skipped && piece_wanted.get(p as usize).copied().unwrap_or(false)))
+                    .count() as u64;
+                f.length * got / total
+            } else if wanted_done && !skipped {
+                f.length
+            } else {
+                0
+            };
+            FileInfo {
+                path: match placed.get(f.index) {
+                    Some(Some(abs)) if hidden_edge => {
+                        let proper = crate::organize::proper_edge(abs);
+                        if proper == crate::organize::source_path(save_path, &mi, f.path) {
+                            f.path.to_owned()
+                        } else {
+                            proper.to_string_lossy().into_owned()
+                        }
+                    }
+                    Some(Some(abs)) => abs.to_string_lossy().into_owned(),
+                    _ => f.path.to_owned(),
+                },
+                length: f.length,
+                priority: FilePriority::from_u8(p_u8),
+                done,
+                padding: f.is_padding(),
+                uploaded: 0,
+            }
         })
         .collect();
     Some(DetailParts {
         files,
         peers: Vec::new(),
-        piece_count: mi.piece_count() as u32,
+        piece_count,
         piece_length: mi.piece_length,
         comment: mi.comment.as_deref().map(str::to_owned),
     })

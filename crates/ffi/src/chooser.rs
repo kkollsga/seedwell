@@ -914,13 +914,16 @@ impl State {
             #[cfg(test)]
             let mut searched = 0;
             let folded = &self.folded;
+            let file_nodes = &self.file_nodes;
+            let tree = &self.tree;
             #[cfg_attr(not(test), allow(unused_mut))]
             let mut holds = |k: usize| {
                 #[cfg(test)]
                 {
                     searched += 1;
                 }
-                query.matches(&folded[k])
+                let node = file_nodes[k];
+                query.matches_file(&folded[k], tree.node_length(node), tree.node_percent(node))
             };
             let matched: Vec<usize> = if narrowing {
                 self.filter.matched.iter().copied().filter(|&k| holds(k)).collect()

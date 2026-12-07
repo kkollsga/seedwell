@@ -942,6 +942,13 @@ impl EngineHandle {
         self.call(|reply| Cmd::SetFilePriorities(id, p, on_disk, reply)).await?
     }
 
+    /// Delete downloaded or partly-downloaded skipped (`Skip`) files of `id` from disk, preserving any
+    /// verified boundary pieces shared with wanted files in the hidden `.seedwell-partial` folder so
+    /// wanted files remain complete and seedable. Returns the number of skipped files cleared.
+    pub async fn clear_skipped_files(&self, id: TorrentId) -> Result<u32, EngineError> {
+        self.call(|reply| Cmd::ClearSkippedFiles(id, reply)).await?
+    }
+
     /// For a torrent held for a choice or a countdown: is any of what `prios` (`None`: its current choice) chooses at
     /// its destination already? Looked at off the session (`space::chosen_on_disk`); `false` for any other torrent.
     async fn chosen_on_disk(&self, id: TorrentId, prios: Option<Vec<u8>>) -> bool {
@@ -1397,6 +1404,11 @@ impl BlockingHandle {
     /// See [`EngineHandle::set_file_priorities`].
     pub fn set_file_priorities(&self, id: TorrentId, p: Vec<FilePriority>) -> Result<(), EngineError> {
         self.0.rt.block_on(self.0.set_file_priorities(id, p))
+    }
+
+    /// See [`EngineHandle::clear_skipped_files`].
+    pub fn clear_skipped_files(&self, id: TorrentId) -> Result<u32, EngineError> {
+        self.0.rt.block_on(self.0.clear_skipped_files(id))
     }
 }
 

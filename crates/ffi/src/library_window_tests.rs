@@ -886,3 +886,29 @@ fn the_add_sheet_takes_a_link_without_the_spaces_around_it() {
     assert_eq!((sheet.choose_file_title.as_str(), sheet.choose_file_help.as_str()), ("Choose .torrent File…", "Pick a .torrent file from disk instead"));
     assert_eq!((sheet.cancel_help.as_str(), sheet.confirm_help.as_str()), ("Close without adding", "Add this magnet link or URL as a download"));
 }
+
+/// Failure: pressing Space (or Delete/arrows/⌘A) while typing in a text field such as the file filter
+/// opened Get Info instead of inserting a space into the search box.
+#[test]
+fn keys_are_ignored_while_editing_a_text_field() {
+    let mut st = open_state(LibraryPlace::Downloads);
+    let i = downloads();
+    shown(&i, &mut st);
+    st.click("downloads.active", "a", false, false);
+    assert_eq!(st.selection, ["a".to_string()].into_iter().collect());
+
+    let editing = WindowContext { editing: true, ..ctx() };
+    let plain = KeyModifiers { shift: false, command: false, option: false, control: false };
+    let cmd = KeyModifiers { command: true, ..plain };
+
+    let (space, _) = st.key(LibraryKey::Space, plain, KeyScope::List, &editing, |_| vec![]);
+    assert_eq!(space, KeyOutcome::IGNORED, "Space while editing must go to the text field, not open Get Info");
+    assert_eq!(st.info, None, "Get Info must stay closed");
+
+    let (del, _) = st.key(LibraryKey::Delete, plain, KeyScope::Window, &editing, |_| vec![i.snapshot.downloading[0].clone()]);
+    assert_eq!(del, KeyOutcome::IGNORED, "Delete while editing must not prompt to remove torrent");
+    assert!(st.removal.is_none());
+
+    let (cmd_a, _) = st.key(LibraryKey::A, cmd, KeyScope::Window, &editing, |_| vec![]);
+    assert_eq!(cmd_a, KeyOutcome::IGNORED, "Cmd+A while editing must select text in the field");
+}

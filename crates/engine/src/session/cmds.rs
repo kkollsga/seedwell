@@ -96,6 +96,7 @@ impl Session {
                 }
                 let _ = reply.send(r);
             }
+            Cmd::ClearSkippedFiles(id, reply) => self.clear_skipped_files(id, reply),
             Cmd::SetSeedGoal(ids, g) => {
                 for id in ids {
                     if let Some(e) = self.table.get_mut(&id) {
@@ -197,7 +198,7 @@ impl Session {
                 if let Some(e) = self.table.get(&id) {
                     if let Some(l) = &e.live {
                         let _ = l.tx.try_send(TorrentMsg::AddPeers(peers));
-                    } else if e.cold.want == Want::Active && !e.cold.has(F_QUEUED) && !e.cold.awaiting() && !self.mover.blocks(&id) && !self.boot.holds(&id) {
+                    } else if e.cold.want == Want::Active && !e.cold.has(F_QUEUED) && !e.cold.awaiting() && !self.mover.blocks(&id) && !self.clearing_skipped.contains(&id) && !self.boot.holds(&id) {
                         // Handed over as news once the actor is up: a seed dials them at once (a boost).
                         self.spawn_torrent(id, vec![TorrentMsg::AddPeers(peers)], Vec::new());
                     }
@@ -486,7 +487,7 @@ impl Session {
     pub(crate) fn actor_need(&self, id: &TorrentId) -> (bool, bool) {
         let Some(e) = self.table.get(id) else { return (false, false) };
         let c = &e.cold;
-        let run_ok = c.want == Want::Active && !c.has(F_QUEUED) && !c.awaiting() && !self.mover_blocks(id);
+        let run_ok = c.want == Want::Active && !c.has(F_QUEUED) && !c.awaiting() && !self.mover_blocks(id) && !self.clearing_skipped.contains(id);
         let unmoved = c.has(F_STAGED) && c.finished();
         let need = run_ok && (!c.has_metadata() || c.has2(G_UNVERIFIED) || c.has2(G_RECHECK) || (!c.complete() && !c.has(F_WANTED_DONE)) || unmoved);
         (run_ok, need)
@@ -694,6 +695,7 @@ impl Session {
                 }
                 self.reconcile(id);
             }
+            After::ClearSkipped => self.finish_clear_skipped(id),
             After::Remove { delete_files } => self.finish_remove(id, delete_files),
         }
     }
@@ -909,6 +911,101 @@ impl Session {
         Ok(())
     }
 
+    /// Delete every skipped (`FilePriority::Skip`) file of `id` from disk, shrinking shared-piece
+    /// edge files into `.seedwell-partial` so adjacent wanted files stay verified and seedable.
+    /// Stops any live actor first so open file handles close before deletion (required on Windows).
+    fn clear_skipped_files(&mut self, id: TorrentId, reply: oneshot::Sender<Result<u32, EngineError>>) {
+        let Some(e) = self.table.get(&id) else {
+            let _ = reply.send(Err(EngineError::NotFound));
+            return;
+        };
+        if !e.cold.has_metadata() {
+            let _ = reply.send(Err(EngineError::NoMetadata));
+            return;
+        }
+        if e.cold.awaiting() {
+            let _ = reply.send(Ok(0));
+            return;
+        }
+        if self.mover_blocks(&id) {
+            let _ = reply.send(Err(EngineError::Invalid("files are being moved; try again in a moment".into())));
+            return;
+        }
+        self.clear_skipped_waits.entry(id).or_default().push(reply);
+        if !self.clearing_skipped.insert(id) {
+            return;
+        }
+        if e.live.is_some() {
+            self.stop_live(id, After::ClearSkipped);
+        } else {
+            self.finish_clear_skipped(id);
+        }
+    }
+
+    fn finish_clear_skipped(&mut self, id: TorrentId) {
+        if !self.table.contains_key(&id) {
+            self.clearing_skipped.remove(&id);
+            for tx in self.clear_skipped_waits.remove(&id).unwrap_or_default() {
+                let _ = tx.send(Err(EngineError::NotFound));
+            }
+            return;
+        }
+        // Flush pending placements/torrent bytes so the blocking task sees the newest stored state.
+        self.flush_persist();
+        self.writer.flush();
+        let Some(e) = self.table.get(&id) else { return };
+        let save = self.save_path(&e.cold);
+        let staging = self.staging_for(&e.cold);
+        let staged = e.cold.has(F_STAGED);
+        let placed = e.cold.placed();
+        let has_placed_record = e.cold.has2(G_PLACED);
+        let prios = e.cold.file_prios.as_deref().map(<[u8]>::to_vec).unwrap_or_default();
+        let all_complete = e.cold.complete();
+        let resume = self.newest_resume(&id);
+        let store = self.sh.store.clone();
+        let stx = self.sh.session.clone();
+        tokio::task::spawn_blocking(move || {
+            let result = clear_skipped_on_disk(&*store, id, &save, staging.as_deref(), staged, placed, has_placed_record, &prios, all_complete, resume);
+            let _ = stx.blocking_send(SessionMsg::SkippedCleared { id, result });
+        });
+    }
+
+    pub(super) fn on_skipped_cleared(&mut self, id: TorrentId, result: Result<ClearSkippedResult, EngineError>) {
+        self.clearing_skipped.remove(&id);
+        let waits = self.clear_skipped_waits.remove(&id).unwrap_or_default();
+        let reply = match result {
+            Err(err) => Err(err),
+            Ok(res) => {
+                if res.changed
+                    && let Some(e) = self.table.get_mut(&id)
+                {
+                    let c = &mut e.cold;
+                    c.set(F_COMPLETE, false);
+                    c.set(F_WANTED_DONE, res.wanted_missing == 0);
+                    c.counters.set_left(res.left);
+                    c.counters.set_wanted_done(res.wanted_done);
+                    if res.placement_changed {
+                        c.set_placed(if res.placement.is_some() { crate::persist::Placed::Renamed } else { crate::persist::Placed::No });
+                    }
+                    if res.placement_changed {
+                        self.dirty_placement(id, res.placement);
+                    }
+                    self.dirty_resume(id, Some(res.resume));
+                    self.mark_record(id);
+                    self.mark_counters(id);
+                    self.flush_persist();
+                    self.writer.flush();
+                }
+                self.replan();
+                self.reconcile(id);
+                Ok(res.cleared)
+            }
+        };
+        for tx in waits {
+            let _ = tx.send(reply.clone());
+        }
+    }
+
     pub(crate) fn remove_torrent(&mut self, id: TorrentId, delete_files: bool) {
         self.remove_waiting(id, delete_files, None);
     }
@@ -941,6 +1038,10 @@ impl Session {
     }
 
     fn finish_remove(&mut self, id: TorrentId, delete_files: bool) {
+        self.clearing_skipped.remove(&id);
+        for tx in self.clear_skipped_waits.remove(&id).unwrap_or_default() {
+            let _ = tx.send(Err(EngineError::NotFound));
+        }
         let Some(e) = self.table.remove(&id) else { return };
         self.prompt_start.remove(&id);
         self.pending.remove(&id);
@@ -1009,7 +1110,7 @@ impl Session {
         }
         let id = hs.info_hash;
         let Some(e) = self.table.get_mut(&id) else { return refuse(Refusal::Torrent) };
-        if e.cold.want != Want::Active || e.cold.has(F_QUEUED) || e.cold.awaiting() || self.mover.blocks(&id) {
+        if e.cold.want != Want::Active || e.cold.has(F_QUEUED) || e.cold.awaiting() || self.mover.blocks(&id) || self.clearing_skipped.contains(&id) {
             return refuse(Refusal::Torrent);
         }
         // A peer asking for a finished torrent is activity (Sharing groups); the tick refines it.
@@ -1126,6 +1227,285 @@ fn delete_data(
     }
     let _ = std::fs::remove_dir(sdir.join(".custom"));
     let _ = std::fs::remove_dir(&sdir);
+}
+
+/// Outcome of deleting a torrent's skipped files off the session actor.
+pub(crate) struct ClearSkippedResult {
+    pub cleared: u32,
+    pub changed: bool,
+    pub left: u64,
+    pub wanted_done: u64,
+    pub wanted_missing: u64,
+    pub resume: crate::persist::ResumeRecord,
+    pub placement: Option<Placement>,
+    pub placement_changed: bool,
+}
+
+/// Copy only the verified boundary piece slices `(file_offset, len)` from `src` into a sparse file
+/// at `dst`, writing via a sibling temp file so `dst` is never half-written.
+fn write_edge_slices(src: &Path, dst: &Path, slices: &[(u64, usize)]) -> std::io::Result<()> {
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp_name = format!(
+        ".{}.seedwell-tmp",
+        dst.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "edge".into())
+    );
+    let tmp = dst.parent().map_or_else(|| PathBuf::from(&tmp_name), |p| p.join(&tmp_name));
+    let res = (|| -> std::io::Result<()> {
+        let r = std::fs::File::open(src)?;
+        let w = std::fs::OpenOptions::new().create(true).truncate(true).write(true).open(&tmp)?;
+        let mut buf = Vec::new();
+        for &(off, len) in slices {
+            buf.resize(len, 0);
+            seedwell_platform::fs::read_exact_at(&r, &mut buf, off)?;
+            seedwell_platform::fs::write_all_at(&w, &buf, off)?;
+        }
+        // Close handles before rename (required on Windows).
+        drop(w);
+        drop(r);
+        let _ = std::fs::remove_file(dst);
+        std::fs::rename(&tmp, dst)?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
+
+/// Delete skipped files of `id` from disk and update its resume bitfield (and placement for edge files).
+#[allow(clippy::too_many_arguments)]
+fn clear_skipped_on_disk(
+    store: &dyn crate::persist::Store,
+    id: TorrentId,
+    save: &Path,
+    staging: Option<&Path>,
+    staged: bool,
+    placed: crate::persist::Placed,
+    has_placed_record: bool,
+    prios: &[u8],
+    all_complete: bool,
+    resume: Option<crate::persist::ResumeRecord>,
+) -> Result<ClearSkippedResult, EngineError> {
+    use crate::organize::{edge_files, edge_names, hidden_edge, is_hidden_edge, proper_edge, prune_empty_dirs, source_path};
+    use crate::persist::{Placed, ResumeRecord};
+
+    let bytes = store
+        .load_torrent_file(&id)
+        .map_err(|e| EngineError::Io(e.to_string()))?
+        .ok_or(EngineError::NoMetadata)?;
+    let mi = Metainfo::from_bytes(&bytes).map_err(|e| EngineError::Invalid(e.to_string()))?;
+    let nfiles = mi.file_count();
+    let piece_count = mi.piece_count() as u32;
+    let piece_len = mi.piece_length.max(1);
+    let pl_u64 = u64::from(piece_len);
+    let fp: Vec<u8> = (0..nfiles).map(|i| prios.get(i).copied().unwrap_or(2)).collect();
+
+    let mut have = if all_complete || resume.as_ref().is_some_and(|r| r.complete) {
+        let mut bf = seedwell_wire::Bitfield::new(piece_count);
+        bf.set_all();
+        bf
+    } else if let Some(bf) = resume.as_ref().and_then(|r| seedwell_wire::Bitfield::from_wire(&r.bitfield, piece_count).ok()) {
+        bf
+    } else {
+        seedwell_wire::Bitfield::new(piece_count)
+    };
+
+    let pp = crate::picker::piece_priorities(
+        piece_len,
+        piece_count,
+        mi.files().map(|f| (f.offset, f.length, fp[f.index], f.is_padding())),
+    );
+    let piece_wanted: Vec<bool> = pp.iter().map(|&p| p > 0).collect();
+    let edge = edge_files(&mi, &fp);
+
+    let existing_placement = if has_placed_record {
+        store.load_placement(&id).map_err(|e| EngineError::Io(e.to_string()))?
+    } else {
+        None
+    };
+    let mut new_placement = existing_placement.clone();
+    let mut placement_changed = false;
+
+    let is_file = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file());
+    let sdir = staging.map_or_else(|| save.join(".incomplete"), Path::to_path_buf);
+    let custom_stage = |i: usize, abs: &Path| {
+        let name = abs.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        sdir.join(".custom").join(format!("{i}-{name}"))
+    };
+
+    let mut cleared: u32 = 0;
+
+    for f in mi.files() {
+        let i = f.index;
+        if f.is_padding() || fp[i] != 0 || f.length == 0 {
+            continue;
+        }
+        let placed_cur = existing_placement.as_ref().and_then(|pl| pl.files.get(i)).and_then(Option::as_ref);
+        let save_src = source_path(save, &mi, f.path);
+        let stage_src = source_path(&sdir, &mi, f.path);
+        let inc_src = source_path(&save.join(".incomplete"), &mi, f.path);
+        let proper = match (placed, placed_cur) {
+            (Placed::Renamed, Some(cur)) => proper_edge(cur),
+            _ => save_src.clone(),
+        };
+        let lib_root = existing_placement.as_ref().map_or_else(|| save.to_path_buf(), |pl| pl.library_root.clone());
+
+        if !edge[i] {
+            // Non-edge skipped file: shares no piece with any wanted file — remove every copy on disk.
+            let mut candidates: Vec<(PathBuf, &Path)> = Vec::new();
+            if let Some(cur) = placed_cur {
+                for p in edge_names(cur) {
+                    candidates.push((p, &lib_root));
+                }
+                candidates.push((custom_stage(i, cur), &sdir));
+            }
+            for p in edge_names(&save_src) {
+                candidates.push((p, save));
+            }
+            candidates.push((stage_src, &sdir));
+            let inc_root = save.join(".incomplete");
+            candidates.push((inc_src, &inc_root));
+
+            let mut removed_any = false;
+            for (path, stop) in candidates {
+                if is_file(&path) {
+                    std::fs::remove_file(&path).map_err(|e| EngineError::Io(e.to_string()))?;
+                    prune_empty_dirs(&path, stop);
+                    removed_any = true;
+                }
+            }
+            if let Some(cur) = placed_cur
+                && is_hidden_edge(cur)
+                && let Some(pl) = new_placement.as_mut()
+                && let Some(slot) = pl.files.get_mut(i)
+            {
+                *slot = Some(proper_edge(cur));
+                placement_changed = true;
+            }
+            if removed_any {
+                cleared += 1;
+            }
+            continue;
+        }
+
+        // Edge skipped file: shares 1 or 2 boundary pieces with adjacent wanted files.
+        let hidden = hidden_edge(&proper);
+        let [_, _, legacy] = edge_names(&proper);
+        // Find a visible copy on disk (clean final path or staging copy).
+        let visible_src = if staged && is_file(&stage_src) {
+            Some(stage_src.clone())
+        } else if is_file(&proper) {
+            Some(proper.clone())
+        } else if is_file(&stage_src) {
+            Some(stage_src.clone())
+        } else if is_file(&inc_src) {
+            Some(inc_src.clone())
+        } else {
+            None
+        };
+        let Some(src_path) = visible_src else {
+            continue;
+        };
+
+        // Shared boundary pieces that are both wanted and already verified.
+        let first_p = (f.offset / pl_u64) as u32;
+        let last_p = ((f.offset + f.length - 1) / pl_u64) as u32;
+        let mut boundary = vec![first_p];
+        if last_p != first_p {
+            boundary.push(last_p);
+        }
+        let mut slices: Vec<(u64, usize)> = Vec::new();
+        for p in boundary {
+            if piece_wanted.get(p as usize).copied().unwrap_or(false) && have.has(p) {
+                let p_start = u64::from(p) * pl_u64;
+                let p_end = (p_start + pl_u64).min(mi.total_length);
+                let s = p_start.max(f.offset);
+                let e = p_end.min(f.offset + f.length);
+                if e > s {
+                    slices.push((s - f.offset, (e - s) as usize));
+                }
+            }
+        }
+
+        if !slices.is_empty() {
+            // Preserve only the tiny shared boundary bytes in a sparse hidden edge file so adjacent
+            // wanted files remain 100% verified and seedable without re-downloading.
+            let dst_edge = if staged { custom_stage(i, &hidden) } else { hidden.clone() };
+            write_edge_slices(&src_path, &dst_edge, &slices).map_err(|e| EngineError::Io(e.to_string()))?;
+            let pl = new_placement.get_or_insert_with(|| Placement {
+                files: vec![None; nfiles],
+                library_root: save.to_path_buf(),
+            });
+            if pl.files.len() < nfiles {
+                pl.files.resize(nfiles, None);
+            }
+            if pl.files[i].as_ref() != Some(&hidden) {
+                pl.files[i] = Some(hidden.clone());
+                placement_changed = true;
+            }
+            // Delete every visible/legacy copy (never deleting `dst_edge`).
+            for (path, stop) in [(&proper, lib_root.as_path()), (&stage_src, sdir.as_path()), (&inc_src, &save.join(".incomplete")), (&legacy, lib_root.as_path())] {
+                if *path != dst_edge && is_file(path) {
+                    std::fs::remove_file(path).map_err(|e| EngineError::Io(e.to_string()))?;
+                    prune_empty_dirs(path, stop);
+                }
+            }
+        } else {
+            // No verified shared boundary bytes exist yet: simply remove every copy.
+            for (path, stop) in [(&proper, lib_root.as_path()), (&stage_src, sdir.as_path()), (&inc_src, &save.join(".incomplete")), (&hidden, lib_root.as_path()), (&legacy, lib_root.as_path())] {
+                if is_file(path) {
+                    std::fs::remove_file(path).map_err(|e| EngineError::Io(e.to_string()))?;
+                    prune_empty_dirs(path, stop);
+                }
+            }
+        }
+        cleared += 1;
+    }
+
+    // Clear every non-wanted piece from the verified bitfield.
+    let mut bitfield_changed = false;
+    for p in 0..piece_count {
+        if !piece_wanted.get(p as usize).copied().unwrap_or(false) && have.has(p) {
+            have.clear(p);
+            bitfield_changed = true;
+        }
+    }
+
+    let changed = cleared > 0 || bitfield_changed || placement_changed;
+    let pad = crate::picker::PiecePadding::new(piece_len, mi.files().map(|f| (f.offset, f.length, f.is_padding())));
+    let wanted_missing = crate::picker::missing_written(piece_len, mi.total_length, &pp, &pad, |p| have.has(p));
+    let wanted_len = crate::organize::wanted_bytes(&mi, &fp);
+    let wanted_done = wanted_len.saturating_sub(wanted_missing);
+    let mut left: u64 = 0;
+    for p in 0..piece_count {
+        if !have.has(p) {
+            let sz = if p + 1 == piece_count {
+                mi.total_length.saturating_sub(u64::from(p) * pl_u64)
+            } else {
+                pl_u64
+            };
+            left = left.saturating_add(sz);
+        }
+    }
+    let new_resume = ResumeRecord {
+        complete: false,
+        bitfield: have.as_bytes().to_vec(),
+        fingerprints: Vec::new(),
+        saved_at: unix_secs(),
+    };
+
+    Ok(ClearSkippedResult {
+        cleared,
+        changed,
+        left,
+        wanted_done,
+        wanted_missing,
+        resume: new_resume,
+        placement: new_placement,
+        placement_changed,
+    })
 }
 
 #[cfg(test)]

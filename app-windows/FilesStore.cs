@@ -199,6 +199,38 @@ sealed class FilesStore
         Redraw(id);
     }
 
+    internal void AskClearSkipped(string id)
+    {
+        Lists.AskClearSkipped(id);
+        Redraw(id);
+    }
+
+    internal void CancelClearSkipped(string id)
+    {
+        Lists.CancelClearSkipped(id);
+        Redraw(id);
+    }
+
+    /// <summary>Flushes any pending priority edits for <paramref name="id"/>, then deletes all disabled files from disk.</summary>
+    internal async Task ConfirmClearSkipped(string id)
+    {
+        if (flushTimers.Remove(id, out var t)) t.Stop();
+        Lists.CancelClearSkipped(id);
+        Redraw(id);
+        if (Lists.TakeEdits(id) is FileEdits pendingEdits)
+        {
+            if (pendingEdits.Ticked) app.Arrivals.UserReselected(id, (ulong)App.Now());
+            var sent = true;
+            try { await Task.Run(() => app.Core.SetFilePriorities(id, pendingEdits.Changes)); }
+            catch (Exception e) { sent = false; AppLog.Write($"file priorities of {Short(id)} not set: {CoreCalls.Message(e)}"); }
+            _ = Lists.Sent(id, sent);
+        }
+        try { await Task.Run(() => app.Core.ClearSkippedFiles(id)); }
+        catch (Exception e) { AppLog.Write($"clear skipped files of {Short(id)} failed: {CoreCalls.Message(e)}"); }
+        Edited?.Invoke();
+        await Load(id);
+    }
+
     /// <summary>The check of a row (and of the selection it is in).</summary>
     internal void ToggleCheck(string id, uint node)
     {

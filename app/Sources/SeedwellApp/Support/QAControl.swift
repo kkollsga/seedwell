@@ -847,6 +847,9 @@ import UserNotifications
             store.expand(row.id)
             store.openAllFolders(row.id)
         case "filter": store.setFilter(row.id, rest)
+        case "clear-ask": store.askClearSkipped(row.id)
+        case "clear-cancel": store.cancelClearSkipped(row.id)
+        case "clear-confirm": store.confirmClearSkipped(row.id)
         default:
             guard store.views[row.id]?.status == nil, store.isExpanded(row.id) else { return report("files: \(row.name) is not open") }
             let fileWords = rest.split(separator: " ", maxSplits: 1).map(String.init)

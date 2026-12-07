@@ -172,6 +172,8 @@ core_async! {
     in_order fn cancel_held_async = cancel_held "cancel_held" (id: String, keep_file: bool) -> Option<CancelNote>;
     /// Sets the priority of the listed files (indices from `files`).
     in_order fn set_file_priorities_async = set_file_priorities "set_file_priorities" (id: String, changes: Vec<FilePriorityChange>) -> Result<(), CoreError>;
+    /// Deletes every skipped (`Skip`) file of a torrent from disk (preserving shared boundary pieces in `.seedwell-partial`).
+    in_order fn clear_skipped_files_async = clear_skipped_files "clear_skipped_files" (id: String) -> Result<u32, CoreError>;
     /// Deletes the tracker log.
     in_order fn tracker_log_clear_async = tracker_log_clear "tracker_log_clear" ();
     /// The torrent proxy on or off (the shield icon's click with a key installed, SPEC §7H): the new model. Refused

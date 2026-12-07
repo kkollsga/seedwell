@@ -146,6 +146,9 @@ pub trait Backend: Send + Sync {
     /// Changes the priority of some files (padding files cannot be changed). A change while downloading
     /// starts or stops fetching at once; a finished torrent with a newly wanted file downloads again.
     fn set_file_priorities(&self, id: &str, changes: &[crate::types::FilePriorityChange]) -> Result<(), CoreError>;
+    /// Deletes every skipped (`Skip`) file of a torrent from disk (preserving tiny shared boundary pieces
+    /// in `.seedwell-partial` so adjacent wanted files stay verified and seedable). Returns how many files were cleared.
+    fn clear_skipped_files(&self, id: &str) -> Result<u32, CoreError>;
     /// A loopback URL for playing a file while it downloads (SPEC §7F). Selects the file if it was
     /// skipped; `complete` means the file finished and there is no URL.
     fn stream_url(&self, id: &str, file_index: u32) -> Result<StreamInfo, CoreError>;

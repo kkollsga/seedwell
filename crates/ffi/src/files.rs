@@ -236,55 +236,308 @@ pub(crate) fn search_fold(s: &str) -> String {
     out
 }
 
-/// Parsed file-filter query (used by both the chooser and the expanded file list): space-separated
-/// terms, folded via [`search_fold`]. A term starting with `-` (like `-bond` in `james -bond`)
-/// excludes paths containing that word; every other term must appear in the path. A bare `-` is
-/// ignored so typing `james -` before `bond` does not clear the current matches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CmpOp {
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+impl CmpOp {
+    fn eval_f64(self, lhs: f64, rhs: f64) -> bool {
+        match self {
+            CmpOp::Lt => lhs < rhs,
+            CmpOp::Le => lhs <= rhs,
+            CmpOp::Gt => lhs > rhs,
+            CmpOp::Ge => lhs >= rhs,
+        }
+    }
+
+    fn eval_u64(self, lhs: u64, rhs: u64) -> bool {
+        match self {
+            CmpOp::Lt => lhs < rhs,
+            CmpOp::Le => lhs <= rhs,
+            CmpOp::Gt => lhs > rhs,
+            CmpOp::Ge => lhs >= rhs,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NumericFilter {
+    /// Percentage downloaded (0.0..=100.0), stored as canonical IEEE-754 bits for `Eq`.
+    Percent(CmpOp, u64),
+    /// File size in bytes (SI decimal scale matching `display::bytes`).
+    Size(CmpOp, u64),
+}
+
+impl NumericFilter {
+    fn matches(self, length: u64, percent: f64) -> bool {
+        match self {
+            NumericFilter::Percent(op, bits) => op.eval_f64(percent, f64::from_bits(bits)),
+            NumericFilter::Size(op, bytes) => op.eval_u64(length, bytes),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FilterTerm {
+    Text(String),
+    Numeric(Vec<NumericFilter>),
+}
+
+impl FilterTerm {
+    fn matches(&self, folded: &str, length: u64, percent: f64) -> bool {
+        match self {
+            FilterTerm::Text(t) => folded.contains(t.as_str()),
+            FilterTerm::Numeric(fs) => fs.iter().all(|f| f.matches(length, percent)),
+        }
+    }
+
+    fn is_numeric(&self) -> bool {
+        matches!(self, FilterTerm::Numeric(_))
+    }
+}
+
+enum NumericParse {
+    Filters(Vec<NumericFilter>),
+    Incomplete,
+    NotNumeric,
+}
+
+/// Parses a chain of `<`/`>`/`<=`/`>=` numeric filters from an unquoted token, e.g.
+/// `<5%`, `>50%`, `>10%<20%`, `>5mb`, `>5mb<50mb`, `<500kb`, `>1.5gb`.
+/// Trailing incomplete prefixes (such as `>`, `<5`, `>5m`, `>10%<2`) are ignored while typing
+/// so the file list does not flash empty mid-keystroke.
+fn parse_numeric_chain(raw: &str) -> NumericParse {
+    if !raw.starts_with('<') && !raw.starts_with('>') {
+        return NumericParse::NotNumeric;
+    }
+    let lower = raw.to_ascii_lowercase();
+    let mut rest = lower.as_str();
+    let mut out = Vec::new();
+    let mut incomplete = false;
+
+    while !rest.is_empty() {
+        let (op, after_op) = if let Some(r) = rest.strip_prefix("<=") {
+            (CmpOp::Le, r)
+        } else if let Some(r) = rest.strip_prefix(">=") {
+            (CmpOp::Ge, r)
+        } else if let Some(r) = rest.strip_prefix('<') {
+            (CmpOp::Lt, r)
+        } else if let Some(r) = rest.strip_prefix('>') {
+            (CmpOp::Gt, r)
+        } else {
+            return NumericParse::NotNumeric;
+        };
+        if after_op.is_empty() {
+            incomplete = true;
+            break;
+        }
+        let mut idx = 0;
+        let mut saw_digit = false;
+        let mut saw_dot = false;
+        for (pos, ch) in after_op.char_indices() {
+            if ch.is_ascii_digit() {
+                saw_digit = true;
+                idx = pos + ch.len_utf8();
+            } else if ch == '.' && !saw_dot {
+                saw_dot = true;
+                idx = pos + ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        if !saw_digit {
+            return NumericParse::NotNumeric;
+        }
+        let num_str = &after_op[..idx];
+        let after_num = &after_op[idx..];
+        if after_num.is_empty() {
+            incomplete = true;
+            break;
+        }
+        let Ok(val) = num_str.parse::<f64>() else {
+            return NumericParse::NotNumeric;
+        };
+        if !val.is_finite() || val < 0.0 {
+            return NumericParse::NotNumeric;
+        }
+        if let Some(after_unit) = after_num.strip_prefix('%') {
+            let norm = if val == 0.0 { 0.0 } else { val };
+            out.push(NumericFilter::Percent(op, norm.to_bits()));
+            rest = after_unit;
+        } else if let Some(after_unit) = after_num.strip_prefix("kb") {
+            out.push(NumericFilter::Size(op, (val * 1_000.0).round() as u64));
+            rest = after_unit;
+        } else if let Some(after_unit) = after_num.strip_prefix("mb") {
+            out.push(NumericFilter::Size(op, (val * 1_000_000.0).round() as u64));
+            rest = after_unit;
+        } else if let Some(after_unit) = after_num.strip_prefix("gb") {
+            out.push(NumericFilter::Size(op, (val * 1_000_000_000.0).round() as u64));
+            rest = after_unit;
+        } else if let Some(after_unit) = after_num.strip_prefix("tb") {
+            out.push(NumericFilter::Size(op, (val * 1_000_000_000_000.0).round() as u64));
+            rest = after_unit;
+        } else if let Some(after_unit) = after_num.strip_prefix('b')
+            && (after_unit.is_empty() || after_unit.starts_with('<') || after_unit.starts_with('>'))
+        {
+            out.push(NumericFilter::Size(op, val.round() as u64));
+            rest = after_unit;
+        } else if matches!(after_num, "k" | "m" | "g" | "t") {
+            // User is midway through typing kb / mb / gb / tb.
+            incomplete = true;
+            break;
+        } else {
+            return NumericParse::NotNumeric;
+        }
+    }
+
+    if !out.is_empty() {
+        NumericParse::Filters(out)
+    } else if incomplete {
+        NumericParse::Incomplete
+    } else {
+        NumericParse::NotNumeric
+    }
+}
+
+/// Parsed file-filter query (used by both the chooser and the expanded file list): whitespace-separated
+/// terms, folded via [`search_fold`]. Quotes (`"..."`) keep spaces inside a single term (an unclosed
+/// quote runs to the end so live typing matches as you type).
+///
+/// - Plain terms are ANDed together (`dr no` matches paths containing both `dr` and `no`).
+/// - A term prefixed with `+` is ORed (`dr no +"tomorrow never dies"` matches `(dr AND no) OR
+///   "tomorrow never dies"`).
+/// - A term prefixed with `-` excludes matching paths (`-"dr no"` excludes paths containing `dr no`).
+/// - Unquoted `<`/`>` numeric terms filter by download percentage (`<5%`, `>50%`, `>10%<20%`) or
+///   file size (`>5mb`, `<500kb`, `>1.5gb`, `>5mb<50mb`), using the decimal KB/MB/GB scale shown in
+///   the size column.
+/// - Bare `-`, `+`, `""`, `-"`, `+"`, and incomplete numeric prefixes (`>`, `>5m`) are ignored while typing.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct SearchQuery {
-    includes: Vec<String>,
-    excludes: Vec<String>,
+    includes: Vec<FilterTerm>,
+    ors: Vec<FilterTerm>,
+    excludes: Vec<FilterTerm>,
 }
 
 impl SearchQuery {
     pub(crate) fn parse(text: &str) -> Self {
         let mut includes = Vec::new();
+        let mut ors = Vec::new();
         let mut excludes = Vec::new();
-        for tok in text.split_whitespace() {
-            if let Some(rest) = tok.strip_prefix('-') {
-                if !rest.is_empty() {
-                    let f = search_fold(rest);
-                    if !f.is_empty() {
-                        excludes.push(f);
+        let mut chars = text.chars().peekable();
+        while let Some(&c) = chars.peek() {
+            if c.is_whitespace() {
+                chars.next();
+                continue;
+            }
+            let kind = match c {
+                '-' | '+' => {
+                    chars.next();
+                    Some(c)
+                }
+                _ => None,
+            };
+            let mut raw = String::new();
+            let mut quoted = false;
+            while let Some(&ch) = chars.peek() {
+                if ch.is_whitespace() {
+                    break;
+                }
+                if ch == '"' {
+                    quoted = true;
+                    chars.next();
+                    for q in chars.by_ref() {
+                        if q == '"' {
+                            break;
+                        }
+                        raw.push(q);
+                    }
+                } else {
+                    raw.push(ch);
+                    chars.next();
+                }
+            }
+            let term = if !quoted {
+                match parse_numeric_chain(&raw) {
+                    NumericParse::Filters(fs) => Some(FilterTerm::Numeric(fs)),
+                    NumericParse::Incomplete => None,
+                    NumericParse::NotNumeric => {
+                        let f = search_fold(&raw);
+                        (!f.is_empty()).then_some(FilterTerm::Text(f))
                     }
                 }
             } else {
-                let f = search_fold(tok);
-                if !f.is_empty() {
-                    includes.push(f);
-                }
+                let f = search_fold(&raw);
+                (!f.is_empty()).then_some(FilterTerm::Text(f))
+            };
+            let Some(term) = term else { continue };
+            match kind {
+                Some('-') => excludes.push(term),
+                Some('+') => ors.push(term),
+                _ => includes.push(term),
             }
         }
-        Self { includes, excludes }
+        Self { includes, ors, excludes }
     }
 
     pub(crate) fn is_active(&self) -> bool {
-        !self.includes.is_empty() || !self.excludes.is_empty()
+        !self.includes.is_empty() || !self.ors.is_empty() || !self.excludes.is_empty()
     }
 
-    /// Whether `folded` (already passed through [`search_fold`]) satisfies every include and
-    /// exclude term.
-    pub(crate) fn matches(&self, folded: &str) -> bool {
-        self.includes.iter().all(|t| folded.contains(t.as_str()))
-            && self.excludes.iter().all(|t| !folded.contains(t.as_str()))
+    fn has_numeric(&self) -> bool {
+        self.includes.iter().any(FilterTerm::is_numeric)
+            || self.ors.iter().any(FilterTerm::is_numeric)
+            || self.excludes.iter().any(FilterTerm::is_numeric)
     }
 
-    /// True when every path matching `self` is guaranteed to have matched `prev`, so the chooser
-    /// can search only within `prev`'s matches.
+    /// Whether a file (`folded` path, byte `length`, download `percent` in `0.0..=100.0`) satisfies the query.
+    pub(crate) fn matches_file(&self, folded: &str, length: u64, percent: f64) -> bool {
+        if self.excludes.iter().any(|t| t.matches(folded, length, percent)) {
+            return false;
+        }
+        // When `+` OR terms are text-only (e.g. `dr no +"tomorrow never dies" >500mb`), any unprefixed
+        // numeric filters constrain both branches so size/percent filters apply to every OR match too.
+        let text_only_ors = !self.ors.is_empty() && self.ors.iter().all(|t| !t.is_numeric());
+        if text_only_ors && self.includes.iter().any(FilterTerm::is_numeric) {
+            if !self.includes.iter().filter(|t| t.is_numeric()).all(|t| t.matches(folded, length, percent)) {
+                return false;
+            }
+            let text_inc: Vec<&FilterTerm> = self.includes.iter().filter(|t| !t.is_numeric()).collect();
+            return if text_inc.is_empty() {
+                self.ors.iter().any(|t| t.matches(folded, length, percent))
+            } else {
+                text_inc.iter().all(|t| t.matches(folded, length, percent))
+                    || self.ors.iter().any(|t| t.matches(folded, length, percent))
+            };
+        }
+        match (self.includes.is_empty(), self.ors.is_empty()) {
+            (true, true) => true,
+            (false, true) => self.includes.iter().all(|t| t.matches(folded, length, percent)),
+            (true, false) => self.ors.iter().any(|t| t.matches(folded, length, percent)),
+            (false, false) => {
+                self.includes.iter().all(|t| t.matches(folded, length, percent))
+                    || self.ors.iter().any(|t| t.matches(folded, length, percent))
+            }
+        }
+    }
+
+    /// True when every file matching `self` is guaranteed to have matched `prev`, so the chooser
+    /// can search only within `prev`'s matches. Disabled when either query uses `+` OR or numeric filters.
     pub(crate) fn narrows(&self, prev: &Self) -> bool {
-        prev.is_active()
-            && prev.includes.iter().all(|p| self.includes.iter().any(|n| n.contains(p.as_str())))
-            && prev.excludes.iter().all(|p| self.excludes.iter().any(|n| p.contains(n.as_str())))
+        if !prev.is_active() || !self.ors.is_empty() || !prev.ors.is_empty() || self.has_numeric() || prev.has_numeric() {
+            return false;
+        }
+        fn text_of(t: &FilterTerm) -> Option<&str> {
+            match t {
+                FilterTerm::Text(s) => Some(s.as_str()),
+                FilterTerm::Numeric(_) => None,
+            }
+        }
+        prev.includes.iter().filter_map(text_of).all(|p| self.includes.iter().filter_map(text_of).any(|n| n.contains(p)))
+            && prev.excludes.iter().filter_map(text_of).all(|p| self.excludes.iter().filter_map(text_of).any(|n| p.contains(n)))
     }
 }
 
@@ -693,6 +946,21 @@ impl Tree {
         (n.file_count, n.wanted_count)
     }
 
+    /// Byte length of `id` (a file's size, or sum below a folder).
+    pub(crate) fn node_length(&self, id: usize) -> u64 {
+        self.nodes[id].length
+    }
+
+    /// Downloaded percentage (`0.0..=100.0`) of file node `id`.
+    pub(crate) fn node_percent(&self, id: usize) -> f64 {
+        let n = &self.nodes[id];
+        if n.length == 0 {
+            100.0
+        } else {
+            (n.done as f64 / n.length as f64) * 100.0
+        }
+    }
+
     /// Bytes of the wanted files at or below the node.
     pub(crate) fn wanted_length(&self, id: usize) -> u64 {
         self.nodes[id].wanted_length
@@ -728,22 +996,83 @@ impl Tree {
             return out;
         }
         // A filter shows the files whose path satisfies the query, with the folders above them open.
+        // Folder check and priority reflect ONLY the visible matching files below that folder.
         let mut hit = vec![false; self.nodes.len()];
+        let mut vis_total = vec![0u32; self.nodes.len()];
+        let mut vis_wanted = vec![0u32; self.nodes.len()];
+        let mut vis_prio_mask = vec![0u8; self.nodes.len()];
         for (i, n) in self.nodes.iter().enumerate() {
-            if !n.is_folder() && keep(i) && query.matches(&search_fold(&n.path)) {
+            if !n.is_folder() && keep(i) && query.matches_file(&search_fold(&n.path), n.length, self.node_percent(i)) {
+                let wanted = n.prio() != FilePriority::Skip;
+                let mask = match n.prio() {
+                    FilePriority::Low => 1,
+                    FilePriority::Normal => 2,
+                    FilePriority::High => 4,
+                    FilePriority::Skip => 0,
+                };
                 let mut p = i;
-                while p > 0 && !hit[p] {
+                while p > 0 {
                     hit[p] = true;
+                    vis_total[p] += 1;
+                    if wanted {
+                        vis_wanted[p] += 1;
+                    }
+                    vis_prio_mask[p] |= mask;
                     p = self.nodes[p].parent;
                 }
             }
         }
         let mut stack: Vec<(usize, u32)> = self.top().iter().rev().filter(|&&i| hit[i]).map(|&i| (i, 0)).collect();
         while let Some((id, depth)) = stack.pop() {
-            out.push(self.row(id, depth, self.nodes[id].is_folder()));
+            let mut r = self.row(id, depth, self.nodes[id].is_folder());
+            if r.is_folder {
+                r.check = if vis_wanted[id] == 0 {
+                    FileCheck::Off
+                } else if vis_wanted[id] == vis_total[id] {
+                    FileCheck::On
+                } else {
+                    FileCheck::Mixed
+                };
+                r.priority = match vis_prio_mask[id] {
+                    0 => Some(FilePriority::Skip),
+                    1 => Some(FilePriority::Low),
+                    2 => Some(FilePriority::Normal),
+                    4 => Some(FilePriority::High),
+                    _ => None,
+                };
+                r.priority_label = priority_label(r.priority);
+            }
+            out.push(r);
             stack.extend(self.nodes[id].children.iter().rev().filter(|&&c| hit[c]).map(|&c| (c, depth + 1)));
         }
         out
+    }
+
+    /// File nodes at or below `roots` that match the active `filter` (and `selected_only` when set).
+    /// Used when a filter is active so clicking/toggling a parent folder only affects its visible files.
+    pub(crate) fn matching_file_nodes(&self, roots: &[usize], filter: &str, selected_only: bool) -> Vec<usize> {
+        let query = SearchQuery::parse(filter);
+        self.file_nodes(roots)
+            .into_iter()
+            .filter(|&id| {
+                let n = &self.nodes[id];
+                (!selected_only || n.prio() != FilePriority::Skip)
+                    && (!query.is_active() || query.matches_file(&search_fold(&n.path), n.length, self.node_percent(id)))
+            })
+            .collect()
+    }
+
+    /// Disabled (`Skip`) files that currently have downloaded bytes on disk: `(file_count, total_done_bytes)`.
+    pub(crate) fn clearable_skipped(&self) -> (u32, u64) {
+        let mut count = 0u32;
+        let mut bytes = 0u64;
+        for n in self.nodes.iter().skip(1) {
+            if !n.is_folder() && n.prio() == FilePriority::Skip && n.done > 0 {
+                count += 1;
+                bytes = bytes.saturating_add(n.done);
+            }
+        }
+        (count, bytes)
     }
 
     /// The node whose children are the menu's top level: a lone wrapper folder ("Show.S01/") is stepped into.

@@ -90,7 +90,11 @@ import os
 
     private func makeWindow() -> LibraryModel {
         let model = LibraryModel(core: commands.core, library: library)
-        model.editing = { [commands] in commands.favorites.target != nil || commands.favorites.removal != nil }
+        model.editing = { [weak self, commands] in
+            commands.favorites.target != nil
+                || commands.favorites.removal != nil
+                || self?.window?.firstResponder is NSText
+        }
         model.onSnapshot = { [commands] in commands.arrivals.note($0) }
         let host = NSHostingController(rootView: MainWindowView(model: model, commands: commands, settings: settings, nav: nav))
         let w = NSWindow(contentViewController: host)
