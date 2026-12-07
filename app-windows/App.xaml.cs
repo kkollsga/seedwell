@@ -736,7 +736,8 @@ public partial class App : Application
         {
             case ("chooser", "show") when Torrent(arg(2)) is string t:
                 ChooserDialog.Show(this, t);
-                await Until(() => ChooserDialog.Open?.TorrentId == t && ChooserDialog.Open.QaShown);
+                if (!await Until(() => ChooserDialog.Open?.TorrentId == t && ChooserDialog.Open.QaShown, 5000))
+                    throw new InvalidOperationException($"chooser dialog did not open (xamlRoot {LibraryWindow.Content?.XamlRoot is not null})");
                 break;
             case ("chooser", "close"): ChooserDialog.Open?.Close(); await Until(() => ChooserDialog.Open is null); break;
             // focus-first: its first button takes the keyboard. focused: what has it.
@@ -1433,8 +1434,22 @@ public partial class App : Application
         {
             switch (verb)
             {
-                case "window": ShowMainWindow(); break;
-                case "menu": flyout?.Toggle(); break;
+                case "window":
+                    ShowMainWindow();
+                    if (!await Until(() => LibraryWindow.Content?.XamlRoot is not null, 5000))
+                        throw new InvalidOperationException("library window XamlRoot did not initialize");
+                    await Quiet.Settle(LibraryWindow.Content);
+                    result = $"shown, xamlRoot {LibraryWindow.Content?.XamlRoot is not null}";
+                    break;
+                case "menu":
+                    flyout?.Toggle();
+                    if (flyout?.IsOpen == true)
+                    {
+                        if (!await Until(() => flyout.RootElement.XamlRoot is not null, 5000))
+                            throw new InvalidOperationException("flyout XamlRoot did not initialize");
+                        await Quiet.Settle(flyout.RootElement);
+                    }
+                    break;
                 case "place":
                     Library.SelectPlace(Arg(1) switch
                     {
@@ -1545,10 +1560,13 @@ public partial class App : Application
                     var menuItems = QaMenuItems(Library.SidebarMenu(chatPlace)).ToArray();
                     if (menuItems.FirstOrDefault(i => i.Command.GetType().Name.Equals(Arg(2), StringComparison.OrdinalIgnoreCase) && (Arg(3).Length == 0 || i.Title.Equals(string.Join(' ', w.Skip(3)), StringComparison.OrdinalIgnoreCase))) is SidebarMenuEntry.Item entry)
                     {
+                        ChatDialogs.LastError = null;
                         pane.RunSidebarCommand(entry.Command, chatPlace);
                         // Mute and the like are queued: what they did shows once they returned.
                         await CoreCalls.Idle();
-                        if (ChatDialogs.Shown is not null) await Until(() => ChatDialogs.QaShown || ChatDialogs.Shown is null);
+                        if (ChatDialogs.LastError is string sidebarErr) throw new InvalidOperationException(sidebarErr);
+                        if (ChatDialogs.Shown is not null && !await Until(() => ChatDialogs.QaShown || ChatDialogs.Shown is null, 5000))
+                            throw new InvalidOperationException("chat dialog did not open");
                     }
                     else { result = $"no such entry (the menu has {string.Join(", ", menuItems.Select(i => i.Command.GetType().Name))})"; break; }
                     var now = Core.ChatChannels().FirstOrDefault(c => c.Id == channel.Id);
@@ -1565,9 +1583,12 @@ public partial class App : Application
                         result = $"no such entry (the menu has {string.Join(", ", groupItems.Select(i => $"{i.Command.GetType().Name} {i.Title}"))})";
                         break;
                     }
+                    ChatDialogs.LastError = null;
                     pane.RunSidebarCommand(groupEntry.Command, null, qaGroup.Id);
                     await CoreCalls.Idle();
-                    if (ChatDialogs.Shown is not null) await Until(() => ChatDialogs.QaShown || ChatDialogs.Shown is null);
+                    if (ChatDialogs.LastError is string groupErr) throw new InvalidOperationException(groupErr);
+                    if (ChatDialogs.Shown is not null && !await Until(() => ChatDialogs.QaShown || ChatDialogs.Shown is null, 5000))
+                        throw new InvalidOperationException("chat dialog did not open");
                     pane.Refresh();
                     await Quiet.Settle(LibraryWindow.Content);
                     result = $"rows {pane.QaSidebarRows()}";
@@ -1618,19 +1639,29 @@ public partial class App : Application
                     var direct = Core.ChatDirects().FirstOrDefault(d => d.Name.Contains(Arg(1), StringComparison.OrdinalIgnoreCase));
                     if (direct is null) { result = "no such conversation"; break; }
                     ChatDialogs.Show(SeedwellFfiMethods.ChatDeleteConversationDialog(direct.Name), null, direct.DeviceId);
-                    if (ChatDialogs.Shown is not null) await Until(() => ChatDialogs.QaShown || ChatDialogs.Shown is null);
+                    if (ChatDialogs.LastError is string delErr) throw new InvalidOperationException(delErr);
+                    if (ChatDialogs.Shown is not null && !await Until(() => ChatDialogs.QaShown || ChatDialogs.Shown is null, 5000))
+                        throw new InvalidOperationException("delete-conversation dialog did not open");
                     break;
                 // A channel's Wake Command… (in the conversation page's ⋯ menu on the Mac; no menu on Windows yet).
                 case "wake-command":
                     var wakeChannel = Core.ChatChannels().FirstOrDefault(c => c.Name.Contains(Arg(1), StringComparison.OrdinalIgnoreCase));
                     if (wakeChannel is null) { result = "no such channel"; break; }
                     ChatDialogs.Show(SeedwellFfiMethods.ChatWakeCommandDialog(wakeChannel), wakeChannel);
-                    if (ChatDialogs.Shown is not null) await Until(() => ChatDialogs.QaShown || ChatDialogs.Shown is null);
+                    if (ChatDialogs.LastError is string wakeErr) throw new InvalidOperationException(wakeErr);
+                    if (ChatDialogs.Shown is not null && !await Until(() => ChatDialogs.QaShown || ChatDialogs.Shown is null, 5000))
+                        throw new InvalidOperationException("wake-command dialog did not open");
                     break;
                 // The New Channel window: open [link] | mode new|join | name <text> | link <text> | agents yes|no |
                 // start | cancel | status.
                 case "new-channel":
-                    if (Arg(1) == "open") { NewChannelDialog.Show(this, w.Length > 2 ? w[2] : null); await Until(() => NewChannelDialog.Open?.QaShown == true); await Quiet.Settle(LibraryWindow.Content); }
+                    if (Arg(1) == "open")
+                    {
+                        NewChannelDialog.Show(this, w.Length > 2 ? w[2] : null);
+                        if (!await Until(() => NewChannelDialog.Open?.QaShown == true, 5000))
+                            throw new InvalidOperationException($"new-channel dialog did not open (xamlRoot {LibraryWindow.Content?.XamlRoot is not null})");
+                        await Quiet.Settle(LibraryWindow.Content);
+                    }
                     else if (NewChannelDialog.Open is not NewChannelDialog nc) { result = "not open"; break; }
                     else switch (Arg(1))
                     {
@@ -1958,7 +1989,13 @@ public partial class App : Application
                 // Add Folder: open [link] | mode local|shared | folder <path> | link <text> | location <path> | parent <path> |
                 // devices on|off | readonly on|off | ondemand on|off | start | cancel | status.
                 case "add-folder":
-                    if (Arg(1) == "open") { AddFolderDialog.Show(this, w.Length > 2 ? w[2] : null); await Until(() => AddFolderDialog.Open?.QaShown == true); await Quiet.Settle(LibraryWindow.Content); }
+                    if (Arg(1) == "open")
+                    {
+                        AddFolderDialog.Show(this, w.Length > 2 ? w[2] : null);
+                        if (!await Until(() => AddFolderDialog.Open?.QaShown == true, 5000))
+                            throw new InvalidOperationException($"add-folder dialog did not open (xamlRoot {LibraryWindow.Content?.XamlRoot is not null})");
+                        await Quiet.Settle(LibraryWindow.Content);
+                    }
                     else if (AddFolderDialog.Open is not AddFolderDialog af) { result = "not open"; break; }
                     else switch (Arg(1))
                     {
@@ -1993,7 +2030,13 @@ public partial class App : Application
                 // A folder's Edit dialog: open <folder> | name <text> | pause on|off | lan on|off | devices on|off | readonly on|off | ondemand on|off |
                 // options on|off | parent <path> | share | save | cancel | status.
                 case "edit-folder":
-                    if (Arg(1) == "open") { EditFolderDialog.Show(this, FolderId(Arg(2))); await Until(() => EditFolderDialog.Open?.QaShown == true); await Quiet.Settle(LibraryWindow.Content); }
+                    if (Arg(1) == "open")
+                    {
+                        EditFolderDialog.Show(this, FolderId(Arg(2)));
+                        if (!await Until(() => EditFolderDialog.Open?.QaShown == true, 5000))
+                            throw new InvalidOperationException($"edit-folder dialog did not open (xamlRoot {LibraryWindow.Content?.XamlRoot is not null})");
+                        await Quiet.Settle(LibraryWindow.Content);
+                    }
                     else if (EditFolderDialog.Open is not EditFolderDialog ef) { result = "not open"; break; }
                     else switch (Arg(1))
                     {
@@ -2103,6 +2146,8 @@ public partial class App : Application
                     if (pane.Model?.Page != LibraryPage.FolderSync) { Library.SelectPlace(new LibraryPlace.FolderSync()); pane.Refresh(); }
                     if (pane.SyncPage is not FolderSyncPage sp || sp.Chosen is not string folderId) { result = "no folder"; break; }
                     EditFolderDialog.Show(this, folderId);
+                    if (!await Until(() => EditFolderDialog.Open?.QaShown == true, 5000))
+                        throw new InvalidOperationException($"edit-folder dialog did not open for follow (xamlRoot {LibraryWindow.Content?.XamlRoot is not null})");
                     await Quiet.Settle(LibraryWindow.Content);
                     if (EditFolderDialog.Open is not EditFolderDialog fe) { result = "no edit dialog"; break; }
                     fe.QaAllDevices(Arg(1) == "on");
@@ -2120,14 +2165,22 @@ public partial class App : Application
                 case "proxy-find-faster": await Proxy.FindFaster(); result = Proxy.QaDescribe(); break;
                 case "proxy-country": await Proxy.SetCountry(Arg(1)); result = Proxy.QaDescribe(); break;
                 case "proxy-sheet":
+                    if (LibraryWindow.Content?.XamlRoot is not XamlRoot sheetRoot)
+                        throw new InvalidOperationException("no XamlRoot for proxy-sheet (call 'window' first)");
                     var sheetDir = Path.Combine(Path.GetDirectoryName(foldsFile) ?? "", "qa");
                     Directory.CreateDirectory(sheetDir);
-                    result = await ProxySheet.Save(LibraryWindow.Content.XamlRoot, Path.Combine(sheetDir, "proxy-shield-win.png"));
+                    result = await ProxySheet.Save(sheetRoot, Path.Combine(sheetDir, "proxy-shield-win.png"));
                     break;
                 // The tray flyout's shield: open | close | shot <name> | status (it stays open while a QA run has no focus to lose).
                 case "proxy-flyout":
                     if (flyout is null) { result = "no flyout"; break; }
-                    if (Arg(1) == "open") { flyout.OpenPinned(false); await Quiet.Settle(flyout.RootElement); }
+                    if (Arg(1) == "open")
+                    {
+                        flyout.OpenPinned(false);
+                        if (!await Until(() => flyout.RootElement.XamlRoot is not null, 5000))
+                            throw new InvalidOperationException("proxy-flyout XamlRoot did not initialize");
+                        await Quiet.Settle(flyout.RootElement);
+                    }
                     if (Arg(1) == "close") flyout.Hide();
                     if (Arg(1) == "shot")
                     {
@@ -2220,6 +2273,8 @@ public partial class App : Application
                 case "update-install": Updater.Install(); break;
                 case "update-status": result = $"status \"{Updater.Updates.Model(Now()).Status}\", on offer {Updater.Updates.AvailableVersion() ?? "none"}, version {Updater.Updates.CurrentVersion()}"; break;
                 case "shot":
+                    if (Arg(2) == "dialog" && LibraryWindow.Content?.XamlRoot is null)
+                        throw new InvalidOperationException("no XamlRoot for dialog shot");
                     pane.Refresh();
                     await Quiet.Settle(LibraryWindow.Content);
                     var file = Path.Combine(Path.GetDirectoryName(foldsFile) ?? "", "qa", $"{Arg(1)}.png");

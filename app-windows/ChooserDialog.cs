@@ -74,8 +74,7 @@ sealed class ChooserDialog
             app.ShowTransfer(id);
             return;
         }
-        app.ShowMainWindow();
-        if (app.LibraryWindow.Content?.XamlRoot is not XamlRoot root) return;
+        if (await AddFolderDialog.Root(app) is not XamlRoot root) return;
         var d = new ChooserDialog(app, id, root);
         Open = d;
         d.Redraw();

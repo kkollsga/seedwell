@@ -66,7 +66,7 @@ sealed class NewChannelDialog
     /// </summary>
     internal static async void Show(App app, string? prefill)
     {
-        if (Open is not null || app.LibraryWindow.Content.XamlRoot is not XamlRoot root)
+        if (Open is not null || await AddFolderDialog.Root(app) is not XamlRoot root || Open is not null)
         {
             return;
         }

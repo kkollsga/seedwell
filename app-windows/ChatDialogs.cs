@@ -33,6 +33,9 @@ sealed class ChatDialogs
     /// <summary>Its popup has opened and laid out (QA).</summary>
     internal bool QaShown { get; private set; }
 
+    /// <summary>Why the last <see cref="Show"/> could not open (QA fast-fail).</summary>
+    internal string? LastError { get; set; }
+
     /// <summary>Waits until the current dialog's <see cref="ContentDialog.ShowAsync"/> has finished closing (QA).</summary>
     internal Task WaitClosed() => showing ?? Task.CompletedTask;
 
@@ -43,8 +46,16 @@ sealed class ChatDialogs
     /// </summary>
     internal void Show(ChatDialog d, SyncChannel? channel, string? deviceId = null, string? groupId = null)
     {
-        if (open is not null || app.LibraryWindow.Content.XamlRoot is not XamlRoot root)
+        LastError = null;
+        if (open is not null)
         {
+            LastError = $"chat dialog {d.Kind} refused: another chat dialog is already open";
+            return;
+        }
+        if (app.LibraryWindow.Content?.XamlRoot is not XamlRoot root)
+        {
+            LastError = $"chat dialog {d.Kind} failed: no XamlRoot";
+            AppLog.Write(LastError);
             return;
         }
         var content = new StackPanel { Spacing = 10, MinWidth = 360 };

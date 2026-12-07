@@ -462,11 +462,16 @@ function Qa([string]$dir, [string[]]$words, [int]$ms = 10000) {
   # (The app's QaSaid: what a credential field is given never reaches the log.)
   $said = if ($words[0] -eq 'proxy-window' -and $words[1] -in 'fill', 'custom', 'copied', 'last') { "proxy-window $($words[1]) ***" } else { $words -join ' ' }
   try {
-    return [QaPipeClient]::Send("$dir\state", $words, $ms)
+    $reply = [QaPipeClient]::Send("$dir\state", $words, $ms)
   } catch {
     $msg = if ($_.Exception.InnerException) { $_.Exception.InnerException.Message } else { $_.Exception.Message }
     Fail "qa pipe ($said) failed: $msg"
   }
+  # Guard against the fast-pipe XamlRoot race: `window` must never return before LibraryWindow.Content.XamlRoot is ready.
+  if ($words.Count -eq 1 -and $words[0] -eq 'window' -and $reply -notmatch 'xamlRoot True') {
+    Fail "qa window returned without a ready XamlRoot: $reply"
+  }
+  $reply
 }
 
 # Folder sync starts in the background, a moment after the core answers.

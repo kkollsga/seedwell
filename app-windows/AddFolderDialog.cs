@@ -108,8 +108,11 @@ sealed class AddFolderDialog
         if (content.XamlRoot is null)
         {
             var loaded = new TaskCompletionSource();
-            content.Loaded += (_, _) => loaded.TrySetResult();
+            RoutedEventHandler? onLoaded = null;
+            onLoaded = (_, _) => { content.Loaded -= onLoaded; loaded.TrySetResult(); };
+            content.Loaded += onLoaded;
             await Task.WhenAny(loaded.Task, Task.Delay(3000));
+            content.Loaded -= onLoaded;
         }
         return content.XamlRoot;
     }
