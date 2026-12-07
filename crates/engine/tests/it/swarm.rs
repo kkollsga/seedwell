@@ -151,3 +151,39 @@ async fn priorities_changed_mid_download_and_after_finishing() {
     let extra = after.downloaded_total - before.downloaded_total;
     assert!(extra <= t.files[big].1.len() as u64 + 2 * 1_048_576, "only the new file was fetched, got {extra} bytes");
 }
+
+/// Failure: multiple seeders feeding a download-limited leecher push download speed above the
+/// configured global download limit (the old post-read debt model let concurrent peers overrun the cap).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn global_download_limit_holds_across_multiple_seeders() {
+    let t = standard_torrent(12_000_000, None, false, 49);
+    let mut seeders = Vec::new();
+    for _ in 0..4 {
+        let s = node(|_| {}).await;
+        t.write_to(s.dir.path());
+        s.h.add_torrent_file(t.bytes.clone(), AddOptions::default()).await.unwrap();
+        wait_done(&s, &t.id, 30).await;
+        seeders.push(s);
+    }
+    let peers: Vec<_> = seeders.iter().map(Node::addr).collect();
+    let cap = 600_000u64;
+    let leech = node(|c| c.down_limit = Some(cap)).await;
+    leech
+        .h
+        .add_torrent_file(t.bytes.clone(), AddOptions { peers, ..Default::default() })
+        .await
+        .unwrap();
+    wait_for("downloading from multiple peers", 20, || async {
+        let r = leech.row(&t.id).await?;
+        (r.peers >= 2 && r.done_bytes > 500_000).then_some(())
+    })
+    .await;
+    let (b0, t0) = (leech.row(&t.id).await.unwrap().done_bytes, Instant::now());
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let b1 = leech.row(&t.id).await.unwrap().done_bytes;
+    let avg = (b1.saturating_sub(b0)) as f64 / t0.elapsed().as_secs_f64();
+    assert!(
+        avg <= cap as f64 * 1.15 && avg >= cap as f64 * 0.70,
+        "global down limit {cap} B/s with 4 seeders: measured {avg:.0} B/s"
+    );
+}

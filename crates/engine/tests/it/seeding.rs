@@ -598,8 +598,8 @@ async fn peers_reaching_a_waking_torrent_are_answered_at_once_and_served() {
 
 /// A seeder does not chase every address it was handed all at once. Forty silent hosts (accept, never
 /// answer) were once enough to hold 32 connection slots for as long as the torrent seeded, with nothing
-/// connected: now at most `SEED_MAX_CONNECTING` (8) attempts of a seeding torrent are in flight (addresses
-/// that are not news, like these, get no boost: the reserve of 4, then one per 2 s), and the connection
+/// connected: now at most `SEED_MAX_CONNECTING` (16) attempts of a seeding torrent are in flight (addresses
+/// that are not news, like these, get no boost: the reserve of 4, then one per 1 s), and the connection
 /// count shows only what is connected.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_seeder_does_not_chase_every_address() {
@@ -628,11 +628,11 @@ async fn a_seeder_does_not_chase_every_address() {
     let dialled = accepted.load(Ordering::Relaxed);
     let totals = seeder.h.totals().await.unwrap();
     eprintln!("dialled {dialled} silent hosts in 6 s; totals {totals:?}");
-    assert!((1..=8).contains(&dialled), "dialled {dialled} of 40");
-    assert!(totals.half_open <= 8, "{totals:?}");
+    assert!((1..=16).contains(&dialled), "dialled {dialled} of 40");
+    assert!(totals.half_open <= 16, "{totals:?}");
     assert_eq!(totals.connections, 0, "nothing is connected: {totals:?}");
     let snap = seeder.h.snapshot().await.unwrap();
-    assert_eq!((snap.connections, snap.connecting <= 8), (0, true));
+    assert_eq!((snap.connections, snap.connecting <= 16), (0, true));
 
     // One real (idle) leecher: exactly one connection, and it is not "connecting".
     let mut s = TcpStream::connect(seeder.addr()).await.unwrap();
@@ -903,7 +903,7 @@ async fn a_download_redials_the_address_it_reached_a_peer_at() {
     let leech = node(|_| {}).await;
     let id = [b'!'; 20];
     assert!(id < leech.h.peer_id(), "the download's id is the greater: it keeps its own dial");
-    let unreachable = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port();
+    let unreachable = closed_port(&[std::net::Ipv4Addr::LOCALHOST.into()]);
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let opts = AddOptions { peers: vec![l.local_addr().unwrap()], ..AddOptions::default() };
     leech.h.add_torrent_file(t.bytes.clone(), opts).await.unwrap();
@@ -1057,4 +1057,103 @@ async fn a_leecher_left_choked_gets_the_slot_a_finished_leecher_frees() {
         let waited = c.unchoked_at.saturating_duration_since(freed);
         assert!(waited < Duration::from_millis(1500), "the third leecher got the slot {waited:?} after it was freed");
     }
+}
+
+/// Failure: Hot -> Warm does not reset `last_demand`, so a torrent demoting from Hot to Warm
+/// immediately double-demotes to Cold on the next tick (Warm lasts 0 s instead of `warm_to_cold`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hot_to_warm_gives_warm_its_full_lifetime_before_cold() {
+    let seeder = node(|c| {
+        c.tiers.hot_to_warm = Duration::from_secs(2);
+        c.tiers.warm_to_cold = Duration::from_secs(8);
+    })
+    .await;
+    let t = standard_torrent(64 * 1024, None, false, 140);
+    t.write_to(seeder.dir.path());
+    seeder.h.add_torrent_file(t.bytes.clone(), AddOptions::default()).await.unwrap();
+    wait_done(&seeder, &t.id, 30).await;
+    // Wait for Hot -> Warm after ~2 s; then verify Warm stays alive for at least 2 s (well short of warm_to_cold = 8 s,
+    // leaving plenty of scheduling headroom under CI load).
+    wait_for("Hot -> Warm", 15, || async {
+        let snap = seeder.h.snapshot().await.ok()?;
+        let row = snap.rows.iter().find(|r| r.id == t.id)?;
+        (row.tier == seedwell_engine::Tier::Warm).then_some(())
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let snap = seeder.h.snapshot().await.unwrap();
+    let row = snap.rows.iter().find(|r| r.id == t.id).unwrap();
+    assert_eq!(row.tier, seedwell_engine::Tier::Warm, "Warm must not immediately double-demote to Cold");
+    // After the full warm_to_cold (8 s), it demotes to Cold.
+    wait_for("Warm -> Cold", 20, || async {
+        let snap = seeder.h.snapshot().await.ok()?;
+        let row = snap.rows.iter().find(|r| r.id == t.id)?;
+        (row.tier == seedwell_engine::Tier::Cold).then_some(())
+    })
+    .await;
+}
+
+/// Failure: when global `max_connections` is full of idle/uninterested peers on another seeding
+/// torrent, an incoming leecher on a second torrent is flat-out refused (`Refusal::Busy`) instead
+/// of being accepted while an idle peer is evicted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn global_connection_cap_evicts_idle_seeding_peer_for_incoming_leecher() {
+    let seeder = node(|c| {
+        c.max_connections = 2;
+        c.max_connections_per_torrent = 2;
+    })
+    .await;
+    let t1 = standard_torrent(64 * 1024, None, false, 141);
+    let t2 = standard_torrent(64 * 1024, None, false, 142);
+    for t in [&t1, &t2] {
+        t.write_to(seeder.dir.path());
+        seeder.h.add_torrent_file(t.bytes.clone(), AddOptions::default()).await.unwrap();
+        wait_done(&seeder, &t.id, 30).await;
+    }
+    // Fill global max_connections (2) with idle, uninterested peers on t1.
+    let mut idle_peers = Vec::new();
+    for i in 0..2u8 {
+        let mut s = TcpStream::connect(seeder.addr()).await.unwrap();
+        let mut hs = vec![19u8];
+        hs.extend(b"BitTorrent protocol");
+        hs.extend([0u8; 8]);
+        hs.extend(t1.id);
+        let mut pid = *b"-TR4130-idlepeer0000";
+        pid[19] = b'0' + i;
+        hs.extend(pid);
+        s.write_all(&hs).await.unwrap();
+        let mut theirs = [0u8; 68];
+        s.read_exact(&mut theirs).await.unwrap();
+        idle_peers.push(s);
+    }
+    wait_for("2 idle peers connected on t1", 10, || async {
+        (seeder.h.totals().await.ok()?.connections == 2).then_some(())
+    })
+    .await;
+    // Wait past `evict_for_newcomer`'s 10 s idle grace so t1's uninterested peers are eligible for eviction.
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    // Now an interested leecher connects to t2 even though global max_connections == 2 is full.
+    let mut s = TcpStream::connect(seeder.addr()).await.unwrap();
+    let mut hs = vec![19u8];
+    hs.extend(b"BitTorrent protocol");
+    hs.extend([0u8; 8]);
+    hs.extend(t2.id);
+    hs.extend(*b"-TR4130-leecher00001");
+    s.write_all(&hs).await.unwrap();
+    let mut theirs = [0u8; 68];
+    s.read_exact(&mut theirs).await.unwrap();
+    s.write_all(&[0, 0, 0, 1, 2]).await.unwrap(); // interested
+    let mut buf = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !matches!(read_msg(&mut s, &mut buf).await.expect("incoming leecher refused at global cap"), Some((1, _))) {}
+    })
+    .await
+    .expect("incoming leecher on t2 was not unchoked");
+    // Verify an idle peer on t1 was actually evicted so total connections dropped back within the cap (2),
+    // not merely kept above the cap via the temporary incoming headroom.
+    wait_for("idle peer evicted back within global max_connections", 10, || async {
+        (seeder.h.totals().await.ok()?.connections <= 2).then_some(())
+    })
+    .await;
+    drop(idle_peers);
 }

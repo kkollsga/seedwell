@@ -96,13 +96,17 @@ pub struct FileFilterField {
     pub clear_label: String,
 }
 
-/// The line above the rows: "12 of 13 files · 14.2 GB of 15.1 GB selected", the filter, Show All, Select All and
-/// Select None.
+/// The line above the rows: "12 of 13 files · 14.2 GB of 15.1 GB selected", the filter, Show All Files / Selected Only
+/// (for subselected torrents), Show All, Select All and Select None.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct FileListHeader {
     pub summary: String,
     pub summary_help: String,
     pub filter: Option<FileFilterField>,
+    /// "Show All Files" / "Selected Only" for a torrent with subselection (`FileLists::toggle_show_skipped`);
+    /// `None` when every file is selected or none is.
+    #[uniffi(default = None)]
+    pub show_skipped: Option<FileListButton>,
     /// "Show All" / "Show Less" (`FileLists::view`'s `show_all` is the host's remembered choice); `None` while the
     /// list fits.
     pub show_all: Option<FileListButton>,
@@ -244,6 +248,8 @@ struct List {
     failed: bool,
     open: HashSet<usize>,
     filter: String,
+    /// User asked to see skipped files too on a subselected torrent (default `false`: selected files only).
+    show_skipped: bool,
     /// Edits made here and not sent yet, by file index.
     pending: BTreeMap<u32, FilePriority>,
     /// Sends the engine has not answered.
@@ -257,8 +263,35 @@ impl List {
         !self.pending.is_empty() || self.inflight > 0
     }
 
-    fn rows(&self) -> Vec<FileRow> {
-        self.tree.as_ref().map(|t| t.rows(&self.open, &self.filter)).unwrap_or_default()
+    fn is_subselected(&self) -> bool {
+        self.tree.as_ref().is_some_and(|t| {
+            let tot = t.totals();
+            tot.wanted_count > 0 && tot.wanted_count < tot.file_count
+        })
+    }
+
+    fn selected_only(&self, place: FileListPlace) -> bool {
+        place == FileListPlace::Window && !self.show_skipped && self.is_subselected()
+    }
+
+    fn rows(&self, place: FileListPlace) -> Vec<FileRow> {
+        let only = self.selected_only(place);
+        self.tree.as_ref().map(|t| t.rows_in(&self.open, &self.filter, only)).unwrap_or_default()
+    }
+
+    fn reset_view(&mut self, t: &Tree, menu: bool) {
+        let subselected = {
+            let tot = t.totals();
+            tot.wanted_count > 0 && tot.wanted_count < tot.file_count
+        };
+        // A torrent opened while already subselected starts showing selected files only; one
+        // opened with every file selected keeps newly unchecked files visible in place so a
+        // click on a check box does not make the row vanish immediately.
+        self.show_skipped = !subselected;
+        let selected_only = !menu && subselected;
+        self.open = if menu { t.menu_initially_open(MENU_OPEN_LIMIT) } else { t.initially_expanded_in(selected_only) }
+            .into_iter()
+            .collect();
     }
 
     fn edit(&mut self, changes: Vec<FilePriorityChange>) -> bool {
@@ -375,7 +408,41 @@ impl FileLists {
             Some(t) => make(&s, t),
             None => return false,
         };
-        s.list(torrent).is_some_and(|l| l.edit(changes))
+        let changed = s.list(torrent).is_some_and(|l| {
+            if !l.edit(changes) {
+                return false;
+            }
+            // Leaving subselection (Select All, Select None, or unchecking the last wanted file)
+            // shows every file; keep show_skipped on so the next edit happens in place instead of
+            // snap-hiding rows under the cursor.
+            if !l.is_subselected() {
+                l.show_skipped = true;
+            }
+            true
+        });
+        if changed {
+            self.prune_hidden_selection(&mut s, torrent);
+        }
+        changed
+    }
+
+    fn prune_hidden_selection(&self, s: &mut Lists, torrent: &str) {
+        let visible: HashSet<u32> = s
+            .lists
+            .get(torrent)
+            .map(|l| l.rows(self.place).into_iter().map(|r| r.id).collect())
+            .unwrap_or_default();
+        if let Some(sel) = s.sel.as_mut().filter(|x| x.torrent == torrent) {
+            sel.nodes.retain(|n| visible.contains(n));
+            if let Some(a) = sel.anchor
+                && !visible.contains(&a)
+            {
+                sel.anchor = sel.nodes.iter().next().copied();
+            }
+            if sel.nodes.is_empty() {
+                s.sel = None;
+            }
+        }
     }
 }
 
@@ -489,10 +556,11 @@ impl FileLists {
         l.failed = false;
         // Folders open as they start the first time, and again when the list changed shape.
         if l.tree.as_ref().is_none_or(|old| old.nodes.len() != t.nodes.len()) {
-            l.open = if menu { t.menu_initially_open(MENU_OPEN_LIMIT) } else { t.initially_expanded() }.into_iter().collect();
+            l.reset_view(&t, menu);
         }
         l.tree = Some(t);
         l.last_read_ms = Some(now_ms);
+        self.prune_hidden_selection(&mut s, &torrent);
     }
 
     /// The lists to read again now (`Core::files`, then `read`): open, loaded, no edits on their way, and not read
@@ -518,16 +586,20 @@ impl FileLists {
         let mut s = self.lock();
         let Some(l) = s.list(&torrent) else { return false };
         l.reading = false;
-        let (Some(files), Some(t)) = (files, l.tree.as_mut()) else { return false };
+        let Some(files) = files else { return false };
         if !l.pending.is_empty() || l.inflight > 0 {
             return false;
         }
-        match t.refresh(&files, false, now_ms) {
+        let Some(refresh) = l.tree.as_mut().map(|t| t.refresh(&files, false, now_ms)) else { return false };
+        match refresh {
             FileRefresh::Same => false,
             FileRefresh::Changed => true,
             FileRefresh::Rebuild => {
                 // Files came or went: build it again.
-                *t = Tree::new(&files, now_ms);
+                let fresh = Tree::new(&files, now_ms);
+                l.reset_view(&fresh, self.place == FileListPlace::Menu);
+                l.tree = Some(fresh);
+                self.prune_hidden_selection(&mut s, &torrent);
                 true
             }
         }
@@ -536,8 +608,35 @@ impl FileLists {
     // MARK: Folders and the filter
 
     pub fn set_filter(&self, torrent: String, text: String) {
-        if let Some(l) = self.lock().list(&torrent) {
+        let mut s = self.lock();
+        if let Some(l) = s.list(&torrent) {
             l.filter = text;
+        }
+        self.prune_hidden_selection(&mut s, &torrent);
+    }
+
+    /// Toggles showing skipped files alongside selected files on a subselected torrent.
+    pub fn toggle_show_skipped(&self, torrent: String) {
+        let mut s = self.lock();
+        let next = match s.list(&torrent) {
+            Some(l) => {
+                l.show_skipped = !l.show_skipped;
+                l.show_skipped
+            }
+            None => return,
+        };
+        if !next {
+            self.prune_hidden_selection(&mut s, &torrent);
+        }
+    }
+
+    /// Sets whether skipped files are shown on a subselected torrent.
+    pub fn set_show_skipped(&self, torrent: String, show: bool) {
+        let mut s = self.lock();
+        let Some(l) = s.list(&torrent) else { return };
+        l.show_skipped = show;
+        if !show {
+            self.prune_hidden_selection(&mut s, &torrent);
         }
     }
 
@@ -579,7 +678,7 @@ impl FileLists {
     pub fn click(&self, torrent: String, node: u32, command: bool, shift: bool) {
         let mut s = self.lock();
         let Some(l) = s.lists.get(&torrent) else { return };
-        let rows: Vec<u32> = l.rows().iter().map(|r| r.id).collect();
+        let rows: Vec<u32> = l.rows(self.place).iter().map(|r| r.id).collect();
         if s.sel.as_ref().is_none_or(|x| x.torrent != torrent) {
             s.sel = Some(Sel { torrent, nodes: BTreeSet::new(), anchor: None });
         }
@@ -645,7 +744,7 @@ impl FileLists {
             return none;
         };
         let Some(l) = s.list(&torrent) else { return none };
-        let Some(row) = l.rows().into_iter().find(|r| r.id == node) else { return none };
+        let Some(row) = l.rows(self.place).into_iter().find(|r| r.id == node) else { return none };
         if row.is_folder && l.open.contains(&(node as usize)) {
             l.open.remove(&(node as usize));
             return FileLeft { handled: true, select_torrent: None };
@@ -676,10 +775,10 @@ impl FileLists {
         self.edit(&torrent, |s, t| {
             let l = &s.lists[&torrent];
             // With a filter, the files it shows: not the folders above them, which hold files it hides.
-            let nodes: Vec<usize> = if l.filter.trim().is_empty() {
+            let nodes: Vec<usize> = if !crate::files::SearchQuery::parse(&l.filter).is_active() {
                 t.top().to_vec()
             } else {
-                l.rows().iter().filter(|r| !r.is_folder).map(|r| r.id as usize).collect()
+                l.rows(self.place).iter().filter(|r| !r.is_folder).map(|r| r.id as usize).collect()
             };
             t.want_changes(&nodes, on)
         })
@@ -763,18 +862,36 @@ impl FileLists {
             v.status = Some(if l.failed { "Couldn't read the files." } else { "Loading files…" }.into());
             return Some(v);
         };
-        let rows = l.rows();
+        let rows = l.rows(self.place);
         let totals = t.totals();
-        let filtering = !l.filter.is_empty();
+        let filter_text = !l.filter.is_empty();
+        let filtering = crate::files::SearchQuery::parse(&l.filter).is_active();
+        let subselected = totals.wanted_count > 0 && totals.wanted_count < totals.file_count;
         let overflows = rows.len() as u32 > WINDOW_ROWS;
         v.header = Some(FileListHeader {
             summary: totals.summary.clone(),
             summary_help: "Skipped files stay on disk".into(),
-            filter: (totals.file_count > FILTER_FROM).then(|| FileFilterField {
+            filter: (totals.file_count > FILTER_FROM || filter_text).then(|| FileFilterField {
                 placeholder: "Filter files".into(),
                 text: l.filter.clone(),
                 clear_help: "Clear the file filter".into(),
                 clear_label: "Clear filter".into(),
+            }),
+            show_skipped: subselected.then(|| {
+                if l.show_skipped {
+                    FileListButton {
+                        title: "Selected Only".into(),
+                        help: "Show only the selected files".into(),
+                        enabled: true,
+                    }
+                } else {
+                    let hidden = totals.file_count.saturating_sub(totals.wanted_count);
+                    FileListButton {
+                        title: "Show All Files".into(),
+                        help: format!("Show skipped files too ({hidden} hidden)"),
+                        enabled: true,
+                    }
+                }
             }),
             show_all: (overflows || show_all).then(|| file_list_show_all(show_all)),
             select_all: FileListButton {

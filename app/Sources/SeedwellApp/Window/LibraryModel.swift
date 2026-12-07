@@ -220,6 +220,12 @@ import SwiftUI
 
     var direct: SyncDirect? { directID.flatMap { id in directs.first { $0.deviceId == id } } }
 
+    /// Opens or closes the top-level Chats disclosure in the sidebar (starts collapsed).
+    func setChatsOpen(_ open: Bool) {
+        library.setChatsOpen(open: open)
+        refresh()
+    }
+
     /// Opens or closes a channel in the sidebar (its topics under it).
     func setChannelOpen(_ place: Section, _ open: Bool) {
         guard case .chat(let id, _) = place else { return }

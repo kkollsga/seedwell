@@ -40,46 +40,7 @@ struct SidebarView: View {
                     .help(p.help)
                     .tag(p.place)
             }
-            // Channels (SPEC 7G.7): each is a tab of its own, like a tracker, its topics under it; the user's groups first,
-            // each opening like a channel with its channels under it (a group is no place: a click opens or closes it).
-            Section(sb.chats.title) {
-                ForEach(sb.chats.groups, id: \.id) { g in
-                    DisclosureGroup(isExpanded: Binding(get: { g.open }, set: { model.setGroupOpen(g.id, $0) })) {
-                        ForEach(g.channels, id: \.item.place) { c in ChannelDisclosure(c: c, model: model, commands: commands) }
-                    } label: {
-                        ChatSidebarRow(icon: SidebarSymbols.group(g.icon), name: g.title, unread: g.unread, iconLabel: g.iconLabel,
-                                       iconAccent: g.holdsSelection)
-                            .contentShape(Rectangle())
-                            .onTapGesture { model.setGroupOpen(g.id, !g.open) }
-                            .help(g.help)
-                            .contextMenu { MenuEntriesView(entries: SidebarMenus.groupEntries(g.id, model: model, commands: commands)) }
-                    }
-                }
-                ForEach(sb.chats.channels, id: \.item.place) { c in ChannelDisclosure(c: c, model: model, commands: commands) }
-                if let add = sb.chats.add {
-                    Button { commands.chat.showNew() } label: {
-                        Label(add.title, systemImage: "plus").foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                    .help(add.help)
-                    .accessibilityIdentifier("chat-new-channel")
-                    // The section's own line, not a row in it: its "+" in the column of the top level's disclosure
-                    // triangles. The outline list puts a plain row's label where the channels' icons are, which is
-                    // about where a grouped channel's triangle is, so it read as nested under the group (the user's
-                    // report, 2026-11-08).
-                    .padding(.leading, -Theme.Sidebar.disclosureWidth)
-                }
-            }
-            // Private conversations (end-to-end encrypted, carried by the channels' members).
-            if let directs = sb.directs {
-                Section(directs.title) {
-                    ForEach(directs.items, id: \.place) { d in
-                        ChatSidebarRow(icon: SidebarSymbols.symbol(d.icon), name: d.title, unread: d.unread, online: d.online)
-                            .tag(d.place)
-                            .help(d.help)
-                    }
-                }
-            }
+            // Torrents first: Downloads, Sharing, then Trackers right below them.
             if let trackers = sb.trackers {
                 Section(trackers.title) {
                     ForEach(trackers.items, id: \.place) { t in
@@ -88,6 +49,42 @@ struct SidebarView: View {
                             .help(t.help)
                             .contextMenu { MenuEntriesView(entries: SidebarMenus.entries(for: t.place, model: model, commands: commands)) }
                     }
+                }
+            }
+            // Secondary area below torrents: Folder Sync and collapsible Chats (channels, groups and direct messages),
+            // toned down so torrents remain the visual focus.
+            Section {
+                SidebarQuietPlaceRow(item: sb.folderSync)
+                    .tag(sb.folderSync.place)
+                    .help(sb.folderSync.help)
+                DisclosureGroup(isExpanded: Binding(get: { sb.chats.open }, set: { model.setChatsOpen($0) })) {
+                    ForEach(sb.chats.groups, id: \.id) { g in
+                        DisclosureGroup(isExpanded: Binding(get: { g.open }, set: { model.setGroupOpen(g.id, $0) })) {
+                            ForEach(g.channels, id: \.item.place) { c in ChannelDisclosure(c: c, model: model, commands: commands) }
+                        } label: {
+                            ChatSidebarRow(icon: SidebarSymbols.group(g.icon), name: g.title, unread: g.unread, iconLabel: g.iconLabel,
+                                           iconAccent: g.holdsSelection)
+                                .contentShape(Rectangle())
+                                .onTapGesture { model.setGroupOpen(g.id, !g.open) }
+                                .help(g.help)
+                                .contextMenu { MenuEntriesView(entries: SidebarMenus.groupEntries(g.id, model: model, commands: commands)) }
+                        }
+                    }
+                    ForEach(sb.chats.channels, id: \.item.place) { c in ChannelDisclosure(c: c, model: model, commands: commands) }
+                    ForEach(sb.chats.directs, id: \.place) { d in
+                        ChatSidebarRow(icon: SidebarSymbols.symbol(d.icon), name: d.title, unread: d.unread, online: d.online)
+                            .tag(d.place)
+                            .help(d.help)
+                    }
+                    if let add = sb.chats.add {
+                        SidebarNewChannelButton(title: add.title, help: add.help) { commands.chat.showNew() }
+                    }
+                } label: {
+                    ChatSidebarRow(icon: SidebarSymbols.symbol(.channel), name: sb.chats.title, unread: sb.chats.unread,
+                                   iconAccent: sb.chats.holdsSelection, quiet: sb.chats.unread == 0 && !sb.chats.holdsSelection)
+                        .contentShape(Rectangle())
+                        .onTapGesture { model.setChatsOpen(!sb.chats.open) }
+                        .help(sb.chats.help)
                 }
             }
         }
@@ -135,6 +132,54 @@ extension SidebarView {
     /// Which groups there are and which channels each holds, not whether they are open.
     static func groupsKey(_ chats: SidebarChats) -> String {
         chats.groups.map { g in g.id + ":" + g.channels.map { "\($0.item.place)" }.joined(separator: ",") }.joined(separator: "|")
+    }
+}
+
+/// A quiet secondary sidebar place (Folder Sync): secondary icon and label, with a plain count instead of a system badge,
+/// so torrents remain the visual focus. Turns crisp primary when selected on an accent row.
+struct SidebarQuietPlaceRow: View {
+    let item: SidebarItem
+    @Environment(\.backgroundProminence) private var prominence
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: SidebarSymbols.symbol(item.icon))
+                .frame(width: 20)
+                .foregroundStyle(.secondary)
+            Text(item.title)
+                .lineLimit(1)
+                .foregroundStyle(prominence == .increased ? .primary : .secondary)
+            Spacer(minLength: 4)
+            if let count = item.count {
+                Text("\(count)").foregroundStyle(.secondary).monospacedDigit()
+            }
+        }
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// The sidebar's "+ New Channel…" action under Chats, aligned at parent level rather than indented under a chat group.
+struct SidebarNewChannelButton: View {
+    let title: String
+    let help: String
+    /// Test hook: reports the inner label's global frame so tests can verify the negative leading padding
+    /// shifts the button left into the parent disclosure column without scanning pixels.
+    var onLabelFrame: ((CGRect) -> Void)?
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            if let onLabelFrame {
+                Label(title, systemImage: "plus").foregroundStyle(.secondary)
+                    .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }, action: onLabelFrame)
+            } else {
+                Label(title, systemImage: "plus").foregroundStyle(.secondary)
+            }
+        }
+        .buttonStyle(.plain)
+        .help(help)
+        .accessibilityIdentifier("chat-new-channel")
+        .padding(.leading, -Theme.Sidebar.disclosureWidth)
     }
 }
 

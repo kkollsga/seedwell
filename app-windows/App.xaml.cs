@@ -53,6 +53,9 @@ public partial class App : Application
     DispatcherQueue ui = null!;
     DispatcherQueueTimer iconTimer = null!;
     TaskbarIcon? tray;
+    bool quietTray;
+    string trayToolTip = "";
+    QaPipe? qaPipe;
     /// <summary>QA (a --state-dir run with SEEDWELL_QA_NO_TRAY=1): the first icon fails as with no notification area.</summary>
     bool failTrayOnce = Program.StateDir is not null && Environment.GetEnvironmentVariable("SEEDWELL_QA_NO_TRAY") == "1";
     IconLook? drawn;
@@ -119,6 +122,10 @@ public partial class App : Application
         // The app's real data folder, as the core picks it on Windows (%LOCALAPPDATA%\Seedwell), unless --state-dir.
         var dir = Program.StateDir ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Seedwell");
         AppLog.Open(dir);
+        if (Program.QaControl)
+        {
+            qaPipe = new QaPipe(this, dir);
+        }
         AppLog.Write($"launch: state {dir}, {Program.Routes.Length} to open");
         // The UI thread is watched from the start; in a QA run a stall of fail_ms fails it (qa/run.ps1 reads the log).
         _ = new HangWatch(ui, () => Core, Program.QaControl);
@@ -228,6 +235,7 @@ public partial class App : Application
                 // The plain icon of the start gives way to the full one (its menu and flyout): one icon, never two.
                 tray?.Dispose();
                 tray = null;
+                quietTray = false;
                 trayFull = true;
                 CreateTray();
             }),
@@ -638,6 +646,7 @@ public partial class App : Application
             case "priority" when Torrent() is string t && Node(t) is uint n && Enum.TryParse<FilePriority>(arg(4), out var p): Files.SetPriority(t, n, p); break;
             case "all" when Torrent() is string t: Files.SelectAll(t, arg(3) == "on"); break;
             case "filter" when Torrent() is string t: Files.SetFilter(t, string.Join(' ', w.Skip(3))); break;
+            case "show-skipped" when Torrent() is string t: Files.ToggleShowSkipped(t); break;
             case "flush" when Torrent() is string t: await Files.Flush(t); break;
             case "menu" when Torrent() is string t:
                 if (flyout is null) { done = "no tray; "; break; }
@@ -649,7 +658,7 @@ public partial class App : Application
         }
         string Rows(FileListView v) => string.Join(", ", v.Rows.Take(30).Select(r => $"{r.File.Name}:{r.File.Check}:{r.File.PriorityLabel}{(r.Selected ? "*" : "")}"));
         var lists = string.Join(" | ", Files.Views.Values.Select(v =>
-            $"{v.Status ?? v.Header?.Summary ?? ""} (filter {(v.Header?.Filter is null ? "none" : $"\"{v.Header.Filter.Text}\"")}, pending {Files.Lists.HasPending(v.TorrentId)}) rows {v.Rows.Length} [{Rows(v)}]"));
+            $"{v.Status ?? v.Header?.Summary ?? ""} (filter {(v.Header?.Filter is null ? "none" : $"\"{v.Header.Filter.Text}\"")}, show-skipped {(v.Header?.ShowSkipped is null ? "none" : $"\"{v.Header.ShowSkipped.Title}\"")}, pending {Files.Lists.HasPending(v.TorrentId)}) rows {v.Rows.Length} [{Rows(v)}]"));
         var menu = string.Join(" | ", MenuFiles.Expanded.Select(id => MenuFiles.Lists.MenuView(id) is FileMenuView m ? $"{m.Footer} rows {m.Rows.Length} [{string.Join(", ", m.Rows.Select(r => $"{r.Name}:{r.Check}"))}]" : "not read"));
         return $"{done}open {Files.Expanded.Length}, selected {Files.Selection?.Nodes.Length ?? 0}; lists {lists}; menu {menu}";
     }
@@ -727,7 +736,7 @@ public partial class App : Application
         {
             case ("chooser", "show") when Torrent(arg(2)) is string t:
                 ChooserDialog.Show(this, t);
-                for (int i = 0; i < 40 && ChooserDialog.Open?.TorrentId != t; i++) await Task.Delay(100);
+                await Until(() => ChooserDialog.Open?.TorrentId == t && ChooserDialog.Open.QaShown);
                 break;
             case ("chooser", "close"): ChooserDialog.Open?.Close(); await Until(() => ChooserDialog.Open is null); break;
             // focus-first: its first button takes the keyboard. focused: what has it.
@@ -760,7 +769,7 @@ public partial class App : Application
                 var ksurface = arg(2);
                 var kid = ksurface == "window" ? ChooserDialog.Open?.TorrentId : Torrent(arg(3));
                 if (kid is null) return "no such torrent";
-                return await ChooserList.QaKeys(ksurface, kid, string.Join(' ', w.Skip(4)), Choices);
+                return await ChooserList.QaKeys(ksurface, kid, string.Join(' ', w.Skip(4)), Choices, ksurface == "starting" ? () => StartingNotifier?.Refresh() : null);
             case ("chooser", "pause"): ChooserDialog.Open!.Pause(); await Until(() => ChooserDialog.Open is null); break;
             case ("chooser", "pick") when Enum.TryParse<ChooserPick>(arg(2), out var pick): Choices.Edit(ChooserDialog.Open!.TorrentId, c => c.ApplyPick(pick)); break;
             case ("chooser", "category") when SeedwellFfiMethods.CategoryChoices(Category.Other).FirstOrDefault(c => string.Equals(c.Title, arg(2), StringComparison.OrdinalIgnoreCase)) is CategoryChoice cc:
@@ -855,6 +864,25 @@ public partial class App : Application
 
     void CreateTray()
     {
+        if (Quiet.On)
+        {
+            // In a quiet QA run, avoid H.NotifyIcon.TaskbarIcon altogether: constructing it with
+            // ContextMenuMode.SecondWindow / ForceCreate() spawns and activates a hidden WinUI window
+            // ("WinUI Desktop"), stealing foreground focus and cluttering the taskbar during QA.
+            if (failTrayOnce)
+            {
+                failTrayOnce = false;
+                AppLog.Write("tray: no icon (InvalidOperationException: simulated (SEEDWELL_QA_NO_TRAY)); running without it until the taskbar is created");
+                quietTray = false;
+                trayToolTip = "";
+                return;
+            }
+            quietTray = true;
+            trayToolTip = "Seedwell";
+            drawn = null;
+            AppLog.Write("tray: icon created");
+            return;
+        }
         // The right-click menu, made anew each time it opens: the core's app commands (File, then Transfers), then Open
         // and Quit, worded by the menu model.
         var menu = new MenuFlyout();
@@ -984,7 +1012,7 @@ public partial class App : Application
     /// </summary>
     internal void TaskbarCreated()
     {
-        if (tray is null && !quitting)
+        if (tray is null && !quietTray && !quitting)
         {
             CreateTray();
             if (started) UpdateIcon();
@@ -1016,16 +1044,25 @@ public partial class App : Application
             wasDownloading = downloading;
             var model = IconState.Icon(snapshot, Now(), flyout?.IsOpen == true);
             // Without an icon (no taskbar yet) only the drawing waits; the power needs above go on.
-            if (tray is not null)
+            if (tray is not null || quietTray)
             {
                 if (drawn is null || !drawn.Equals(model.Look))
                 {
-                    var old = tray.Icon;
-                    tray.Icon = TrayIcon.Draw(model.Look, TrayIcon.Size());
-                    old?.Dispose();
+                    var nextIcon = TrayIcon.Draw(model.Look, TrayIcon.Size());
+                    if (tray is not null)
+                    {
+                        var old = tray.Icon;
+                        tray.Icon = nextIcon;
+                        old?.Dispose();
+                    }
+                    else
+                    {
+                        nextIcon.Dispose();
+                    }
                     drawn = model.Look;
                 }
-                tray.ToolTipText = model.AccessibilityLabel;
+                if (tray is not null) tray.ToolTipText = model.AccessibilityLabel;
+                trayToolTip = model.AccessibilityLabel;
             }
             next = model.NextRefreshMs;
         }
@@ -1282,6 +1319,8 @@ public partial class App : Application
         }
         quitting = true;
         AppLog.Write("quit: begins");
+        qaPipe?.Dispose();
+        qaPipe = null;
         // A clean quit: this launch does not count toward a crash loop (SPEC 12A, Recovery).
         Updater?.Quitting();
         var clock = System.Diagnostics.Stopwatch.StartNew();
@@ -1297,38 +1336,6 @@ public partial class App : Application
             AppLog.Write($"quit: shutdown confirmed {r.Confirmed}, abandoned {r.Abandoned}, finished {r.Finished}, {clock.ElapsedMilliseconds} ms");
             ui.TryEnqueue(Exit);
         }) { IsBackground = true, Name = "core shutdown" }.Start();
-    }
-
-    /// <summary>
-    /// QA commands (<c>Seedwell.exe [--state-dir D] --qa ...</c> through the second-launch hand-off, run only when this
-    /// instance was started with <c>--qa-control</c>, see <see cref="Program.QaControl"/>): each calls what the
-    /// click or key it stands for calls, so tests drive the app without synthetic input; each is logged with the state
-    /// after it. window | menu | place downloads|sharing|foldersync|settings|tracker &lt;id&gt; | rowclick &lt;title
-    /// part&gt; [command] [shift] | key delete|return|escape|space|left|right|up|down|i|a [shift] [command] [list] |
-    /// remove &lt;title part&gt; [files] | info &lt;title part&gt; | control &lt;title part&gt; &lt;command&gt; | confirm |
-    /// cancel | add-sheet | add-file | move &lt;title part&gt; &lt;folder&gt; | menu-line more|sharing | sidebar
-    /// &lt;channel&gt; &lt;command&gt; | agents &lt;channel&gt; yes|no | rendezvous use &lt;address&gt;|test|off|status |
-    /// follow on|off | search &lt;text&gt; | update-check | update-install | update-status | taskbar-created | shot
-    /// &lt;name&gt; [rendezvous] (the library window, or the Cloudflare section, to &lt;state&gt;\qa\&lt;name&gt;.png).
-    /// </summary>
-    internal void Qa(string[] words)
-    {
-        if (!ui.HasThreadAccess)
-        {
-            ui.TryEnqueue(() => Qa(words));
-            return;
-        }
-        if (!Ready(() => Qa(words)))
-        {
-            AppLog.Write($"qa {QaSaid(words)}: waits for the core");
-            return;
-        }
-        _ = QaRun(words).ContinueWith(t =>
-        {
-            // A command that throws answers with its error (else the run waits for an answer that never comes).
-            var e = t.Exception?.InnerException;
-            AppLog.Write($"qa {QaSaid(words)}: failed: {e?.GetType().Name}: {e?.Message} {e?.StackTrace?.Split(Environment.NewLine).FirstOrDefault()?.Trim()}");
-        }, TaskContinuationOptions.OnlyOnFaulted);
     }
 
     /// <summary>A sidebar menu's items, those in its submenus too (QA).</summary>
@@ -1354,10 +1361,49 @@ public partial class App : Application
     static string QaSaid(string[] w) => w is ["proxy-window", "fill" or "custom" or "copied" or "last", ..] ? $"proxy-window {w[1]} ***" : string.Join(' ', w);
 
     /// <summary>
+    /// Runs a QA command received over <see cref="QaPipe"/> and returns the line written to <c>app.log</c>.
+    /// Logs <c>second launch: qa</c> before enqueuing on the UI thread so timing checks measure UI-thread queue delay the same way.
+    /// </summary>
+    internal Task<string> QaViaPipe(string[] words)
+    {
+        var tcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        void Run()
+        {
+            if (!Ready(Run))
+            {
+                AppLog.Write($"qa {QaSaid(words)}: waits for the core");
+                return;
+            }
+            _ = Execute();
+        }
+        async Task Execute()
+        {
+            try
+            {
+                var (_, line) = await QaRunWithLine(words);
+                tcs.TrySetResult(line);
+            }
+            catch (Exception e)
+            {
+                var line = AppLog.WriteLine($"qa {QaSaid(words)}: failed: {e.GetType().Name}: {e.Message} {e.StackTrace?.Split(Environment.NewLine).FirstOrDefault()?.Trim()}");
+                tcs.TrySetResult(line);
+            }
+        }
+        AppLog.Write("second launch: qa");
+        if (!ui.TryEnqueue(Run))
+        {
+            tcs.TrySetResult($"qa {QaSaid(words)}: failed: app is shutting down");
+        }
+        return tcs.Task;
+    }
+
+    /// <summary>
     /// Runs a QA command and comes to what it answered: its own answer, so the interactive cycle sees a command of its own
     /// that failed (a field of the last answer was overwritten by a `done` poll in between).
     /// </summary>
-    async Task<string> QaRun(string[] w)
+    async Task<string> QaRun(string[] w) => (await QaRunWithLine(w)).Result;
+
+    async Task<(string Result, string Line)> QaRunWithLine(string[] w)
     {
         string verb = w.Length > 0 ? w[0] : "";
         HangWatch.LastAction = $"qa {QaSaid(w)}";
@@ -1421,7 +1467,7 @@ public partial class App : Application
                     result = $"files redrew {LibraryList.FilesRedrew}";
                     break;
                 // The file lists (the core's FileLists): describe | toggle <row> | click <row> <file> | check <row> <file> |
-                // priority <row> <file> High|Normal|Low | all <row> on|off | filter <row> <text> | flush <row> | menu <row>
+                // priority <row> <file> High|Normal|Low | all <row> on|off | filter <row> <text> | show-skipped <row> | flush <row> | menu <row>
                 // (the tray's chevron) | menu-check <row> <file>. A row by part of its title, a file by part of its name.
                 case "files":
                     result = await QaFiles(w, Arg, Row, pane);
@@ -1502,6 +1548,7 @@ public partial class App : Application
                         pane.RunSidebarCommand(entry.Command, chatPlace);
                         // Mute and the like are queued: what they did shows once they returned.
                         await CoreCalls.Idle();
+                        if (ChatDialogs.Shown is not null) await Until(() => ChatDialogs.QaShown || ChatDialogs.Shown is null);
                     }
                     else { result = $"no such entry (the menu has {string.Join(", ", menuItems.Select(i => i.Command.GetType().Name))})"; break; }
                     var now = Core.ChatChannels().FirstOrDefault(c => c.Id == channel.Id);
@@ -1520,6 +1567,14 @@ public partial class App : Application
                     }
                     pane.RunSidebarCommand(groupEntry.Command, null, qaGroup.Id);
                     await CoreCalls.Idle();
+                    if (ChatDialogs.Shown is not null) await Until(() => ChatDialogs.QaShown || ChatDialogs.Shown is null);
+                    pane.Refresh();
+                    await Quiet.Settle(LibraryWindow.Content);
+                    result = $"rows {pane.QaSidebarRows()}";
+                    break;
+                // Chats section opened or closed as its row's click does (chats-open true|false), and the sidebar as drawn.
+                case "chats-open":
+                    Library.SetChatsOpen(Arg(1) == "true");
                     pane.Refresh();
                     await Quiet.Settle(LibraryWindow.Content);
                     result = $"rows {pane.QaSidebarRows()}";
@@ -1550,8 +1605,11 @@ public partial class App : Application
                     switch (Arg(1))
                     {
                         case "type": ChatDialogs.QaType(string.Join(' ', w.Skip(2))); break;
-                        case "confirm": if (!ChatDialogs.QaConfirm()) result = "not confirmed (none open, or its action is disabled)"; break;
-                        case "cancel": ChatDialogs.QaCancel(); break;
+                        case "confirm":
+                            if (!ChatDialogs.QaConfirm()) result = "not confirmed (none open, or its action is disabled)";
+                            else { await ChatDialogs.WaitClosed(); await CoreCalls.Idle(); }
+                            break;
+                        case "cancel": ChatDialogs.QaCancel(); await ChatDialogs.WaitClosed(); break;
                     }
                     if (result == "done") result = $"dialog {(ChatDialogs.Shown is ChatDialog sd ? $"{sd.Kind} \"{sd.Title}\"" : "none")}";
                     break;
@@ -1560,17 +1618,19 @@ public partial class App : Application
                     var direct = Core.ChatDirects().FirstOrDefault(d => d.Name.Contains(Arg(1), StringComparison.OrdinalIgnoreCase));
                     if (direct is null) { result = "no such conversation"; break; }
                     ChatDialogs.Show(SeedwellFfiMethods.ChatDeleteConversationDialog(direct.Name), null, direct.DeviceId);
+                    if (ChatDialogs.Shown is not null) await Until(() => ChatDialogs.QaShown || ChatDialogs.Shown is null);
                     break;
                 // A channel's Wake Command… (in the conversation page's ⋯ menu on the Mac; no menu on Windows yet).
                 case "wake-command":
                     var wakeChannel = Core.ChatChannels().FirstOrDefault(c => c.Name.Contains(Arg(1), StringComparison.OrdinalIgnoreCase));
                     if (wakeChannel is null) { result = "no such channel"; break; }
                     ChatDialogs.Show(SeedwellFfiMethods.ChatWakeCommandDialog(wakeChannel), wakeChannel);
+                    if (ChatDialogs.Shown is not null) await Until(() => ChatDialogs.QaShown || ChatDialogs.Shown is null);
                     break;
                 // The New Channel window: open [link] | mode new|join | name <text> | link <text> | agents yes|no |
                 // start | cancel | status.
                 case "new-channel":
-                    if (Arg(1) == "open") { NewChannelDialog.Show(this, w.Length > 2 ? w[2] : null); await Quiet.Settle(LibraryWindow.Content); }
+                    if (Arg(1) == "open") { NewChannelDialog.Show(this, w.Length > 2 ? w[2] : null); await Until(() => NewChannelDialog.Open?.QaShown == true); await Quiet.Settle(LibraryWindow.Content); }
                     else if (NewChannelDialog.Open is not NewChannelDialog nc) { result = "not open"; break; }
                     else switch (Arg(1))
                     {
@@ -1592,7 +1652,7 @@ public partial class App : Application
                             break;
                         case "agents": nc.QaAgents(Arg(2) == "yes"); break;
                         case "start": result = await nc.QaStart() ? "started" : "not started"; break;
-                        case "cancel": nc.QaCancel(); break;
+                        case "cancel": nc.QaCancel(); await Until(() => NewChannelDialog.Open is null); break;
                     }
                     if (NewChannelDialog.Open is NewChannelDialog open)
                     {
@@ -1654,7 +1714,7 @@ public partial class App : Application
                 // Agents waiting for access: requests (the tray's line and the rows, as the core gives them).
                 case "requests":
                     var rq = Core.AgentRequests(Now());
-                    result = $"line \"{rq.Line ?? ""}\", rows {rq.Rows.Length} [{string.Join(" | ", rq.Rows.Select(r => r.Title))}], icon \"{tray?.ToolTipText ?? ""}\" dot {drawn?.Attention} for {drawn?.NeedsAnswer?.ToString() ?? "none"}";
+                    result = $"line \"{rq.Line ?? ""}\", rows {rq.Rows.Length} [{string.Join(" | ", rq.Rows.Select(r => r.Title))}], icon \"{tray?.ToolTipText ?? trayToolTip}\" dot {drawn?.Attention} for {drawn?.NeedsAnswer?.ToString() ?? "none"}";
                     break;
                 // The question the core asks, in a QA run waiting for its answer: prompt status | yes | no.
                 case "prompt":
@@ -1898,7 +1958,7 @@ public partial class App : Application
                 // Add Folder: open [link] | mode local|shared | folder <path> | link <text> | location <path> | parent <path> |
                 // devices on|off | readonly on|off | ondemand on|off | start | cancel | status.
                 case "add-folder":
-                    if (Arg(1) == "open") { AddFolderDialog.Show(this, w.Length > 2 ? w[2] : null); await Quiet.Settle(LibraryWindow.Content); }
+                    if (Arg(1) == "open") { AddFolderDialog.Show(this, w.Length > 2 ? w[2] : null); await Until(() => AddFolderDialog.Open?.QaShown == true); await Quiet.Settle(LibraryWindow.Content); }
                     else if (AddFolderDialog.Open is not AddFolderDialog af) { result = "not open"; break; }
                     else switch (Arg(1))
                     {
@@ -1919,7 +1979,7 @@ public partial class App : Application
                         case "readonly": af.QaReadOnly(Arg(2) == "on"); break;
                         case "ondemand": af.QaOnDemand(Arg(2) == "on"); break;
                         case "start": result = await af.QaStart() ? "started" : "not started"; await Quiet.Settle(LibraryWindow.Content); break;
-                        case "cancel": af.QaCancel(); break;
+                        case "cancel": af.QaCancel(); await af.WaitClosed(); break;
                     }
                     if (AddFolderDialog.Open is AddFolderDialog afOpen)
                     {
@@ -1933,7 +1993,7 @@ public partial class App : Application
                 // A folder's Edit dialog: open <folder> | name <text> | pause on|off | lan on|off | devices on|off | readonly on|off | ondemand on|off |
                 // options on|off | parent <path> | share | save | cancel | status.
                 case "edit-folder":
-                    if (Arg(1) == "open") { EditFolderDialog.Show(this, FolderId(Arg(2))); await Quiet.Settle(LibraryWindow.Content); }
+                    if (Arg(1) == "open") { EditFolderDialog.Show(this, FolderId(Arg(2))); await Until(() => EditFolderDialog.Open?.QaShown == true); await Quiet.Settle(LibraryWindow.Content); }
                     else if (EditFolderDialog.Open is not EditFolderDialog ef) { result = "not open"; break; }
                     else switch (Arg(1))
                     {
@@ -1953,7 +2013,7 @@ public partial class App : Application
                             for (var waited = 0; ef.Form.Name != string.Join(' ', w.Skip(3)) && waited < 150; waited++) await Task.Delay(20);
                             await Quiet.Settle(LibraryWindow.Content);
                             break;
-                        case "cancel": ef.QaCancel(); break;
+                        case "cancel": ef.QaCancel(); await Until(() => EditFolderDialog.Open is null); break;
                     }
                     if (EditFolderDialog.Open is EditFolderDialog efOpen)
                     {
@@ -1997,7 +2057,7 @@ public partial class App : Application
                         case "extend": await sd.QaExtend(uint.TryParse(Arg(2), out var extendDays) ? extendDays : 7); break;
                         case "refresh": await sd.Refresh(); break;
                         case "dropdown": sd.QaDropDown(Arg(2) == "open"); await Quiet.Settle(LibraryWindow.Content); break;
-                        case "cancel": sd.QaCancel(); break;
+                        case "cancel": sd.QaCancel(); await Until(() => ShareDialog.Open is null); break;
                     }
                     if (ShareDialog.Open is ShareDialog sdOpen)
                     {
@@ -2081,13 +2141,13 @@ public partial class App : Application
                 // | use-custom | replace on|off | guide on|off | copied <text> (as a new text on the clipboard: QA never reads the real one) |
                 // remove | faster | hover on|off.
                 case "proxy-window":
-                    if (Arg(1) == "open") { Proxy.OpenWindow(); await Until(() => ProxyWindow.Open?.QaShown == true); await Quiet.Settle(LibraryWindow.Content); }
+                    if (Arg(1) == "open") { var prev = ProxyWindow.QaLast; Proxy.OpenWindow(); await Until(() => ProxyWindow.QaLast != prev && (ProxyWindow.Open?.QaShown == true || ProxyWindow.QaLast?.QaDone == true)); await Quiet.Settle(LibraryWindow.Content); }
                     // A window that failed to open or was closed: what it does with a new copy (nothing).
                     else if (Arg(1) == "last") { ProxyWindow.QaLast?.QaCopied(string.Join(' ', w.Skip(2))); result = ProxyWindow.QaLast?.QaDescribe() ?? "no window yet"; break; }
                     else if (ProxyWindow.Open is not ProxyWindow pw) { result = "not open"; break; }
                     else switch (Arg(1))
                     {
-                        case "close": pw.QaClose(); break;
+                        case "close": pw.QaClose(); await Until(() => pw.QaDone); break;
                         case "pane": pw.QaPane(Arg(2) == "custom"); break;
                         case "fill": pw.QaFill(Arg(2), Arg(3)); break;
                         case "enable": await pw.EnableNordVpn(); break;
@@ -2155,7 +2215,7 @@ public partial class App : Application
                     result += $"devices {pairing.Kind}, rows {pairing.Rows.Length}, requests {pairing.Requests.Length}, joining \"{pairing.JoiningLine}\", problem \"{pairing.JoiningProblem}\"";
                     break;
                 case "search": Library.SetSearch(string.Join(' ', w.Skip(1))); break;
-                case "taskbar-created": TaskbarCreated(); result = $"tray {(tray is null ? "none" : "created")}"; break;
+                case "taskbar-created": TaskbarCreated(); result = $"tray {(tray is not null || quietTray ? "created" : "none")}"; break;
                 case "update-check": Updater.Check(false); break;
                 case "update-install": Updater.Install(); break;
                 case "update-status": result = $"status \"{Updater.Updates.Model(Now()).Status}\", on offer {Updater.Updates.AvailableVersion() ?? "none"}, version {Updater.Updates.CurrentVersion()}"; break;
@@ -2205,8 +2265,8 @@ public partial class App : Application
         }
         pane.Refresh();
         var m = pane.Model;
-        AppLog.Write($"qa {QaSaid(w)}: {result}; place {m?.Place}, selection [{string.Join(", ", m?.Selection ?? [])}], removal {(m?.Removal is PendingRemoval pr ? $"{pr.RowId ?? "(title bar)"}: {pr.Question.Message}" : "none")}");
-        return result;
+        var line = AppLog.WriteLine($"qa {QaSaid(w)}: {result}; place {m?.Place}, selection [{string.Join(", ", m?.Selection ?? [])}], removal {(m?.Removal is PendingRemoval pr ? $"{pr.RowId ?? "(title bar)"}: {pr.Question.Message}" : "none")}");
+        return (result, line);
     }
 
     /// <summary>Quit, asked from another thread (a second launch with --quit).</summary>

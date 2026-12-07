@@ -849,9 +849,11 @@ pub fn pattern_bytes(n: usize, seed: u64) -> Vec<u8> {
     v
 }
 
-/// A TCP port that is free right now (bound and released again).
+/// A port free for TCP and UDP right now, below the systems' ranges for ports they hand out
+/// ([`seedwell_platform::net::free_listen_port`]): one from a bind to port 0 is the next one Windows gives an
+/// outgoing connection.
 pub fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    seedwell_platform::net::free_listen_port(std::net::Ipv4Addr::LOCALHOST.into())
 }
 
 /// A TCP port that refuses connections on each of `ips`, and nothing else can listen at

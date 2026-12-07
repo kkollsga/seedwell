@@ -18,6 +18,8 @@ sealed class ChatDialogs
     ContentDialog? open;
     TextBox? field;
     ChatDialog? shown;
+    Action? check;
+    Task? showing;
     // What the open dialog acts on (QA's confirm runs what its button runs).
     SyncChannel? channel;
     string? deviceId;
@@ -27,6 +29,12 @@ sealed class ChatDialogs
 
     /// <summary>The dialog open now (QA).</summary>
     internal ChatDialog? Shown => shown;
+
+    /// <summary>Its popup has opened and laid out (QA).</summary>
+    internal bool QaShown { get; private set; }
+
+    /// <summary>Waits until the current dialog's <see cref="ContentDialog.ShowAsync"/> has finished closing (QA).</summary>
+    internal Task WaitClosed() => showing ?? Task.CompletedTask;
 
     /// <summary>
     /// Shows <paramref name="d"/> over the library window; <paramref name="channel"/> is the channel it acts on,
@@ -83,14 +91,17 @@ sealed class ChatDialogs
             problem.Visibility = input is ChatDialogInput.Problem && (field?.Text.Length ?? 0) > 0 ? Visibility.Visible : Visibility.Collapsed;
         }
         Check();
+        dialog.Opened += (_, _) => QaShown = true;
         dialog.PrimaryButtonClick += (_, _) => Run(d, field?.Text ?? "", channel, deviceId, groupId);
         open = dialog;
         shown = d;
+        check = Check;
+        QaShown = false;
         this.channel = channel;
         this.deviceId = deviceId;
         this.groupId = groupId;
         AppLog.Write($"chat dialog: {d.Kind} \"{d.Title}\"");
-        _ = ShowAsync(dialog);
+        showing = ShowAsync(dialog);
     }
 
     async Task ShowAsync(ContentDialog dialog)
@@ -108,6 +119,8 @@ sealed class ChatDialogs
         open = null;
         field = null;
         shown = null;
+        check = null;
+        QaShown = false;
     }
 
     /// <summary>The dialog's action with what was typed: the core call its kind names; a failure is an alert.</summary>
@@ -166,12 +179,14 @@ sealed class ChatDialogs
         if (field is not null)
         {
             field.Text = text;
+            check?.Invoke();
         }
     }
 
     /// <summary>QA: the action button's click (it runs the action, then the dialog closes); false while it is disabled.</summary>
     internal bool QaConfirm()
     {
+        check?.Invoke();
         if (open is not ContentDialog d || shown is not ChatDialog dialog || !d.IsPrimaryButtonEnabled)
         {
             return false;

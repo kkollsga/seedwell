@@ -230,6 +230,11 @@ pub struct Streams {
     pub(crate) failed: HashMap<String, (Version, String)>,
     /// Running jobs that have every byte of their file ([`Self::whole`]).
     pub(crate) whole: std::collections::HashSet<String>,
+    /// Monotonic counter incremented each time [`Self::whole`] marks a download finished.
+    pub(crate) whole_gen: u64,
+    /// Generation of the most recent [`Self::whole`] call for each active path, so an on-demand fetch
+    /// can tell a single slow recording pass from a new retry of the same bytes.
+    pub(crate) finished_gen: HashMap<String, u64>,
     /// Whole files the jobs built and handed to the drive without order so far ([`Chunks::synced`]).
     pub(crate) synced: u64,
     /// By volume, the last of those that a full flush there made durable: a round places those on it up to that number
@@ -928,7 +933,14 @@ impl Streams {
     /// Every byte of the running job for `path` is here ([`run_job`]'s `whole`): finished until its end is handed in
     /// ([`Self::job_ended`], which takes the mark off as it hands the file over, so the path never stops counting).
     pub fn whole(&mut self, path: &str) {
+        self.whole_gen = self.whole_gen.wrapping_add(1).max(1);
         self.whole.insert(path.to_string());
+        self.finished_gen.insert(path.to_string(), self.whole_gen);
+    }
+
+    /// Generation of the most recent [`Self::whole`] call for `path` (0 if none recorded).
+    pub fn finished_gen(&self, path: &str) -> u64 {
+        self.finished_gen.get(path).copied().unwrap_or(0)
     }
 
     /// The temp file of `path` holds `bytes` of `version` now (a running job's [`Report::here`]); not counted for a
@@ -951,6 +963,7 @@ impl Streams {
     /// another wanted there), which the bytes needed in force still count ([`Self::left_since`]); else its bytes are
     /// to come again (a download that failed, or whose temp file is gone), and nothing counts them.
     fn forget_here(&mut self, path: &str, left: bool) {
+        self.finished_gen.remove(path);
         if let Some((_, b)) = self.here.remove(path) {
             self.here_total = self.here_total.saturating_sub(b);
             if left && b > 0 {

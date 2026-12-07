@@ -120,15 +120,27 @@ pub struct SidebarChatGroup {
     pub channels: Vec<SidebarChannel>,
 }
 
-/// The Chats section: the user's groups first (in the user's order), then every channel in none, and "New Channel…"
-/// under them. Always there. Without groups it is the plain list of channels.
+/// The Chats disclosure: collapsed by default so torrents stay the focus, showing the combined unread count across
+/// all unmuted channels and direct messages. When open, shows the user's groups first (in the user's order), then
+/// every channel in none, then any direct messages, and "New Channel…" under them.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Record)]
 pub struct SidebarChats {
     pub title: String,
+    /// Its channels and direct messages are shown (`Library::set_chats_open`; starts collapsed).
+    pub open: bool,
+    /// Closed: unread messages across all unmuted channels and direct messages together; open: 0 (each row shows its own).
+    pub unread: u32,
+    /// Closed while a channel, topic or direct message is shown: the Chats icon takes the accent colour.
+    pub holds_selection: bool,
+    pub help: String,
     /// The groups, in the user's order, each with its channels.
     pub groups: Vec<SidebarChatGroup>,
     /// The channels in no group.
     pub channels: Vec<SidebarChannel>,
+    /// Heading for private conversations when shown inside expanded Chats ("Direct Messages").
+    pub directs_title: String,
+    /// Private conversations (end-to-end encrypted), shown inside Chats when expanded.
+    pub directs: Vec<SidebarItem>,
     /// "New Channel…", while the host has the New Channel window.
     pub add: Option<SidebarAdd>,
 }
@@ -172,13 +184,14 @@ pub struct SidebarFooter {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Record)]
 pub struct SidebarModel {
-    /// Downloads, Sharing, Folder Sync.
+    /// Downloads, Sharing (torrents first, full visual weight).
     pub places: Vec<SidebarItem>,
-    pub chats: SidebarChats,
-    /// "Direct Messages", only while there are any.
-    pub directs: Option<SidebarSection>,
-    /// "Trackers", only while one has torrents (or is shown).
+    /// "Trackers", right below Downloads and Sharing, only while one has torrents (or is shown).
     pub trackers: Option<SidebarSection>,
+    /// Folder Sync, drawn below torrents in a quieter style with a plain folder count.
+    pub folder_sync: SidebarItem,
+    /// Chats (channels, groups and direct messages), collapsed by default below Folder Sync.
+    pub chats: SidebarChats,
     pub footer: SidebarFooter,
     /// Which items there are, in what order, open or not. While it stays the same the host may update the items in
     /// place; when it changes, it rebuilds the list.
@@ -341,6 +354,8 @@ pub(crate) struct SidebarInputs<'a> {
     pub channels: &'a [SyncChannel],
     pub topics: &'a dyn Fn(&str) -> &'a [SyncTopic],
     pub open: &'a dyn Fn(&str) -> bool,
+    /// Whether the top-level Chats disclosure is expanded (false by default).
+    pub chats_open: bool,
     /// The groups of channels, in the user's order, and whether each is open.
     pub groups: &'a [SyncChatGroup],
     pub group_open: &'a dyn Fn(&str) -> bool,
@@ -366,11 +381,27 @@ fn places(i: &SidebarInputs) -> Vec<SidebarItem> {
             ..item(LibraryPlace::Downloads, "Downloads", SidebarIcon::Downloads, "Torrents that are downloading or waiting")
         },
         SidebarItem { badge: s.sharing_total, ..item(LibraryPlace::Sharing, "Sharing", SidebarIcon::Sharing, "Torrents you are seeding") },
-        SidebarItem {
-            badge: i.folders as u32,
-            ..item(LibraryPlace::FolderSync, "Folder Sync", SidebarIcon::FolderSync, "Folders kept the same on your devices")
-        },
     ]
+}
+
+fn folder_sync(i: &SidebarInputs) -> SidebarItem {
+    SidebarItem {
+        count: (i.folders > 0).then_some(i.folders as u32),
+        ..item(LibraryPlace::FolderSync, "Folder Sync", SidebarIcon::FolderSync, "Folders kept the same on your devices")
+    }
+}
+
+fn chats_help(channels: usize, directs: usize) -> String {
+    match (channels, directs) {
+        (0, 0) => "Chats: no channels yet".into(),
+        (c, 0) => format!("Chats: {c} {}", if c == 1 { "channel" } else { "channels" }),
+        (0, d) => format!("Chats: {d} {}", if d == 1 { "direct message" } else { "direct messages" }),
+        (c, d) => format!(
+            "Chats: {c} {}, {d} {}",
+            if c == 1 { "channel" } else { "channels" },
+            if d == 1 { "direct message" } else { "direct messages" }
+        ),
+    }
 }
 
 fn channel(c: &SyncChannel, topics: &[SyncTopic], open: bool, dialogs: bool) -> SidebarChannel {
@@ -490,6 +521,14 @@ fn signature(m: &SidebarModel) -> String {
     for p in &m.places {
         s.push_str(&format!("{:?}{},", p.place, p.flag.is_some() as u8));
     }
+    if let Some(sec) = &m.trackers {
+        s.push_str(&format!("|{}:", sec.title));
+        for i in &sec.items {
+            s.push_str(&format!("{:?},", i.place));
+        }
+    }
+    s.push_str(&format!("|FS{:?}", m.folder_sync.count));
+    s.push_str(&format!("|C{}{}", m.chats.open as u8, m.chats.holds_selection as u8));
     let channel = |s: &mut String, c: &SidebarChannel| {
         s.push_str(&format!("|{}{}{}{}:", c.item.title, c.open as u8, c.new_topic.is_some() as u8, c.item.tag.as_ref().map_or("", |t| t.help.as_str())));
         for t in &c.topics {
@@ -506,9 +545,9 @@ fn signature(m: &SidebarModel) -> String {
     for c in &m.chats.channels {
         channel(&mut s, c);
     }
-    for sec in [&m.directs, &m.trackers].into_iter().flatten() {
-        s.push_str(&format!("|{}:", sec.title));
-        for i in &sec.items {
+    if !m.chats.directs.is_empty() {
+        s.push_str(&format!("|{}:", m.chats.directs_title));
+        for i in &m.chats.directs {
             s.push_str(&format!("{:?},", i.place));
         }
     }
@@ -534,19 +573,29 @@ pub(crate) fn sidebar(i: &SidebarInputs) -> SidebarModel {
         .iter()
         .map(|g| group(g, i.channels.iter().filter(|c| in_group(c).as_deref() == Some(g.id.as_str())).map(counted).collect(), (i.group_open)(&g.id), i.place))
         .collect();
+    let channel_unread: u32 = i.channels.iter().filter(|c| !c.muted).map(|c| c.unread).sum();
+    let direct_unread: u32 = i.directs.iter().map(|d| d.unread).sum();
+    let chats_unread = if i.chats_open { 0 } else { channel_unread.saturating_add(direct_unread) };
+    let chats_holds_selection = !i.chats_open && matches!(i.place, LibraryPlace::Chat { .. } | LibraryPlace::Direct { .. });
     let mut m = SidebarModel {
         places: places(i),
+        trackers: (!trackers.is_empty()).then(|| SidebarSection { title: "Trackers".into(), items: trackers }),
+        folder_sync: folder_sync(i),
         chats: SidebarChats {
             title: "Chats".into(),
+            open: i.chats_open,
+            unread: chats_unread,
+            holds_selection: chats_holds_selection,
+            help: chats_help(i.channels.len(), i.directs.len()),
             groups,
             channels: i.channels.iter().filter(|c| in_group(c).is_none()).map(|c| counted(c).channel).collect(),
+            directs_title: "Direct Messages".into(),
+            directs: i.directs.iter().map(direct).collect(),
             add: has(i.host, Some(HostWindow::NewChannel)).then(|| SidebarAdd {
                 title: "New Channel…".into(),
                 help: "Make a channel with your devices, the people you share with and their agents, or join one with a link".into(),
             }),
         },
-        directs: (!i.directs.is_empty()).then(|| SidebarSection { title: "Direct Messages".into(), items: i.directs.iter().map(direct).collect() }),
-        trackers: (!trackers.is_empty()).then(|| SidebarSection { title: "Trackers".into(), items: trackers }),
         footer: footer(i.snapshot, i.place),
         signature: String::new(),
     };

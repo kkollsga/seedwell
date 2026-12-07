@@ -22,8 +22,8 @@ async fn move_to(n: &Node, wanted: u16) -> u16 {
     .await
 }
 
-/// Moves `n` to a manual port that is free: [`free_port`] checks TCP only and another test may take the port
-/// meanwhile, and a taken port (TCP or UDP) leaves the engine where it was with a warning, so then the next one.
+/// Moves `n` to a manual port that is free: another test may take [`free_port`]'s port meanwhile, and a taken port
+/// (TCP or UDP) leaves the engine where it was with a warning, so then the next one.
 async fn move_to_free(n: &Node) -> u16 {
     for _ in 0..5 {
         let p = free_port();

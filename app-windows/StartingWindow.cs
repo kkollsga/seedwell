@@ -54,6 +54,7 @@ sealed class StartingWindow : Window
         AppWindow.IsShownInSwitchers = false;
         AppWindow.Title = "Seedwell";
         hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
+        Quiet.Prepare(this);
         scroll.Content = blocks;
         root.Children.Add(scroll);
         Content = root;

@@ -31,8 +31,8 @@ public static class Program
 
     /// <summary>
     /// This instance was started with <c>--qa-control</c> and <c>--state-dir</c> (the Mac's --qa-control, which needs an
-    /// isolated run too): only then are second launches' --qa
-    /// commands run. Otherwise any local program could drive the app around the core's agent permission
+    /// isolated run too): only then is the local <see cref="QaPipe"/> named-pipe server opened for QA commands.
+    /// Otherwise any local program could drive the app around the core's agent permission
     /// (Settings › Agents), the only way other programs may act on Seedwell.
     /// </summary>
     internal static bool QaControl { get; private set; }
@@ -72,8 +72,12 @@ public static class Program
         if (!main.IsCurrent)
         {
             // RedirectActivationToAsync must not block the STA thread it runs on: wait on another one. This launch may
-            // come to the foreground (the user started it); it passes that on, so the first can show its window in front.
-            AllowSetForegroundWindow(-1 /* ASFW_ANY */);
+            // come to the foreground (the user started it); it passes that on, so the first can show its window in front,
+            // except for background QA/quit hand-offs which must never disturb the foreground window.
+            if (!args.Contains("--quit") && Environment.GetEnvironmentVariable("SEEDWELL_QA_QUIET") != "1")
+            {
+                AllowSetForegroundWindow(-1 /* ASFW_ANY */);
+            }
             var activation = AppInstance.GetCurrent().GetActivatedEventArgs();
             var done = new ManualResetEventSlim();
             Task.Run(async () =>
@@ -87,12 +91,6 @@ public static class Program
         if (args.Contains("--quit"))
         {
             // Nothing runs on this state folder to quit: end, never start one in its place (an installer waits on this).
-            return 0;
-        }
-        if (args.Contains("--qa"))
-        {
-            // A QA command for an instance that is not running (it ended, or never started): end, never start one in
-            // its place (it would run without --qa-control, refuse every later command and be left behind).
             return 0;
         }
         // Started by a click on a notification (the app was not running): opened once the core is there.
@@ -114,11 +112,8 @@ public static class Program
             var line = (e.Data as Windows.ApplicationModel.Activation.ILaunchActivatedEventArgs)?.Arguments ?? "";
             var words = Split(line);
             var routes = RoutesIn(words);
-            AppLog.Write($"second launch: {(words.Contains("--qa") ? "qa" : words.Contains("--quit") ? "quit" : routes.Length > 0 ? $"{routes.Length} to open" : "show the window")}");
-            int qa = Array.IndexOf(words, "--qa");
-            if (qa >= 0 && QaControl) App.Current?.Qa(words[(qa + 1)..]);
-            else if (qa >= 0) AppLog.Write("qa refused: this instance was not started with --qa-control");
-            else if (words.Contains("--quit")) App.Current?.QuitFromAnyThread();
+            AppLog.Write($"second launch: {(words.Contains("--quit") ? "quit" : routes.Length > 0 ? $"{routes.Length} to open" : "show the window")}");
+            if (words.Contains("--quit")) App.Current?.QuitFromAnyThread();
             else if (routes.Length > 0) App.Current?.Open(routes);
             else App.Current?.ShowMainWindow();
         };
@@ -128,13 +123,10 @@ public static class Program
 
     /// <summary>
     /// What a command line opens: the core's rule (command_line_routes: seedwell:// links and what command_line_sources
-    /// adds). The QA words after --qa are the QA command's, never links to open.
+    /// adds).
     /// </summary>
-    internal static uniffi.seedwell_ffi.LinkRoute[] RoutesIn(string[] args)
-    {
-        int qa = Array.IndexOf(args, "--qa");
-        return uniffi.seedwell_ffi.SeedwellFfiMethods.CommandLineRoutes(qa >= 0 ? args[..qa] : args);
-    }
+    internal static uniffi.seedwell_ffi.LinkRoute[] RoutesIn(string[] args) =>
+        uniffi.seedwell_ffi.SeedwellFfiMethods.CommandLineRoutes(args);
 
     /// <summary>A command line split as Windows splits it (quotes, backslashes).</summary>
     static string[] Split(string line)

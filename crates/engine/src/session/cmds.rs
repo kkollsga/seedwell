@@ -628,6 +628,9 @@ impl Session {
         if self.table.get(&id).is_some_and(|e| e.live.is_some()) {
             self.close_streams(&id);
         }
+        // Release this torrent's upload-slot demand at once so demoted/paused/stopped torrents
+        // never hold phantom upload slots for DEMAND_TTL (60 s).
+        self.sh.alloc.remove(&id);
         let Some(e) = self.table.get_mut(&id) else { return };
         let Some(l) = e.live.as_mut() else { return };
         if l.stopping {
@@ -650,6 +653,8 @@ impl Session {
     }
 
     pub(crate) fn on_exited(&mut self, id: TorrentId, epoch: u64, info: Option<torrent::ShutdownInfo>) {
+        // Also clear allocator demand after exit in case a racing tick reported right before Shutdown.
+        self.sh.alloc.remove(&id);
         let Some(e) = self.table.get_mut(&id) else { return };
         if e.live.as_ref().map(|l| l.epoch) != Some(epoch) {
             return;
@@ -1013,13 +1018,39 @@ impl Session {
         }
         let msg = TorrentMsg::Incoming(Box::new(crate::torrent::IncomingConn { stream, hs, addr, permit, answered: false }));
         match &e.live {
-            Some(l) if l.stopping => refuse(Refusal::Torrent),
+            Some(l) if l.stopping => {
+                drop(msg);
+                return refuse(Refusal::Torrent);
+            }
             Some(l) => {
                 if l.tx.try_send(msg).is_err() {
-                    refuse(Refusal::Peer);
+                    return refuse(Refusal::Peer);
                 }
             }
             None => self.spawn_torrent(id, vec![msg], Vec::new()),
+        }
+        // If this incoming connection used global headroom past `max_connections`, ask the live
+        // seeding torrent with the most idle (uninterested) peers to drop one so incoming leechers
+        // are accepted instead of refused when idle peers fill the global budget.
+        let max_total = self.sh.cfg().max_connections;
+        if self.sh.budget.connections() > max_total {
+            let donor = self
+                .table
+                .iter()
+                .filter_map(|(other_id, entry)| {
+                    if *other_id == id || !entry.cold.finished() {
+                        return None;
+                    }
+                    let l = entry.live.as_ref().filter(|l| !l.stopping)?;
+                    let total = l.stats.peers.load(Ordering::Relaxed);
+                    let interested = l.stats.interested.load(Ordering::Relaxed);
+                    let idle = total.saturating_sub(interested);
+                    (idle > 0).then_some((idle, total, l.tx.clone()))
+                })
+                .max_by_key(|(idle, total, _)| (*idle, *total));
+            if let Some((_, _, tx)) = donor {
+                let _ = tx.try_send(TorrentMsg::EvictIdle);
+            }
         }
     }
 }

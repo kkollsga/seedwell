@@ -29,6 +29,7 @@ sealed class AddFolderDialog
     int placesReading;
     // What runs once the dialog has closed (only one ContentDialog may be open): the new folder's Share dialog.
     Action? next;
+    readonly TaskCompletionSource closed = new();
 
     AddFolderDialog(App app, XamlRoot root, SyncAddForm form)
     {
@@ -55,12 +56,15 @@ sealed class AddFolderDialog
             e.Cancel = !await Start();
             deferral.Complete();
         };
-        dialog.Opened += (_, _) => Tips();
+        dialog.Opened += (_, _) => { QaShown = true; Tips(); };
         Draw();
     }
 
     /// <summary>The dialog open now (QA).</summary>
     internal static AddFolderDialog? Open { get; private set; }
+
+    /// <summary>Its popup has opened and laid out (QA).</summary>
+    internal bool QaShown { get; private set; }
 
     /// <summary>
     /// Opens the dialog: on Shared with me with <paramref name="prefill"/> (a seedwell://sync/ link), else with the
@@ -83,6 +87,7 @@ sealed class AddFolderDialog
             Open = null;
         }
         d.next?.Invoke();
+        d.closed.TrySetResult();
     }
 
     /// <summary>
@@ -449,13 +454,22 @@ sealed class AddFolderDialog
     internal void QaOnDemand(bool on) => Change(form with { OnDemand = on });
     internal async Task<bool> QaStart()
     {
+        var willShare = model.ShareAfterStart;
         if (!await Start())
         {
             return false;
         }
         QaCancel();
+        await closed.Task;
+        if (willShare)
+        {
+            // ShareDialog.Show is async void: wait until it has registered ShareDialog.Open so an immediate
+            // `share status` / `share cancel` sees it instead of racing ahead before it opens.
+            for (var i = 0; i < 100 && ShareDialog.Open is null; i++) await Task.Delay(10);
+        }
         return true;
     }
+    internal Task WaitClosed() => closed.Task;
     internal void QaCancel()
     {
         dialog.Hide();

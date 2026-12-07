@@ -17,8 +17,8 @@
   -Build builds the app first (build.ps1; -CoreProfile Debug builds its core from the debug test build, as CI does).
   -Out keeps the pictures in <dir> (default: a temp folder, printed).
   Flyouts (menus, the members panel and its role menus) are drawn by the render run (SnapshotRenderer.cs, check
-  render), never shot from the running app by a QA command: a QA launch is a second Seedwell.exe that hands its
-  command over and takes the focus, and a flyout closes when its window loses the focus.
+  render), never shot from the running app by a QA command. QA commands drive an isolated --qa-control instance
+  over its local named pipe (QaPipe.cs), and QaFocusSpy fails any check whose QA process steals foreground focus.
   Needs the seedwell CLI: target\debug\seedwell.exe (built with cargo when missing).
 #>
 param(
@@ -60,11 +60,6 @@ foreach ($n in $names) { if ($All + 'interactive' -notcontains $n) { throw "Unkn
 
 Add-Type @'
 using System; using System.Runtime.InteropServices;
-public static class QaForeground {
-  [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
-  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
-  public static uint Pid() { uint p; GetWindowThreadProcessId(GetForegroundWindow(), out p); return p; }
-}
 // Which processes hold a file open (Restart Manager): a refused write names who refused it.
 public static class QaHolder {
   [StructLayout(LayoutKind.Sequential)] struct Unique { public uint Pid; public System.Runtime.InteropServices.ComTypes.FILETIME Start; }
@@ -155,6 +150,139 @@ public static class QaCloud {
     using (var h = CreateFileW(path, 0x180, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero)) {
       if (h.IsInvalid) return Marshal.GetHRForLastWin32Error();
       return CfDehydratePlaceholder(h, 0, -1, 0, IntPtr.Zero);
+    }
+  }
+}
+// Local named-pipe client matching QaPipe.cs: drives an isolated --qa-control instance without spawning a GUI process per command.
+public static class QaPipeClient {
+  public static string PipeName(string stateDir) {
+    var norm = System.IO.Path.GetFullPath(stateDir).TrimEnd('\\', '/').ToLowerInvariant();
+    byte[] hash;
+    using (var sha = System.Security.Cryptography.SHA256.Create()) {
+      hash = sha.ComputeHash(System.Text.Encoding.UTF8.GetBytes(norm));
+    }
+    var sb = new System.Text.StringBuilder(16);
+    for (int i = 0; i < 8; i++) sb.Append(hash[i].ToString("x2"));
+    return "seedwell-qa-" + sb.ToString();
+  }
+  public static string Send(string stateDir, string[] words, int timeoutMs) {
+    var name = PipeName(stateDir);
+    var pipe = new System.IO.Pipes.NamedPipeClientStream(".", name, System.IO.Pipes.PipeDirection.InOut, System.IO.Pipes.PipeOptions.Asynchronous);
+    var task = System.Threading.Tasks.Task.Run(() => {
+      pipe.Connect(timeoutMs);
+      using (var writer = new System.IO.BinaryWriter(pipe, System.Text.Encoding.UTF8, true))
+      using (var reader = new System.IO.BinaryReader(pipe, System.Text.Encoding.UTF8, true)) {
+        writer.Write(words.Length);
+        for (int i = 0; i < words.Length; i++) writer.Write(words[i] ?? "");
+        writer.Flush();
+        return reader.ReadString();
+      }
+    });
+    if (!task.Wait(timeoutMs)) {
+      try { pipe.Dispose(); } catch { }
+      throw new TimeoutException("timed out after " + timeoutMs + " ms waiting for qa pipe reply (" + (words.Length > 0 ? words[0] : "") + ")");
+    }
+    try { pipe.Dispose(); } catch { }
+    return task.Result;
+  }
+}
+// Watches GetForegroundWindow() every 10 ms during a check: any QA Seedwell.exe taking the foreground fails the check.
+public static class QaFocusSpy {
+  [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, System.Text.StringBuilder s, int max);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr h, System.Text.StringBuilder s, int max);
+  [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool QueryFullProcessImageNameW(IntPtr h, uint flags, System.Text.StringBuilder buf, ref uint size);
+  [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+
+  static readonly object Gate = new object();
+  static readonly System.Collections.Generic.HashSet<uint> Watched = new System.Collections.Generic.HashSet<uint>();
+  static readonly System.Collections.Generic.Dictionary<uint, bool> Cache = new System.Collections.Generic.Dictionary<uint, bool>();
+  static readonly System.Collections.Generic.Dictionary<string, int> Hits = new System.Collections.Generic.Dictionary<string, int>();
+  static string TargetExe = "";
+  static string TempPrefix = "";
+  static volatile bool Running = false;
+  static System.Threading.Thread Worker;
+
+  public static void Watch(int pid) {
+    if (pid <= 0) return;
+    lock (Gate) { Watched.Add((uint)pid); Cache[(uint)pid] = true; }
+  }
+
+  static bool IsQaProcess(uint pid) {
+    if (pid == 0) return false;
+    lock (Gate) {
+      if (Watched.Contains(pid)) return true;
+      bool cached;
+      if (Cache.TryGetValue(pid, out cached)) return cached;
+    }
+    bool match = false;
+    IntPtr h = OpenProcess(0x1000, false, pid);
+    if (h != IntPtr.Zero) {
+      try {
+        var sb = new System.Text.StringBuilder(1024);
+        uint sz = (uint)sb.Capacity;
+        if (QueryFullProcessImageNameW(h, 0, sb, ref sz)) {
+          string p = sb.ToString();
+          if (!string.IsNullOrEmpty(TargetExe) && p.Equals(TargetExe, StringComparison.OrdinalIgnoreCase)) match = true;
+          else if (!string.IsNullOrEmpty(TempPrefix) && p.StartsWith(TempPrefix, StringComparison.OrdinalIgnoreCase) && p.EndsWith("\\Seedwell.exe", StringComparison.OrdinalIgnoreCase)) match = true;
+        }
+      } finally { CloseHandle(h); }
+    }
+    lock (Gate) { Cache[pid] = match; }
+    return match;
+  }
+
+  public static void Start(string targetExe) {
+    Stop();
+    lock (Gate) {
+      Watched.Clear();
+      Cache.Clear();
+      Hits.Clear();
+      TargetExe = targetExe ?? "";
+      TempPrefix = System.IO.Path.GetTempPath();
+    }
+    Running = true;
+    Worker = new System.Threading.Thread(() => {
+      var cls = new System.Text.StringBuilder(128);
+      var title = new System.Text.StringBuilder(256);
+      while (Running) {
+        IntPtr hwnd = GetForegroundWindow();
+        if (hwnd != IntPtr.Zero) {
+          uint pid;
+          GetWindowThreadProcessId(hwnd, out pid);
+          if (IsQaProcess(pid)) {
+            cls.Clear(); title.Clear();
+            GetClassName(hwnd, cls, cls.Capacity);
+            GetWindowText(hwnd, title, title.Capacity);
+            string key = string.Format("pid {0} [{1}] \"{2}\"", pid, cls.ToString(), title.ToString());
+            lock (Gate) {
+              int c;
+              Hits.TryGetValue(key, out c);
+              Hits[key] = c + 1;
+            }
+          }
+        }
+        System.Threading.Thread.Sleep(10);
+      }
+    });
+    Worker.IsBackground = true;
+    Worker.Start();
+  }
+
+  public static string[] Stop() {
+    Running = false;
+    var w = Worker;
+    Worker = null;
+    if (w != null && w.IsAlive) w.Join(500);
+    lock (Gate) {
+      var list = new System.Collections.Generic.List<string>(Hits.Count);
+      foreach (var kv in Hits) list.Add(string.Format("{0} ({1} samples)", kv.Key, kv.Value));
+      Hits.Clear();
+      Watched.Clear();
+      Cache.Clear();
+      return list.ToArray();
     }
   }
 }
@@ -297,8 +425,9 @@ $script:Started = [Collections.ArrayList]::new()
 
 function Start-App([string]$dir, [switch]$QaControl, [string[]]$extra = @()) {
   $args = @('--state-dir', "$dir\state") + $(if ($QaControl) { @('--qa-control') } else { @() }) + $extra
-  $p = Start-Process $Exe -ArgumentList $args -PassThru
-  [void]$script:Started.Add(@{ Dir = $dir; P = $p })
+  $p = Start-Process $Exe -ArgumentList $args -WindowStyle Hidden -PassThru
+  [QaFocusSpy]::Watch($p.Id)
+  [void]$script:Started.Add(@{ Dir = $dir; P = $p; QaControl = [bool]$QaControl })
   $script:cliSaid = ''
   try {
     WaitFor { $script:cliSaid = (& $Cli --socket "$dir\state\control.sock" status 2>&1 | Out-String).Trim(); $LASTEXITCODE -eq 0 } 20000 'the core to answer' | Out-Null
@@ -314,22 +443,30 @@ function Start-App([string]$dir, [switch]$QaControl, [string[]]$extra = @()) {
   $p
 }
 
+function Has-QaPipe([string]$dir) {
+  $null -ne ($script:Started | Where-Object { $_.Dir -eq $dir -and $_.QaControl -and -not $_.P.HasExited } | Select-Object -Last 1)
+}
+
 # A second launch with these words; returns how long it took to hand over and end.
 function Launch([string]$dir, [string[]]$words) {
   $clock = [Diagnostics.Stopwatch]::StartNew()
-  Start-Process $Exe -ArgumentList (@('--state-dir', "$dir\state") + $words) -Wait
+  $p = Start-Process $Exe -ArgumentList (@('--state-dir', "$dir\state") + $words) -WindowStyle Hidden -PassThru
+  [QaFocusSpy]::Watch($p.Id)
+  $p.WaitForExit()
   $clock.ElapsedMilliseconds
 }
 
-# A --qa command, then its line in app.log (the acknowledgement: the command has run).
+# A QA command sent over the isolated --qa-control instance's local named pipe (no second GUI process spawned).
+# Returns the exact line logged to app.log once the command has run.
 function Qa([string]$dir, [string[]]$words, [int]$ms = 10000) {
-  $before = (Log $dir).Count
-  Launch $dir (@('--qa') + $words) | Out-Null
   # (The app's QaSaid: what a credential field is given never reaches the log.)
-  $said = if ($words[0] -eq 'proxy-window' -and $words[1] -in 'fill', 'custom', 'copied', 'last') { "proxy-window $($words[1]) [*][*][*]" } else { $words -join ' ' }
-  $pattern = "qa ${said}:"
-  # (Not "waits for the core": the app is still making what needs the core, and the command's own line comes after.)
-  WaitFor { Log $dir | Select-Object -Skip $before | Where-Object { ($_ -like "*$pattern*" -and $_ -notlike '*: waits for the core*') -or $_ -like '*qa refused*' } | Select-Object -Last 1 } $ms "'$pattern' in app.log"
+  $said = if ($words[0] -eq 'proxy-window' -and $words[1] -in 'fill', 'custom', 'copied', 'last') { "proxy-window $($words[1]) ***" } else { $words -join ' ' }
+  try {
+    return [QaPipeClient]::Send("$dir\state", $words, $ms)
+  } catch {
+    $msg = if ($_.Exception.InnerException) { $_.Exception.InnerException.Message } else { $_.Exception.Message }
+    Fail "qa pipe ($said) failed: $msg"
+  }
 }
 
 # Folder sync starts in the background, a moment after the core answers.
@@ -339,7 +476,11 @@ function WaitForSync([string]$dir) {
 
 function Stop-App([string]$dir, $p) {
   if ($p -and -not $p.HasExited) {
-    Launch $dir @('--quit') | Out-Null
+    $sent = $false
+    if (Has-QaPipe $dir) {
+      try { [QaPipeClient]::Send("$dir\state", @('--quit'), 5000) | Out-Null; $sent = $true } catch { }
+    }
+    if (-not $sent) { Launch $dir @('--quit') | Out-Null }
     if (-not $p.WaitForExit(30000)) { $p.Kill(); Fail 'the app did not quit within 30 s' }
   }
   # The app never hangs: a stall of the core's fail_ms in the run fails it (HangWatch's line in app.log).
@@ -369,12 +510,11 @@ $checks.render = {
   $dir = Join-Path $Out 'render'
   $pictures = @()
   foreach ($theme in 'dark', 'light') {
-    $p = Start-Process $Exe -ArgumentList '--render-snapshots', $dir, '--theme', $theme -PassThru
-    $front = 0
-    while (-not $p.HasExited) { if ([QaForeground]::Pid() -eq $p.Id) { $front++ }; Start-Sleep -Milliseconds 50 }
+    $p = Start-Process $Exe -ArgumentList '--render-snapshots', $dir, '--theme', $theme -WindowStyle Hidden -PassThru
+    [QaFocusSpy]::Watch($p.Id)
+    $p.WaitForExit()
     # With every stall of the run (its log, beside the pictures), so a failure on CI names the step.
     if ($p.ExitCode -ne 0) { Fail "the $theme render ended with $($p.ExitCode): $(Get-Content "$dir\error-$theme.txt" -TotalCount 1) || $((Get-Content "$dir\logs\app.log" -ErrorAction SilentlyContinue | Where-Object { $_ -like '*ui stall*' -or $_ -like '*ui stutter*' }) -join ' || ')" }
-    if ($front -gt 0) { Fail "the $theme render held the foreground ($front samples)" }
   }
   $pictures = @(Get-ChildItem $dir -Filter *.png | ForEach-Object FullName)
   foreach ($must in 'library-files-dark', 'library-files-light', 'menu-files-dark', 'library-chat-notes-dark', 'library-chat-notes-light', 'library-chat-hover-light', 'library-chat-reply-dark', 'chat-images-light', 'chat-gallery-dark', 'menu-dark', 'menu-sync-hover-dark', 'menu-sync-hover-light', 'menu-sync-confirm-light', 'row-menu-dark', 'remove-light', 'library-downloads-dark', 'library-info-light', 'library-removal-dark', 'library-foldersync-light', 'library-settings-dark', 'channel-menu-light', 'tray-menu-dark', 'new-channel-light', 'new-channel-join-dark', 'dialog-new-topic-dark', 'dialog-leave-light', 'dialog-agents-dark', 'library-foldersync-dark', 'foldersync-remove-light', 'add-folder-dark', 'add-folder-shared-light', 'edit-folder-dark', 'share-light', 'library-chat-dark', 'library-direct-light', 'chat-menu-dark', 'chat-files-light', 'prompt-add-request-dark', 'prompt-location-move-light', 'prompt-backlog-dark', 'settings-general-dark', 'settings-transfers-light', 'settings-folders-dark', 'settings-network-light', 'settings-agents-dark', 'settings-advanced-light', 'file-icons-dark', 'tray-both-32') {
@@ -417,7 +557,8 @@ $checks.separate = {
     if ($reached.Count) { Fail "the stand-in heard the test: $($reached -join ' | ')" }
     if (List $real | Where-Object { $_ -match 'Debian' }) { Fail 'the torrent went to the stand-in' }
     # The stand-in's folder with a trailing \: a hand-off to it, not a second instance on the same state.
-    $launch = Start-Process $Exe -ArgumentList '--state-dir', "$real\state\", $fixture.ubuntu -PassThru
+    $launch = Start-Process $Exe -ArgumentList '--state-dir', "$real\state\", $fixture.ubuntu -WindowStyle Hidden -PassThru
+    [QaFocusSpy]::Watch($launch.Id)
     if (-not $launch.WaitForExit(10000)) { $launch.Kill(); Fail 'a launch with a trailing \ did not hand over (a second instance)' }
     WaitFor { List $real | Where-Object { $_ -match 'Ubuntu' } } 10000 'the stand-in to take the torrent' | Out-Null
   } finally {
@@ -428,15 +569,16 @@ $checks.separate = {
   @()
 }
 
+# Without --qa-control, no QA pipe is opened and QA commands cannot reach the app.
 $checks.gate = {
   $dir = New-State
   $p = Start-App $dir -extra @($fixture.debian)
   try {
     WaitFor { List $dir | Where-Object { $_ -match 'Debian' } } 10000 'the torrent' | Out-Null
-    $line = Qa $dir @('remove', 'debian')
-    if ($line -notlike '*qa refused*') { Fail "a --qa command ran without --qa-control: $line" }
-    Qa $dir @('confirm') | Out-Null
-    if (-not (List $dir | Where-Object { $_ -match 'Debian' })) { Fail 'the torrent was removed through a refused --qa' }
+    $reached = $false
+    try { [QaPipeClient]::Send("$dir\state", @('remove', 'debian'), 500) | Out-Null; $reached = $true } catch { }
+    if ($reached) { Fail 'a QA pipe command ran without --qa-control' }
+    if (-not (List $dir | Where-Object { $_ -match 'Debian' })) { Fail 'the torrent was removed without --qa-control' }
   } finally { Stop-App $dir $p; Remove-Item -Recurse -Force $dir }
   @()
 }
@@ -650,7 +792,8 @@ $checks.trash = {
   try {
     $cfg = "$dir\state\config.toml"
     (Get-Content $cfg -Raw) -replace "download_dir = '[^']*'", "download_dir = '$env:USERPROFILE\Downloads'" | Set-Content -NoNewline -Encoding utf8 $cfg
-    $q = Start-Process $Exe -ArgumentList '--state-dir', "$dir\state" -PassThru
+    $q = Start-Process $Exe -ArgumentList '--state-dir', "$dir\state" -WindowStyle Hidden -PassThru
+    [QaFocusSpy]::Watch($q.Id)
     if (-not $q.WaitForExit(20000)) { $q.Kill(); Fail 'a run with a folder in the profile was not refused' }
     if (-not (Log $dir | Where-Object { $_ -like '*launch refused:*' })) { Fail 'no "launch refused" in app.log' }
   } finally { Remove-Item -Recurse -Force $dir }
@@ -834,19 +977,25 @@ $checks.groups = {
     GroupCli @('chat', 'new', 'QA-Channel') | Out-Null
     GroupCli @('chat', 'new', 'QA-Other') | Out-Null
     Qa $dir @('window') | Out-Null
-    $plain = WaitFor { $r = Rows; if ($r -match '(^| \| )QA-Other( \||$)' -and $r -match '(^| \| )QA-Channel( \||$)') { $r } } 5000 'the channels in the sidebar'
+    # Torrents first, then subtle divider, quiet Folder Sync, and Chats collapsed by default (no channels drawn while closed).
+    $collapsed = WaitFor { $r = Rows; if ($r -match 'Downloads \| Sharing \| .*--- \| Folder Sync \| \[chats Chats closed\]') { $r } } 5000 'the torrent-first sidebar with Chats collapsed'
+    Absent $collapsed 'QA-Channel'
+    Absent $collapsed 'QA-Other'
+    # Opening Chats shows ungrouped channels at indent 1; groups sit at indent 1 with their channels at indent 2.
+    Qa $dir @('chats-open', 'true') | Out-Null
+    $plain = WaitFor { $r = Rows; if ($r -match '(^| \| )\.QA-Other( \||$)' -and $r -match '(^| \| )\.QA-Channel( \||$)') { $r } } 5000 'the channels under open Chats'
     if ($plain -match '\[group') { Fail "a group drawn before there is one: $plain" }
-    Once $plain 'QA-Channel' 0
+    Once $plain 'QA-Channel' 1
     # The CLI's group: Agents gets sparkles from its name.
     GroupCli @('chat', 'group', 'new', 'Agents') | Out-Null
     $listed = GroupCli @('chat', 'group', 'list')
     if ($listed -notmatch 'sparkles') { Fail "the CLI's Agents group has no sparkles: $listed" }
     GroupCli @('chat', 'group', 'move', 'QA-Channel', 'Agents') | Out-Null
-    $open = WaitFor { $r = Rows; if ($r -match '\[group Agents open Sparkles\]' -and $r -match '\.QA-Channel') { $r } } 5000 'the channel under its group'
-    Once $open 'QA-Channel' 1
-    Once $open 'QA-Other' 0
+    $open = WaitFor { $r = Rows; if ($r -match '\[group Agents open Sparkles\]' -and $r -match '\.\.QA-Channel') { $r } } 5000 'the channel under its group'
+    Once $open 'QA-Channel' 2
+    Once $open 'QA-Other' 1
     $groupAt = [array]::IndexOf(@($open -split ' \| '), '[group Agents open Sparkles]')
-    $otherAt = [array]::IndexOf(@($open -split ' \| '), 'QA-Other')
+    $otherAt = [array]::IndexOf(@($open -split ' \| '), '.QA-Other')
     if ($groupAt -lt 0 -or $otherAt -lt $groupAt) { Fail "the groups are not drawn before the plain channels: $open" }
     Shot 'groups-open'
     # The menus: the channel's Move to Group with its group checked, and the group's own.
@@ -858,6 +1007,10 @@ $checks.groups = {
     if ($groupMenu -notmatch 'Rename Group' -or $groupMenu -notmatch 'Icon > \[[^\]]*Sparkles \[x\]' -or $groupMenu -notmatch 'Delete Group !') { Fail "the group's menu is not right: $groupMenu" }
     # Closed while it holds the channel shown: no channel rows, the selection marked; then closed holding nothing.
     Qa $dir @('place', 'chat', 'QA-Channel') | Out-Null
+    $chatsHolding = (Qa $dir @('chats-open', 'false')) -replace '^.*?rows ', ''
+    if ($chatsHolding -notmatch '\[chats Chats closed holds\]') { Fail "closed Chats does not hold the selection: $chatsHolding" }
+    Absent $chatsHolding 'QA-Channel'
+    Qa $dir @('chats-open', 'true') | Out-Null
     $holding = (Qa $dir @('group-open', 'Agents', 'false')) -replace '^.*?rows ', ''
     if ($holding -notmatch '\[group Agents closed holds Sparkles\]') { Fail "the closed group does not hold the selection: $holding" }
     Absent $holding 'QA-Channel'
@@ -871,12 +1024,12 @@ $checks.groups = {
     Qa $dir @('sidebar', 'qa-other', 'NewGroup') | Out-Null
     Qa $dir @('dialog', 'type', 'Work') | Out-Null
     Qa $dir @('dialog', 'confirm') | Out-Null
-    $work = WaitFor { $r = Rows; if ($r -match '\[group Work open Briefcase\]' -and $r -match '\.QA-Other') { $r } } 5000 'New Group… to make Work with the channel'
-    Once $work 'QA-Other' 1
+    $work = WaitFor { $r = Rows; if ($r -match '\[group Work open Briefcase\]' -and $r -match '\.\.QA-Other') { $r } } 5000 'New Group… to make Work with the channel'
+    Once $work 'QA-Other' 2
     # A channel moved between groups: drawn once, under the new one (no row left in the old).
     $moved = Qa $dir @('sidebar', 'qa-channel', 'MoveToGroup', 'Work')
-    $moved = WaitFor { $r = Rows; if (($r -split ' \| ' | Where-Object { $_ -eq '.QA-Channel' }).Count -eq 1 -and $r -match '\[group Agents open Sparkles\] \| \[group Work') { $r } } 5000 "the channel under Work only ($moved)"
-    Once $moved 'QA-Channel' 1
+    $moved = WaitFor { $r = Rows; if (($r -split ' \| ' | Where-Object { $_ -eq '..QA-Channel' }).Count -eq 1 -and $r -match '\[group Agents open Sparkles\] \| \[group Work') { $r } } 5000 "the channel under Work only ($moved)"
+    Once $moved 'QA-Channel' 2
     $icon = Qa $dir @('group', 'Work', 'SetGroupIcon', 'Star')
     if ($icon -notmatch '\[group Work open Star\]') { Fail "the icon did not change: $icon" }
     $up = Qa $dir @('group', 'Work', 'MoveGroupUp')
@@ -886,12 +1039,12 @@ $checks.groups = {
     Qa $dir @('dialog', 'confirm') | Out-Null
     WaitFor { $r = Rows; if ($r -match '\[group Projects open Star\]') { $r } } 5000 'the group renamed' | Out-Null
     Qa $dir @('sidebar', 'qa-other', 'RemoveFromGroup') | Out-Null
-    $removed = WaitFor { $r = Rows; if ($r -match '(^| \| )QA-Other( \||$)') { $r } } 5000 'QA-Other back in the plain list'
-    Once $removed 'QA-Other' 0
+    $removed = WaitFor { $r = Rows; if ($r -match '(^| \| )\.QA-Other( \||$)') { $r } } 5000 'QA-Other back in the plain list'
+    Once $removed 'QA-Other' 1
     # Deleted: its channel back in the plain list, nothing lost.
     $deleted = Qa $dir @('group', 'Projects', 'DeleteGroup')
     $deleted = WaitFor { $r = Rows; if ($r -notmatch '\[group Projects') { $r } } 5000 "the group deleted ($deleted)"
-    Once $deleted 'QA-Channel' 0
+    Once $deleted 'QA-Channel' 1
     $groups = GroupCli @('chat', 'group', 'list')
     if ($groups -match 'Projects') { Fail "the CLI still lists the deleted group: $groups" }
     if (Log $dir | Where-Object { $_ -like '*nothing to run*' -or $_ -like '*placeholder*' }) { Fail "a command ran nothing: $((Log $dir | Where-Object { $_ -like '*nothing to run*' }) -join ' | ')" }
@@ -1057,7 +1210,8 @@ $checks.restart = {
   $procs = @()
   # -AtOnce: back as soon as the socket answers, the app maybe still starting (its updater not there yet).
   function StartInstalled([string]$dir, [switch]$AtOnce) {
-    $p = Start-Process "$inst\Seedwell.exe" -ArgumentList @('--state-dir', "$dir\state", '--qa-control') -WorkingDirectory $inst -PassThru
+    $p = Start-Process "$inst\Seedwell.exe" -ArgumentList @('--state-dir', "$dir\state", '--qa-control') -WorkingDirectory $inst -WindowStyle Hidden -PassThru
+    [QaFocusSpy]::Watch($p.Id)
     WaitFor { & $icli --socket "$dir\state\control.sock" status 2>&1 | Out-Null; $LASTEXITCODE -eq 0 } 20000 'the installed copy to answer' | Out-Null
     if (-not $AtOnce) { Started $dir }
     $p
@@ -1068,7 +1222,7 @@ $checks.restart = {
   function Early([string]$dir) { if (Log $dir | Where-Object { $_ -like '*launch: on the UI thread*' }) { 'after the app had started' } else { 'while the app was still starting' } }
   function Started([string]$dir) { WaitFor { Log $dir | Where-Object { $_ -like '*launch: on the UI thread*' } } 20000 'the app to finish starting' | Out-Null }
   function AppPid([string]$dir) { ((& $icli --socket "$dir\state\control.sock" --json status 2>&1) -join '' | ConvertFrom-Json).pid }
-  function OnState([string]$dir) { @(Get-CimInstance Win32_Process -Filter "Name='Seedwell.exe'" | Where-Object { $_.CommandLine -like "*$dir\state*" -and $_.CommandLine -notmatch '--qa |--quit' }) }
+  function OnState([string]$dir) { @(Get-CimInstance Win32_Process -Filter "Name='Seedwell.exe'" | Where-Object { $_.CommandLine -like "*$dir\state*" -and $_.CommandLine -notmatch '--quit' }) }
   try {
     $pb = StartInstalled $b; $pa = StartInstalled $a -AtOnce; $procs += $pa, $pb
     $oldA = $pa.Id
@@ -1116,7 +1270,7 @@ $checks.restart = {
     if ($LASTEXITCODE -ne 4 -or $no -notmatch 'seedwell agents request full') { Fail "below Full: exit $LASTEXITCODE, $no" }
     if ($pl.HasExited) { Fail 'the app below Full was restarted' }
   } finally {
-    foreach ($d in $a, $b) { foreach ($r in @(OnState $d)) { Start-Process "$inst\Seedwell.exe" -ArgumentList @('--state-dir', "`"$d\state`"", '--quit') -Wait; $q = Get-Process -Id $r.ProcessId -ErrorAction SilentlyContinue; if ($q -and -not $q.WaitForExit(30000)) { $q.Kill() } } }
+    foreach ($d in $a, $b) { foreach ($r in @(OnState $d)) { Start-Process "$inst\Seedwell.exe" -ArgumentList @('--state-dir', "`"$d\state`"", '--quit') -WindowStyle Hidden -Wait; $q = Get-Process -Id $r.ProcessId -ErrorAction SilentlyContinue; if ($q -and -not $q.WaitForExit(30000)) { $q.Kill() } } }
     Stop-App $low $pl
     Remove-Item -Recurse -Force $a, $b, $low, $root -ErrorAction SilentlyContinue
   }
@@ -1727,6 +1881,7 @@ $checks.readonly = {
     } finally { Stop-App $alone $pc }
   }
   try {
+    WaitForSync $a
     # Paired with nothing, it is there and works: in Add Folder for a folder of this PC, not for one shared with me.
     Qa $a @('window') | Out-Null
     $open = Qa $a @('add-folder', 'open')
@@ -2256,12 +2411,12 @@ $checks.platform = {
 $checks.slowstart = {
   $dir = New-State
   $env:SEEDWELL_QA_SLOW_CORE_MS = '4000'
-  try { $p = Start-Process $Exe -ArgumentList @('--state-dir', "$dir\state", '--qa-control') -PassThru }
+  try { $p = Start-Process $Exe -ArgumentList @('--state-dir', "$dir\state", '--qa-control') -WindowStyle Hidden -PassThru; [QaFocusSpy]::Watch($p.Id) }
   finally { Remove-Item env:SEEDWELL_QA_SLOW_CORE_MS -ErrorAction SilentlyContinue }
   try {
     WaitFor { Log $dir | Where-Object { $_ -like '*tray: icon created*' } } 10000 'the tray icon before the core' | Out-Null
     if (Log $dir | Where-Object { $_ -like '*launch: core ready*' }) { Fail 'the core was ready before the icon: nothing to show for a slow core' }
-    Launch $dir @('--qa', 'window') | Out-Null
+    [QaPipeClient]::Send("$dir\state", @('--async', 'window'), 5000) | Out-Null
     WaitFor { Log $dir | Where-Object { $_ -like '*qa window: waits for the core*' } } 5000 'the command to wait for the core' | Out-Null
     $ready = WaitFor { Log $dir | Where-Object { $_ -like '*launch: core ready after*' } | Select-Object -First 1 } 20000 'the core'
     if ($ready -notmatch 'after (\d+) ms' -or [int]$Matches[1] -lt 4000) { Fail "the core did not take the 4 s it was made to: $ready" }
@@ -2283,7 +2438,7 @@ $checks.slowstart = {
 $checks.startturns = {
   function Slow([string]$dir) {
     $env:SEEDWELL_QA_SLOW_START_STEP_MS = '900'
-    try { Start-Process $Exe -ArgumentList @('--state-dir', "$dir\state", '--qa-control') -PassThru }
+    try { $sp = Start-Process $Exe -ArgumentList @('--state-dir', "$dir\state", '--qa-control') -WindowStyle Hidden -PassThru; [QaFocusSpy]::Watch($sp.Id); $sp }
     finally { Remove-Item env:SEEDWELL_QA_SLOW_START_STEP_MS -ErrorAction SilentlyContinue }
   }
   $dir = New-State
@@ -2291,7 +2446,7 @@ $checks.startturns = {
   try {
     WaitFor { Log $dir | Where-Object { $_ -like '*launch: core ready after*' } } 20000 'the core' | Out-Null
     Add-Content -Encoding utf8 "$dir\state\config.toml" '# changed while the app starts'
-    Launch $dir @('--qa', 'window') | Out-Null
+    [QaPipeClient]::Send("$dir\state", @('--async', 'window'), 5000) | Out-Null
     $steps = WaitFor { Log $dir | Where-Object { $_ -like '*launch: on the UI thread, ms:*' } | Select-Object -First 1 } 20000 'the steps to end'
     if (-not (Log $dir | Where-Object { $_ -like '*qa window: waits for the core*' })) { Fail 'the command did not wait for the steps' }
     WaitFor { Log $dir | Where-Object { $_ -like '*qa window: *' -and $_ -notlike '*waits for the core*' } } 10000 'the waiting command to run' | Out-Null
@@ -2306,7 +2461,7 @@ $checks.startturns = {
   $p = Slow $dir
   try {
     WaitFor { Log $dir | Where-Object { $_ -like '*launch: core ready after*' } } 20000 'the core' | Out-Null
-    Launch $dir @('--quit') | Out-Null
+    [QaPipeClient]::Send("$dir\state", @('--quit'), 5000) | Out-Null
     if (-not $p.WaitForExit(30000)) { Fail 'a quit during the steps did not end the app within 30 s' }
     $done = Log $dir | Where-Object { $_ -like '*quit: shutdown*' } | Select-Object -Last 1
     if ($done -notmatch 'finished True') { Fail "a quit during the steps: no finished shutdown: $((Log $dir | Select-Object -Last 5) -join ' | ')" }
@@ -2762,12 +2917,15 @@ $checks.netdrive = {
     WaitFor { Log $b | Where-Object { $_ -like "*drives: network drive ${letter}: came*" } } 10000 'the app to hear the drive come back' | Out-Null
     try { WaitFor { $t = & $row; [long]$t.done_bytes -gt $kept + 1MB -and -not $t.error } 20000 'B to go on downloading' | Out-Null }
     catch { Fail "$_; B: $(& $say (& $row))" }
-    try { WaitFor { $t = & $row; $t.progress -ge 1 } 60000 'B to finish' | Out-Null }
-    catch { Fail "$_; B: $(& $say (& $row))" }
+    # Progress reaches 1 as soon as the last piece verifies; with staging (New-State sets incomplete_dir on C:, while
+    # save_path is on the mapped network drive) finalize copies 24 MB cross-volume to .seedwell-part and atomically
+    # renames it to QA-Net.bin afterwards. Wait for the finalized file to land, not just progress == 1.
+    try { WaitFor { $t = & $row; $t.progress -ge 1 -and (Test-Path "$b\net\dl\QA-Net.bin") } 60000 'B to finish and finalize onto the network drive' | Out-Null }
+    catch { Fail "$_; B: $(& $say (& $row)), file exists: $(Test-Path "$b\net\dl\QA-Net.bin")" }
     $want = (Get-FileHash "$a\seed\QA-Net.bin").Hash
     if ((Get-FileHash "$b\net\dl\QA-Net.bin").Hash -ne $want) { Fail 'the file on the network drive is not the seeded one' }
     Write-Host "  netdrive: back and finished, $([int]((Get-Date) - $gone).TotalSeconds) s after the drive went"
-  } finally {
+  } catch { throw (Explain $_) } finally {
     if ($pb) { Stop-App $b $pb }
     Stop-App $a $pa
     & $unmap
@@ -2814,11 +2972,11 @@ $checks.sleepwake = {
     $wakes = (& $decisions 'did_wake').Count
     if ($wakes -ne 1) { Fail "one wake reached the core $wakes times" }
 
-    try { WaitFor { $t = QaTransfer $b 'QA-Sleep*'; $t.progress -ge 1 } 60000 'B to finish after the wake' | Out-Null }
-    catch { Fail "$_; B: $(& $say (QaTransfer $b 'QA-Sleep*'))" }
+    try { WaitFor { $t = QaTransfer $b 'QA-Sleep*'; $t.progress -ge 1 -and (Test-Path "$b\dl\got\QA-Sleep.bin") } 60000 'B to finish and finalize after the wake' | Out-Null }
+    catch { Fail "$_; B: $(& $say (QaTransfer $b 'QA-Sleep*')), file exists: $(Test-Path "$b\dl\got\QA-Sleep.bin")" }
     if ((Get-FileHash "$b\dl\got\QA-Sleep.bin").Hash -ne (Get-FileHash "$a\seed\QA-Sleep.bin").Hash) { Fail 'the file is not the seeded one' }
     Write-Host "  sleepwake: $kept bytes at the sleep; $(@(& $decisions 'will_sleep')[0] -replace '^.*"note":"([^"]*)".*$', '$1')"
-  } finally {
+  } catch { throw (Explain $_) } finally {
     if ($pb) { Stop-App $b $pb }
     Stop-App $a $pa
     Remove-Item -Recurse -Force $a, $b -ErrorAction SilentlyContinue
@@ -3158,7 +3316,8 @@ $checks.damaged = {
   $dir = New-State
   New-Item -ItemType Directory "$dir\state\state.redb" | Out-Null
   'not a database' | Set-Content "$dir\state\state.redb\x"
-  $q = Start-Process $Exe -ArgumentList '--state-dir', "$dir\state", '--qa-control' -PassThru
+  $q = Start-Process $Exe -ArgumentList '--state-dir', "$dir\state", '--qa-control' -WindowStyle Hidden -PassThru
+  [QaFocusSpy]::Watch($q.Id)
   try {
     if (-not $q.WaitForExit(30000)) { $q.Kill(); Fail 'the app ran on with a damaged state' }
     if ($q.ExitCode -ne 2) { Fail "it ended with exit code $($q.ExitCode), not 2" }
@@ -3352,11 +3511,15 @@ $checks.files = {
 
     Qa $dir @('files', 'check', 'QA-Files', 'file-05.txt') | Out-Null
     $skipped = WaitFor { $s = Qa $dir @('files'); if ($s -match 'file-05\.txt:Off' -and $s -match 'pending False') { $s } } 5000 'the check sent to the engine'
-    # Read again from the engine: closed and opened.
+    if ($skipped -notmatch 'show-skipped "Selected Only"') { Fail "unchecking in an all-selected torrent did not keep skipped files shown in place: $skipped" }
+    # Read again from the engine: closed and opened. A subselected torrent defaults to selected-only (hiding file-05.txt)
+    # with "Show All Files"; toggling reveals file-05.txt:Off and switches the button to "Selected Only".
     Qa $dir @('files', 'toggle', 'QA-Files') | Out-Null
     Qa $dir @('files', 'toggle', 'QA-Files') | Out-Null
     $again = WaitFor { $s = Qa $dir @('files'); if ($s -match 'rows \d+ \[') { $s } } 10000 'the files read again'
-    if ($again -notmatch 'file-05\.txt:Off') { Fail "the engine did not keep the skipped file: $again" }
+    if ($again -match 'file-05\.txt' -or $again -notmatch 'show-skipped "Show All Files"') { Fail "reopening a subselected torrent did not default to selected-only: $again" }
+    $revealed = Qa $dir @('files', 'show-skipped', 'QA-Files')
+    if ($revealed -notmatch 'file-05\.txt:Off' -or $revealed -notmatch 'show-skipped "Selected Only"') { Fail "toggling Show All Files did not reveal the skipped file: $revealed" }
 
     $filtered = Qa $dir @('files', 'filter', 'QA-Files', 'part')
     if ($filtered -notmatch 'filter "part"' -or $filtered -match 'file-0') { Fail "the filter did not narrow the rows: $filtered" }
@@ -4627,7 +4790,7 @@ $checks.ondemandfirst = {
     # Three: the first download of an unhashed file, slowed to 4 MB/s. Progress, A's bytes, and nothing waits for the stream.
     & $Cli --socket $sb sync settings --down 4m 2>&1 | Out-Null
     $before = (Log $b).Count
-    Launch $b @('--qa', 'ondemand', 'read', 'big.bin') | Out-Null
+    [QaPipeClient]::Send("$b\state", @('--async', 'ondemand', 'read', 'big.bin'), 5000) | Out-Null
     $reading = 0
     $until = [DateTime]::Now.AddSeconds(90)
     do {
@@ -4699,15 +4862,11 @@ $checks.quit = {
     if ($last -notmatch 'clean') { Fail "the run is not marked clean in launches.log: $last" }
     # Again, with nothing left to quit (an installer asks each copy it found): it ends, it never starts an app.
     $before = (Log $dir).Count
-    $again = Start-Process $Exe -ArgumentList @('--state-dir', "$dir\state", '--quit') -PassThru
+    $again = Start-Process $Exe -ArgumentList @('--state-dir', "$dir\state", '--quit') -WindowStyle Hidden -PassThru
+    [QaFocusSpy]::Watch($again.Id)
     if (-not $again.WaitForExit(15000)) { $again.Kill(); $again.WaitForExit(5000) | Out-Null; Fail '--quit with no app running did not end within 15 s' }
     $started = Log $dir | Select-Object -Skip $before | Where-Object { $_ -like '*launch:*' }
     if ($started) { Fail "--quit with no app running started one: $started" }
-    # A QA command for an app that is not running: it ends too, never starting an app without --qa-control.
-    $qa = Start-Process $Exe -ArgumentList @('--state-dir', "$dir\state", '--qa', 'window') -PassThru
-    if (-not $qa.WaitForExit(15000)) { $qa.Kill(); $qa.WaitForExit(5000) | Out-Null; Fail '--qa with no app running did not end within 15 s' }
-    $started = Log $dir | Select-Object -Skip $before | Where-Object { $_ -like '*launch:*' }
-    if ($started) { Fail "--qa with no app running started one: $started" }
   } finally { Stop-App $dir $p; Remove-Item -Recurse -Force $dir }
   @()
 }
@@ -4716,8 +4875,12 @@ $checks.quit = {
 
 $results = @()
 $total = [Diagnostics.Stopwatch]::StartNew()
+$prevQuiet = $env:SEEDWELL_QA_QUIET
+$env:SEEDWELL_QA_QUIET = '1'
+try {
 foreach ($n in $names) {
   $clock = [Diagnostics.Stopwatch]::StartNew()
+  [QaFocusSpy]::Start($Exe)
   try {
     $pictures = @(& $checks[$n])
     # A picture a check reports that is not there: its shot failed (Copy-Item only says so and goes on).
@@ -4730,14 +4893,28 @@ foreach ($n in $names) {
   # An app the check left running: quit (ended if it does not), and a check that passed fails for it.
   $left = @($script:Started | Where-Object { -not $_.P.HasExited })
   foreach ($s in $left) {
-    if (Test-Path "$($s.Dir)\state") { Launch $s.Dir @('--quit') | Out-Null }
+    if (Test-Path "$($s.Dir)\state") {
+      $sent = $false
+      if ($s.QaControl) { try { [QaPipeClient]::Send("$($s.Dir)\state", @('--quit'), 5000) | Out-Null; $sent = $true } catch { } }
+      if (-not $sent) { Launch $s.Dir @('--quit') | Out-Null }
+    }
     if (-not $s.P.WaitForExit(30000)) { $s.P.Kill(); $s.P.WaitForExit(5000) | Out-Null }
     Remove-Item -Recurse -Force $s.Dir -ErrorAction SilentlyContinue
   }
   $script:Started.Clear()
+  $steals = @([QaFocusSpy]::Stop())
   if ($left -and $results[-1].Result -eq 'PASS') { $results[-1].Result = 'FAIL'; $results[-1].Note = "left $($left.Count) app(s) running: $(($left | ForEach-Object { $_.Dir }) -join ', ')" }
+  if ($steals.Count -gt 0) {
+    $stealNote = "stole foreground focus: $($steals -join '; ')"
+    if ($results[-1].Result -eq 'PASS') { $results[-1].Result = 'FAIL'; $results[-1].Note = $stealNote }
+    else { $results[-1].Note = "$($results[-1].Note) | $stealNote" }
+  }
   $r = $results[-1]
   Write-Host ("{0,-10} {1}  {2,5:n1} s  {3}" -f $r.Check, $r.Result, $r.Seconds, $r.Note)
+}
+} finally {
+  [QaFocusSpy]::Stop() | Out-Null
+  if ($null -eq $prevQuiet) { Remove-Item Env:SEEDWELL_QA_QUIET -ErrorAction SilentlyContinue } else { $env:SEEDWELL_QA_QUIET = $prevQuiet }
 }
 $failed = @($results | Where-Object Result -eq 'FAIL').Count
 Write-Host ("{0} of {1} passed in {2:n1} s; pictures in {3}" -f ($results.Count - $failed), $results.Count, $total.Elapsed.TotalSeconds, $Out)

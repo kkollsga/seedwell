@@ -4497,7 +4497,7 @@ async fn a_fetch_that_gets_the_same_bytes_again_and_again_gives_up_at_the_stall(
     b.h.test_build_fail(true);
     let t = Instant::now();
     let e = loop {
-        assert!(t.elapsed() < Duration::from_secs(60), "still coming after 60 s of the same bytes");
+        assert!(t.elapsed() < Duration::from_secs(15), "still coming after 15 s of the same bytes (3 s stall)");
         match b.h.od_fetch_wait(&id, P, Duration::from_millis(300)).await {
             Ok(FetchWait::Here(_)) => panic!("here, though every download of it was taken away"),
             Ok(FetchWait::Coming { .. }) => {}

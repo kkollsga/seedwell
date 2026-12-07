@@ -62,19 +62,33 @@ fn a_list_loads_then_shows_its_header_and_rows_with_one_top_folder_open() {
     l.loaded("t".into(), Some(season()), 0);
     let v = l.view("t".into(), false).unwrap();
     assert_eq!(v.status, None);
-    assert_eq!(names(&l), ["Show S01", "Extras", "info.nfo", "Show.S01E02.mkv", "Show.S01E10.mkv"]);
+    // Subselected torrent (2 of 4 selected): defaults to showing only the selected files, with a button to show all.
+    assert_eq!(names(&l), ["Show S01", "Show.S01E02.mkv", "Show.S01E10.mkv"]);
     let h = v.header.unwrap();
     assert_eq!(h.summary, "2 of 4 files · 500 bytes of 551 bytes selected");
     assert_eq!(h.summary_help, "Skipped files stay on disk");
     assert!(h.filter.is_none() && h.show_all.is_none(), "a short list has neither");
+    assert_eq!(
+        h.show_skipped,
+        Some(FileListButton { title: "Show All Files".into(), help: "Show skipped files too (2 hidden)".into(), enabled: true })
+    );
     assert_eq!((h.select_all.title.as_str(), h.select_all.help.as_str(), h.select_all.enabled), ("Select All", "Download every file", true));
     assert_eq!((h.select_none.title.as_str(), h.select_none.help.as_str(), h.select_none.enabled), ("Select None", "Skip every file; skipped files stay on disk", true));
     assert_eq!((v.priority_help.as_str(), v.complete_label.as_str(), v.max_rows), ("Priority", "Complete", Some(13)));
+    // Clicking "Show All Files" reveals the skipped files and flips the button to "Selected Only".
+    l.toggle_show_skipped("t".into());
+    let v = l.view("t".into(), false).unwrap();
+    assert_eq!(names(&l), ["Show S01", "Extras", "info.nfo", "Show.S01E02.mkv", "Show.S01E10.mkv"]);
+    assert_eq!(
+        v.header.unwrap().show_skipped,
+        Some(FileListButton { title: "Selected Only".into(), help: "Show only the selected files".into(), enabled: true })
+    );
 }
 
 #[test]
 fn every_row_says_what_its_controls_do() {
     let l = window();
+    l.set_show_skipped("t".into(), true);
     let v = l.view("t".into(), false).unwrap();
     let r = |name: &str| v.rows.iter().find(|r| r.file.name == name).unwrap();
     let top = r("Show S01");
@@ -149,6 +163,7 @@ fn select_all_and_none_cover_what_the_filter_shows() {
 #[test]
 fn clicks_select_one_row_command_adds_or_removes_and_shift_takes_the_range() {
     let l = window();
+    l.set_show_skipped("t".into(), true);
     let (e02, e10, nfo) = (node(&l, "S01E02"), node(&l, "S01E10"), node(&l, "info.nfo"));
     l.click("t".into(), e02, false, false);
     assert_eq!(l.selection(), Some(FileSelection { torrent_id: "t".into(), nodes: vec![e02] }));
@@ -212,6 +227,7 @@ fn an_action_on_a_selected_row_covers_the_selection() {
 #[test]
 fn space_and_the_arrows_act_on_the_selected_rows() {
     let l = window();
+    l.set_show_skipped("t".into(), true);
     assert_eq!(l.space(), None, "nothing selected");
     let (top, extras, sample) = (node(&l, "Show S01"), node(&l, "Extras"), node(&l, "sample"));
     l.click("t".into(), extras, false, false);
@@ -367,4 +383,108 @@ fn the_rows_triangle_and_show_all_say_what_they_do() {
     assert_eq!(file_list_toggle(true), FileListToggle { help: "Hide the files".into(), label: "Hide files".into() });
     assert_eq!(file_list_show_all(false).title, "Show All");
     assert_eq!(file_list_show_all(false).help, "Grow long file lists to their full height instead of scrolling inside");
+}
+
+/// Failure: expanding a multi-season torrent with only one season selected shows every skipped
+/// season by default instead of only the selected files, or offers no button to reveal the rest.
+#[test]
+fn subselected_torrent_opens_only_selected_folders_and_toggles_to_all() {
+    let files = vec![
+        file(0, "Series/Season 1/S01E01.mkv", 100, 0, Skip),
+        file(1, "Series/Season 1/S01E02.mkv", 100, 0, Skip),
+        file(2, "Series/Season 2/S02E01.mkv", 100, 50, Normal),
+        file(3, "Series/Season 2/S02E02.mkv", 100, 0, Normal),
+        file(4, "Series/Season 3/S03E01.mkv", 100, 0, Skip),
+    ];
+    let l = FileLists::new(FileListPlace::Window);
+    l.expand("t".into());
+    l.loaded("t".into(), Some(files), 0);
+    // Only the selected branch is visible, and the lone selected folder chain opens straight to the files.
+    assert_eq!(names(&l), ["Series", "Season 2", "S02E01.mkv", "S02E02.mkv"]);
+    let btn = l.view("t".into(), false).unwrap().header.unwrap().show_skipped.unwrap();
+    assert_eq!((btn.title.as_str(), btn.help.as_str()), ("Show All Files", "Show skipped files too (3 hidden)"));
+
+    // Toggling shows all seasons; selecting a skipped row and toggling back prunes the hidden selection.
+    l.toggle_show_skipped("t".into());
+    assert_eq!(names(&l), ["Series", "Season 1", "Season 2", "S02E01.mkv", "S02E02.mkv", "Season 3"]);
+    let s1 = node(&l, "Season 1");
+    l.click("t".into(), s1, false, false);
+    assert_eq!(l.selection().unwrap().nodes, [s1]);
+    l.toggle_show_skipped("t".into());
+    assert_eq!(names(&l), ["Series", "Season 2", "S02E01.mkv", "S02E02.mkv"]);
+    assert_eq!(l.selection(), None, "selection on a hidden skipped row is cleared");
+
+    // When every file is selected, the toggle button disappears.
+    l.select_all("t".into(), true);
+    assert!(l.view("t".into(), false).unwrap().header.unwrap().show_skipped.is_none());
+}
+
+/// Failure: unchecking one file in a torrent that opened with every file selected makes the row
+/// disappear immediately under the user's cursor, instead of staying visible until toggled or
+/// reopened as a subselected torrent.
+#[test]
+fn all_selected_torrent_keeps_newly_unchecked_file_visible_until_reopened() {
+    let files = vec![
+        file(0, "Pack/a.txt", 100, 0, Normal),
+        file(1, "Pack/b.txt", 100, 0, Normal),
+        file(2, "Pack/c.txt", 100, 0, Normal),
+    ];
+    let l = FileLists::new(FileListPlace::Window);
+    l.expand("t".into());
+    l.loaded("t".into(), Some(files.clone()), 0);
+    assert_eq!(names(&l), ["Pack", "a.txt", "b.txt", "c.txt"]);
+    assert!(l.view("t".into(), false).unwrap().header.unwrap().show_skipped.is_none());
+
+    // Uncheck b.txt: it stays visible in place as skipped, and the header offers "Selected Only".
+    let b = node(&l, "b.txt");
+    assert!(l.toggle_check("t".into(), b));
+    assert_eq!(names(&l), ["Pack", "a.txt", "b.txt", "c.txt"]);
+    let view = l.view("t".into(), false).unwrap();
+    assert_eq!(view.rows.iter().find(|r| r.file.name == "b.txt").unwrap().file.check, FileCheck::Off);
+    assert_eq!(view.header.unwrap().show_skipped.unwrap().title, "Selected Only");
+
+    // Flush edits, collapse, and reopen from the engine: now it opens subselected (selected only).
+    let _ = l.take_edits("t".into());
+    l.sent("t".into(), true);
+    l.collapse("t".into());
+    let mut updated = files;
+    updated[1].priority = Skip;
+    assert!(l.expand("t".into()));
+    l.loaded("t".into(), Some(updated), 100);
+    assert_eq!(names(&l), ["Pack", "a.txt", "c.txt"]);
+    assert_eq!(l.view("t".into(), false).unwrap().header.unwrap().show_skipped.unwrap().title, "Show All Files");
+}
+
+/// Failure: skipping a selected row in selected-only mode leaves a stale hidden selection, or
+/// clicking Select All / Select None followed by a checkbox snap-hides rows under the cursor, or
+/// a bare "-" filter makes Select All miss files inside collapsed folders.
+#[test]
+fn subselection_edits_prune_hidden_selection_and_avoid_snap_hide() {
+    let files = vec![
+        file(0, "Series/Season 1/S01E01.mkv", 100, 0, Skip),
+        file(1, "Series/Season 2/S02E01.mkv", 100, 0, Normal),
+        file(2, "Series/Season 2/S02E02.mkv", 100, 0, Normal),
+    ];
+    let l = FileLists::new(FileListPlace::Window);
+    l.expand("t".into());
+    l.loaded("t".into(), Some(files), 0);
+
+    // Skipping a selected file in selected-only mode prunes it from the selection.
+    let e01 = node(&l, "S02E01");
+    l.click("t".into(), e01, false, false);
+    assert_eq!(l.space().as_deref(), Some("t"));
+    assert_eq!(names(&l), ["Series", "Season 2", "S02E02.mkv"]);
+    assert_eq!(l.selection(), None, "skipped row hidden in selected-only mode is pruned from selection");
+
+    // Select All leaves subselection; unchecking one file afterward keeps it visible in place.
+    assert!(l.select_all("t".into(), true));
+    let e02 = node(&l, "S02E02");
+    assert!(l.toggle_check("t".into(), e02));
+    assert!(names(&l).contains(&"S02E02.mkv".to_string()), "newly unchecked file stays visible after Select All");
+    assert_eq!(l.view("t".into(), false).unwrap().header.unwrap().show_skipped.unwrap().title, "Selected Only");
+
+    // A bare "-" is not an active search filter, so Select All still covers collapsed folders.
+    l.set_filter("t".into(), "-".into());
+    assert!(l.select_all("t".into(), false));
+    assert_eq!(l.view("t".into(), false).unwrap().header.unwrap().wanted_count, 0);
 }

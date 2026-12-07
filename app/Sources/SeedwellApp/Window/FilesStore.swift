@@ -164,6 +164,11 @@ import Observation
         changed(id)
     }
 
+    func toggleShowSkipped(_ id: String) {
+        lists.toggleShowSkipped(torrent: id)
+        changed(id)
+    }
+
     /// The check of a row (and of the selection it is in).
     func toggleCheck(_ id: String, _ node: UInt32) {
         if lists.toggleCheck(torrent: id, node: node) { edited(id) }

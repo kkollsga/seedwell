@@ -5,12 +5,13 @@
 //! classes that asked for bandwidth in the last second, so an idle class never wastes its share
 //! and a saturated limit divides 4 : 2 : 1 between busy classes.
 //!
-//! Callers *charge* the bytes they moved and get back how long to wait before moving more
-//! ("debt model"). That keeps the hot path to one short mutex section and needs no timers when a
-//! direction is unlimited.
+//! Callers *reserve* a budget before moving bytes and *refund* whatever a short read did not use.
+//! Because no peer reads or sends without a grant from the bucket, total throughput across any
+//! number of peers cannot exceed the configured limit (the older post-read debt model capped waits
+//! at 5 s, so dozens of peers reading 64–128 KiB apiece broke the limit and drove debt to -inf).
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::api::Priority;
@@ -24,15 +25,53 @@ pub enum Dir {
     Up,
 }
 
+/// Answer of a reservation request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reserve {
+    /// Allowed to move up to this many bytes now (`>= 1`).
+    Grant(usize),
+    /// Bucket has no room for a chunk right now; retry after this duration.
+    Wait(Duration),
+}
+
 const CLASSES: usize = 3;
 const WEIGHTS: [f64; CLASSES] = [4.0, 2.0, 1.0];
-/// A class that has not been charged for this long stops receiving a share.
+/// A class that has not asked for bandwidth for this long stops receiving a share.
 const ACTIVE_WINDOW: Duration = Duration::from_millis(1000);
+/// Longest wakeup delay handed out: shorter than `ACTIVE_WINDOW` so a waiting class keeps its share
+/// and a raised or removed limit takes effect quickly.
+const MAX_WAIT: Duration = Duration::from_millis(500);
+const MIN_WAIT: Duration = Duration::from_millis(2);
+
+/// Burst capacity for `rate` bytes/s: 250 ms of rate (smooth on coarse OS timers without multi-MB
+/// spikes), with a floor large enough for at least one block.
+fn burst_for(rate: u64) -> f64 {
+    (rate as f64 * 0.25).max(32.0 * 1024.0)
+}
 
 #[derive(Clone, Copy, Debug)]
 struct Bucket {
     tokens: f64,
     last_demand: Option<Instant>,
+    /// Next staggered wakeup instant for peers waiting on this bucket (avoids thundering herds).
+    next_wakeup: Option<Instant>,
+}
+
+impl Bucket {
+    fn empty() -> Self {
+        Self { tokens: 0.0, last_demand: None, next_wakeup: None }
+    }
+
+    fn schedule_wait(&mut self, now: Instant, need: f64, chunk: f64, share: f64) -> Duration {
+        let rate = share.max(1.0);
+        let base = Duration::from_secs_f64((need / rate).clamp(MIN_WAIT.as_secs_f64(), MAX_WAIT.as_secs_f64()));
+        let step = Duration::from_secs_f64((chunk / rate).clamp(0.001, 0.25));
+        let earliest = now + base;
+        let max_at = now + MAX_WAIT;
+        let slot = self.next_wakeup.map_or(earliest, |w| w.max(earliest)).min(max_at);
+        self.next_wakeup = Some((slot + step).min(max_at));
+        slot.saturating_duration_since(now).max(MIN_WAIT)
+    }
 }
 
 #[derive(Debug)]
@@ -48,10 +87,24 @@ impl Direction {
         Self {
             rate: rate.unwrap_or(0),
             last_refill: None,
-            buckets: [Bucket {
-                tokens: 0.0,
-                last_demand: None,
-            }; CLASSES],
+            buckets: [Bucket::empty(); CLASSES],
+        }
+    }
+
+    fn set_rate(&mut self, rate: Option<u64>) {
+        let r = rate.unwrap_or(0);
+        self.rate = r;
+        if r == 0 {
+            self.last_refill = None;
+            self.buckets = [Bucket::empty(); CLASSES];
+            return;
+        }
+        let cap = burst_for(r);
+        for b in &mut self.buckets {
+            if b.tokens > cap {
+                b.tokens = cap;
+            }
+            b.next_wakeup = None;
         }
     }
 
@@ -68,6 +121,10 @@ impl Direction {
         w
     }
 
+    fn class_cap(&self, class: usize, total_w: f64) -> f64 {
+        (burst_for(self.rate) * WEIGHTS[class] / total_w).max(16.0 * 1024.0)
+    }
+
     fn refill(&mut self, now: Instant, charging: usize) {
         let Some(last) = self.last_refill else {
             self.last_refill = Some(now);
@@ -80,22 +137,16 @@ impl Direction {
         self.last_refill = Some(now);
         let produced = self.rate as f64 * dt;
         let total_w = self.active_weight(now, charging);
-        // One second of burst per class share keeps short stalls from losing throughput without
-        // letting a long-idle class bank unbounded credit.
-        let burst = (self.rate as f64).max(32.0 * 1024.0);
+        let burst = burst_for(self.rate);
         for (i, (b, w)) in self.buckets.iter_mut().zip(WEIGHTS).enumerate() {
             let busy = i == charging
                 || b.last_demand.is_some_and(|t| now.saturating_duration_since(t) < ACTIVE_WINDOW);
             if !busy {
-                // Spend nothing on idle classes, and forgive their debt.
-                if b.tokens < 0.0 {
-                    b.tokens = 0.0;
-                }
                 continue;
             }
             let share = produced * w / total_w;
-            let cap = burst * w / total_w;
-            b.tokens = (b.tokens + share).min(cap.max(16.0 * 1024.0));
+            let cap = (burst * w / total_w).max(16.0 * 1024.0);
+            b.tokens = (b.tokens + share).min(cap);
         }
     }
 }
@@ -103,8 +154,8 @@ impl Direction {
 /// Shared limiter. Cheap to clone behind an `Arc`.
 #[derive(Debug)]
 pub struct RateLimiter {
-    down_limited: AtomicBool,
-    up_limited: AtomicBool,
+    down_rate: AtomicU64,
+    up_rate: AtomicU64,
     inner: Mutex<[Direction; 2]>,
 }
 
@@ -120,8 +171,8 @@ impl RateLimiter {
     /// New limiter; `None` is unlimited.
     pub fn new(down: Option<u64>, up: Option<u64>) -> Self {
         Self {
-            down_limited: AtomicBool::new(down.is_some()),
-            up_limited: AtomicBool::new(up.is_some()),
+            down_rate: AtomicU64::new(down.unwrap_or(0)),
+            up_rate: AtomicU64::new(up.unwrap_or(0)),
             inner: Mutex::new([Direction::new(down), Direction::new(up)]),
         }
     }
@@ -129,18 +180,24 @@ impl RateLimiter {
     /// Change the limits at runtime (alt-speed toggles, settings).
     pub fn set_limits(&self, down: Option<u64>, up: Option<u64>) {
         let mut g = self.lock();
-        g[0].rate = down.unwrap_or(0);
-        g[1].rate = up.unwrap_or(0);
-        self.down_limited.store(down.is_some(), Ordering::Relaxed);
-        self.up_limited.store(up.is_some(), Ordering::Relaxed);
+        g[0].set_rate(down);
+        g[1].set_rate(up);
+        self.down_rate.store(down.unwrap_or(0), Ordering::Relaxed);
+        self.up_rate.store(up.unwrap_or(0), Ordering::Relaxed);
+    }
+
+    /// Current limit for `dir` in bytes/s (`None` = unlimited). Lock-free.
+    pub fn rate(&self, dir: Dir) -> Option<u64> {
+        let r = match dir {
+            Dir::Down => self.down_rate.load(Ordering::Relaxed),
+            Dir::Up => self.up_rate.load(Ordering::Relaxed),
+        };
+        (r != 0).then_some(r)
     }
 
     /// Whether `dir` has a limit. Lock-free, for the unlimited fast path.
     pub fn is_limited(&self, dir: Dir) -> bool {
-        match dir {
-            Dir::Down => self.down_limited.load(Ordering::Relaxed),
-            Dir::Up => self.up_limited.load(Ordering::Relaxed),
-        }
+        self.rate(dir).is_some()
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, [Direction; 2]> {
@@ -148,43 +205,127 @@ impl RateLimiter {
         self.inner.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Account `n` bytes moved by a torrent of `priority`. Returns how long the caller should wait
-    /// before moving more; `Duration::ZERO` means go on.
-    pub fn charge(&self, dir: Dir, priority: Priority, n: u64, now: Instant) -> Duration {
+    /// Reserve up to `want` bytes before moving data (reads, chunked streams). Returns `Grant(n)`
+    /// (`1 <= n <= want`) when tokens are available, or `Wait(d)` when the caller must pause
+    /// without reading. Call [`Self::refund`] with any unused bytes from a short read.
+    pub fn reserve(&self, dir: Dir, priority: Priority, want: usize, now: Instant) -> Reserve {
+        let want = want.max(1);
         if !self.is_limited(dir) {
-            return Duration::ZERO;
+            return Reserve::Grant(want);
         }
         let class = class_of(priority);
         let mut g = self.lock();
         let d = &mut g[dir as usize];
         if d.rate == 0 {
-            return Duration::ZERO;
+            return Reserve::Grant(want);
         }
         d.refill(now, class);
-        d.buckets[class].last_demand = Some(now);
-        d.buckets[class].tokens -= n as f64;
-        let tokens = d.buckets[class].tokens;
-        if tokens >= 0.0 {
-            return Duration::ZERO;
+        let total_w = d.active_weight(now, class);
+        let share = d.rate as f64 * WEIGHTS[class] / total_w;
+        let cap = d.class_cap(class, total_w);
+        let min_grant = want
+            .min((share * 0.02).clamp(1024.0, 16.0 * 1024.0) as usize)
+            .min(cap as usize)
+            .max(1);
+        let b = &mut d.buckets[class];
+        b.last_demand = Some(now);
+        if b.tokens >= min_grant as f64 {
+            let grant = (b.tokens.floor() as usize).min(want).max(1);
+            b.tokens -= grant as f64;
+            b.next_wakeup = None;
+            Reserve::Grant(grant)
+        } else {
+            let need = min_grant as f64 - b.tokens;
+            Reserve::Wait(b.schedule_wait(now, need, min_grant as f64, share))
         }
-        let share = d.rate as f64 * WEIGHTS[class] / d.active_weight(now, class);
-        Duration::from_secs_f64((-tokens / share.max(1.0)).min(5.0))
+    }
+
+    /// Reserve exactly `want` bytes atomically (e.g. a whole BitTorrent block before queuing it to
+    /// send). Never grants a partial chunk.
+    pub fn reserve_exact(&self, dir: Dir, priority: Priority, want: usize, now: Instant) -> Reserve {
+        let want = want.max(1);
+        if !self.is_limited(dir) {
+            return Reserve::Grant(want);
+        }
+        let class = class_of(priority);
+        let mut g = self.lock();
+        let d = &mut g[dir as usize];
+        if d.rate == 0 {
+            return Reserve::Grant(want);
+        }
+        d.refill(now, class);
+        let total_w = d.active_weight(now, class);
+        let share = d.rate as f64 * WEIGHTS[class] / total_w;
+        let cap = d.class_cap(class, total_w);
+        let need_at_least = (want as f64).min(cap);
+        let b = &mut d.buckets[class];
+        b.last_demand = Some(now);
+        if b.tokens >= need_at_least {
+            b.tokens -= want as f64;
+            b.next_wakeup = None;
+            Reserve::Grant(want)
+        } else {
+            let need = need_at_least - b.tokens;
+            Reserve::Wait(b.schedule_wait(now, need, want as f64, share))
+        }
+    }
+
+    /// Return unused bytes from a previous [`Self::reserve`] / [`Self::reserve_exact`].
+    pub fn refund(&self, dir: Dir, priority: Priority, unused: usize, now: Instant) {
+        if unused == 0 || !self.is_limited(dir) {
+            return;
+        }
+        let class = class_of(priority);
+        let mut g = self.lock();
+        let d = &mut g[dir as usize];
+        if d.rate == 0 {
+            return;
+        }
+        let total_w = d.active_weight(now, class);
+        let cap = d.class_cap(class, total_w);
+        let b = &mut d.buckets[class];
+        b.tokens = (b.tokens + unused as f64).min(cap);
+        b.next_wakeup = None;
     }
 }
 
-/// A per-torrent cap (rule `up_limit`), applied on top of the global limiter. Same debt model:
-/// charge what was moved, wait as long as the answer says.
+/// A per-torrent or tracker-group cap, applied on top of the global limiter. Uses the same
+/// pre-transfer reservation model as [`RateLimiter`].
 #[derive(Debug, Default)]
 pub struct TorrentLimit {
     /// Bytes per second; 0 = unlimited.
-    rate: std::sync::atomic::AtomicU64,
-    state: Mutex<(f64, Option<Instant>)>,
+    rate: AtomicU64,
+    state: Mutex<SingleBucket>,
+}
+
+#[derive(Debug, Default)]
+struct SingleBucket {
+    tokens: f64,
+    last: Option<Instant>,
+    next_wakeup: Option<Instant>,
 }
 
 impl TorrentLimit {
     /// Set or clear the limit.
     pub fn set(&self, bytes_per_sec: Option<u64>) {
-        self.rate.store(bytes_per_sec.unwrap_or(0), Ordering::Relaxed);
+        let r = bytes_per_sec.unwrap_or(0);
+        self.rate.store(r, Ordering::Relaxed);
+        let mut g = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if r == 0 {
+            *g = SingleBucket::default();
+        } else {
+            let cap = burst_for(r);
+            if g.tokens > cap {
+                g.tokens = cap;
+            }
+            g.next_wakeup = None;
+        }
+    }
+
+    /// Current limit in bytes/s (`None` = unlimited). Lock-free.
+    pub fn rate(&self) -> Option<u64> {
+        let r = self.rate.load(Ordering::Relaxed);
+        (r != 0).then_some(r)
     }
 
     /// Whether a limit is set (lock-free fast path).
@@ -192,28 +333,88 @@ impl TorrentLimit {
         self.rate.load(Ordering::Relaxed) != 0
     }
 
-    /// Account `n` bytes; returns how long to wait before moving more.
-    pub fn charge(&self, n: u64, now: Instant) -> Duration {
+    fn refill(g: &mut SingleBucket, rate: u64, now: Instant) -> f64 {
+        let cap = burst_for(rate);
+        if let Some(l) = g.last {
+            let dt = now.saturating_duration_since(l).as_secs_f64();
+            if dt > 0.0 {
+                g.tokens = (g.tokens + dt * rate as f64).min(cap);
+                g.last = Some(now);
+            }
+        } else {
+            g.last = Some(now);
+        }
+        cap
+    }
+
+    fn schedule_wait(g: &mut SingleBucket, now: Instant, need: f64, chunk: f64, rate: u64) -> Duration {
+        let r = (rate as f64).max(1.0);
+        let base = Duration::from_secs_f64((need / r).clamp(MIN_WAIT.as_secs_f64(), MAX_WAIT.as_secs_f64()));
+        let step = Duration::from_secs_f64((chunk / r).clamp(0.001, 0.25));
+        let earliest = now + base;
+        let max_at = now + MAX_WAIT;
+        let slot = g.next_wakeup.map_or(earliest, |w| w.max(earliest)).min(max_at);
+        g.next_wakeup = Some((slot + step).min(max_at));
+        slot.saturating_duration_since(now).max(MIN_WAIT)
+    }
+
+    /// Reserve up to `want` bytes before moving data.
+    pub fn reserve(&self, want: usize, now: Instant) -> Reserve {
+        let want = want.max(1);
         let rate = self.rate.load(Ordering::Relaxed);
         if rate == 0 {
-            return Duration::ZERO;
+            return Reserve::Grant(want);
         }
         let mut g = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let (tokens, last) = &mut *g;
-        if let Some(l) = *last {
-            let dt = now.saturating_duration_since(l).as_secs_f64();
-            // One second of burst: enough to ride out scheduling jitter, not to bank credit.
-            *tokens = (*tokens + dt * rate as f64).min(rate as f64);
+        let cap = Self::refill(&mut g, rate, now);
+        let min_grant = want
+            .min((rate as f64 * 0.02).clamp(1024.0, 16.0 * 1024.0) as usize)
+            .min(cap as usize)
+            .max(1);
+        if g.tokens >= min_grant as f64 {
+            let grant = (g.tokens.floor() as usize).min(want).max(1);
+            g.tokens -= grant as f64;
+            g.next_wakeup = None;
+            Reserve::Grant(grant)
         } else {
-            *tokens = rate as f64;
+            let need = min_grant as f64 - g.tokens;
+            Reserve::Wait(Self::schedule_wait(&mut g, now, need, min_grant as f64, rate))
         }
-        *last = Some(now);
-        *tokens -= n as f64;
-        if *tokens >= 0.0 {
-            Duration::ZERO
+    }
+
+    /// Reserve exactly `want` bytes atomically.
+    pub fn reserve_exact(&self, want: usize, now: Instant) -> Reserve {
+        let want = want.max(1);
+        let rate = self.rate.load(Ordering::Relaxed);
+        if rate == 0 {
+            return Reserve::Grant(want);
+        }
+        let mut g = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let cap = Self::refill(&mut g, rate, now);
+        let need_at_least = (want as f64).min(cap);
+        if g.tokens >= need_at_least {
+            g.tokens -= want as f64;
+            g.next_wakeup = None;
+            Reserve::Grant(want)
         } else {
-            Duration::from_secs_f64((-*tokens / rate as f64).min(5.0))
+            let need = need_at_least - g.tokens;
+            Reserve::Wait(Self::schedule_wait(&mut g, now, need, want as f64, rate))
         }
+    }
+
+    /// Return unused bytes from a previous reservation.
+    pub fn refund(&self, unused: usize) {
+        if unused == 0 {
+            return;
+        }
+        let rate = self.rate.load(Ordering::Relaxed);
+        if rate == 0 {
+            return;
+        }
+        let cap = burst_for(rate);
+        let mut g = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        g.tokens = (g.tokens + unused as f64).min(cap);
+        g.next_wakeup = None;
     }
 }
 
@@ -300,20 +501,48 @@ impl GroupSlot {
         *self.group.write().unwrap_or_else(|p| p.into_inner()) = g;
     }
 
-    /// Whether the group caps `dir` (lock-free when the torrent has no group).
-    pub fn is_limited(&self, dir: Dir) -> bool {
-        self.set.load(Ordering::Relaxed)
-            && self.group.read().unwrap_or_else(|p| p.into_inner()).as_ref().is_some_and(|g| g.of(dir).is_limited())
+    /// Current cap of `dir`, if any.
+    pub fn rate(&self, dir: Dir) -> Option<u64> {
+        if !self.set.load(Ordering::Relaxed) {
+            return None;
+        }
+        self.group.read().unwrap_or_else(|p| p.into_inner()).as_ref().and_then(|g| g.of(dir).rate())
     }
 
-    /// Charge `n` bytes to the group; how long to wait.
-    pub fn charge(&self, dir: Dir, n: u64, now: Instant) -> Duration {
+    /// Whether the group caps `dir` (lock-free when the torrent has no group).
+    pub fn is_limited(&self, dir: Dir) -> bool {
+        self.rate(dir).is_some()
+    }
+
+    /// Reserve up to `want` bytes from the group.
+    pub fn reserve(&self, dir: Dir, want: usize, now: Instant) -> Reserve {
         if !self.set.load(Ordering::Relaxed) {
-            return Duration::ZERO;
+            return Reserve::Grant(want.max(1));
         }
         match &*self.group.read().unwrap_or_else(|p| p.into_inner()) {
-            Some(g) => g.of(dir).charge(n, now),
-            None => Duration::ZERO,
+            Some(g) => g.of(dir).reserve(want, now),
+            None => Reserve::Grant(want.max(1)),
+        }
+    }
+
+    /// Reserve exactly `want` bytes atomically from the group.
+    pub fn reserve_exact(&self, dir: Dir, want: usize, now: Instant) -> Reserve {
+        if !self.set.load(Ordering::Relaxed) {
+            return Reserve::Grant(want.max(1));
+        }
+        match &*self.group.read().unwrap_or_else(|p| p.into_inner()) {
+            Some(g) => g.of(dir).reserve_exact(want, now),
+            None => Reserve::Grant(want.max(1)),
+        }
+    }
+
+    /// Refund unused bytes back to the group.
+    pub fn refund(&self, dir: Dir, unused: usize) {
+        if unused == 0 || !self.set.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Some(g) = &*self.group.read().unwrap_or_else(|p| p.into_inner()) {
+            g.of(dir).refund(unused);
         }
     }
 }
@@ -326,23 +555,27 @@ mod tests {
     fn torrent_limit_paces_to_its_rate() {
         let l = TorrentLimit::default();
         assert!(!l.is_limited());
-        assert_eq!(l.charge(1 << 20, Instant::now()), Duration::ZERO);
+        assert_eq!(l.reserve(1 << 20, Instant::now()), Reserve::Grant(1 << 20));
         l.set(Some(100_000));
         let t0 = Instant::now();
         let mut now = t0;
         let mut moved = 0u64;
         while now < t0 + Duration::from_secs(10) {
-            let wait = l.charge(16 * 1024, now);
-            moved += 16 * 1024;
-            now += wait.max(Duration::from_millis(1));
+            match l.reserve(16 * 1024, now) {
+                Reserve::Grant(n) => {
+                    moved += n as u64;
+                    now += Duration::from_millis(1);
+                }
+                Reserve::Wait(w) => now += w,
+            }
         }
-        // 10 s at 100 kB/s plus the one-second burst.
-        assert!((900_000..=1_250_000).contains(&moved), "moved {moved}");
+        // 10 s at 100 kB/s (no initial burst above cap).
+        assert!((950_000..=1_060_000).contains(&moved), "moved {moved}");
         l.set(None);
-        assert_eq!(l.charge(1 << 30, now), Duration::ZERO);
+        assert_eq!(l.reserve(1 << 20, now), Reserve::Grant(1 << 20));
     }
 
-    /// Drives `classes` with greedy 16 KiB senders for `secs` of simulated time and returns the
+    /// Drives `classes` with greedy 16 KiB callers for `secs` of simulated time and returns the
     /// bytes each moved.
     fn simulate(rate: u64, classes: &[Priority], secs: u64) -> Vec<u64> {
         let lim = RateLimiter::new(None, Some(rate));
@@ -355,9 +588,15 @@ mod tests {
             let mut progressed = false;
             for (i, p) in classes.iter().enumerate() {
                 if ready_at[i] <= now {
-                    let wait = lim.charge(Dir::Up, *p, 16 * 1024, now);
-                    moved[i] += 16 * 1024;
-                    ready_at[i] = now + wait;
+                    match lim.reserve_exact(Dir::Up, *p, 16 * 1024, now) {
+                        Reserve::Grant(n) => {
+                            moved[i] += n as u64;
+                            ready_at[i] = now + Duration::from_micros(100);
+                        }
+                        Reserve::Wait(w) => {
+                            ready_at[i] = now + w;
+                        }
+                    }
                     progressed = true;
                 }
             }
@@ -375,7 +614,7 @@ mod tests {
         let lim = RateLimiter::new(None, None);
         let now = Instant::now();
         assert!(!lim.is_limited(Dir::Down));
-        assert_eq!(lim.charge(Dir::Down, Priority::Normal, 1 << 30, now), Duration::ZERO);
+        assert_eq!(lim.reserve(Dir::Down, Priority::Normal, 1 << 20, now), Reserve::Grant(1 << 20));
     }
 
     #[test]
@@ -384,7 +623,7 @@ mod tests {
         let moved = simulate(rate, &[Priority::Normal], 20);
         let avg = moved[0] as f64 / 20.0;
         assert!(
-            (avg - rate as f64).abs() / (rate as f64) < 0.10,
+            (avg - rate as f64).abs() / (rate as f64) < 0.05,
             "average {avg} vs limit {rate}"
         );
     }
@@ -395,7 +634,7 @@ mod tests {
         let moved = simulate(rate, &[Priority::High, Priority::Normal, Priority::Low], 30);
         let total: u64 = moved.iter().sum();
         let rate_total = total as f64 / 30.0;
-        assert!((rate_total - rate as f64).abs() / (rate as f64) < 0.10, "{rate_total}");
+        assert!((rate_total - rate as f64).abs() / (rate as f64) < 0.05, "{rate_total}");
         let r = |i: usize| moved[i] as f64 / total as f64;
         assert!((r(0) - 4.0 / 7.0).abs() < 0.05, "high {}", r(0));
         assert!((r(1) - 2.0 / 7.0).abs() < 0.05, "normal {}", r(1));
@@ -408,9 +647,64 @@ mod tests {
         // High is absent: Normal and Low split 2 : 1, using the whole limit.
         let moved = simulate(rate, &[Priority::Normal, Priority::Low], 30);
         let total: u64 = moved.iter().sum();
-        assert!((total as f64 / 30.0 - rate as f64).abs() / (rate as f64) < 0.10);
+        assert!((total as f64 / 30.0 - rate as f64).abs() / (rate as f64) < 0.05);
         let normal = moved[0] as f64 / total as f64;
         assert!((normal - 2.0 / 3.0).abs() < 0.05, "{normal}");
+    }
+
+    /// Many peers sharing a low global download limit must never exceed the limit (the old post-read
+    /// debt model let 150 peers reading 64-128 KiB each hit the 5 s clamp and run at 4-8x the cap).
+    #[test]
+    fn many_concurrent_peers_cannot_exceed_the_download_limit() {
+        for (rate, peers, chunk) in [(500_000u64, 150usize, 65_536usize), (1_000_000, 150, 131_072), (2_000_000, 80, 65_536)] {
+            let lim = RateLimiter::new(Some(rate), None);
+            let t0 = Instant::now();
+            let mut next = vec![0u64; peers]; // µs
+            let mut moved = 0u64;
+            let end = 10_000_000u64; // 10 s
+            loop {
+                let (i, &t) = next.iter().enumerate().min_by_key(|(_, t)| **t).unwrap();
+                if t >= end {
+                    break;
+                }
+                match lim.reserve(Dir::Down, Priority::Normal, chunk, t0 + Duration::from_micros(t)) {
+                    Reserve::Grant(n) => {
+                        moved += n as u64;
+                        next[i] = t + 100;
+                    }
+                    Reserve::Wait(w) => {
+                        next[i] = t + w.as_micros() as u64;
+                    }
+                }
+            }
+            let avg = moved as f64 / 10.0;
+            assert!(
+                avg <= rate as f64 * 1.03 && avg >= rate as f64 * 0.95,
+                "rate {rate} with {peers} peers (chunk {chunk}): got {avg:.0} B/s"
+            );
+        }
+    }
+
+    #[test]
+    fn short_reads_refund_unused_budget_without_losing_throughput() {
+        let lim = RateLimiter::new(Some(1_000_000), None);
+        let t0 = Instant::now();
+        let mut now = t0;
+        let mut moved = 0u64;
+        while now < t0 + Duration::from_secs(5) {
+            match lim.reserve(Dir::Down, Priority::Normal, 32 * 1024, now) {
+                Reserve::Grant(g) => {
+                    // Simulate every socket read returning only 4 KiB of the grant.
+                    let actual = g.min(4 * 1024);
+                    lim.refund(Dir::Down, Priority::Normal, g - actual, now);
+                    moved += actual as u64;
+                    now += Duration::from_millis(1);
+                }
+                Reserve::Wait(w) => now += w,
+            }
+        }
+        let avg = moved as f64 / 5.0;
+        assert!((avg - 1_000_000.0).abs() / 1_000_000.0 < 0.05, "avg {avg:.0} B/s");
     }
 
     #[test]
@@ -430,7 +724,7 @@ mod tests {
         assert!(slot.is_limited(Dir::Up) && g.get("c").is_none());
         g.sync([("b", None, None)]);
         assert!(g.is_empty() && !slot.is_limited(Dir::Down) && !slot.is_limited(Dir::Up));
-        assert_eq!(slot.charge(Dir::Down, 1 << 30, Instant::now()), Duration::ZERO);
+        assert_eq!(slot.reserve(Dir::Down, 1 << 20, Instant::now()), Reserve::Grant(1 << 20));
     }
 
     #[test]
@@ -448,24 +742,29 @@ mod tests {
         while now < t0 + Duration::from_secs(10) {
             for (i, s) in slots.iter().enumerate() {
                 if ready[i] <= now {
-                    ready[i] = now + s.charge(Dir::Down, 16 * 1024, now);
-                    moved += 16 * 1024;
+                    match s.reserve(Dir::Down, 16 * 1024, now) {
+                        Reserve::Grant(n) => {
+                            moved += n as u64;
+                            ready[i] = now + Duration::from_micros(500);
+                        }
+                        Reserve::Wait(w) => ready[i] = now + w,
+                    }
                 }
             }
             now += Duration::from_micros(500);
         }
-        // 10 s at 100 kB/s plus the one-second burst, however many torrents draw from it.
-        assert!((900_000..=1_250_000).contains(&moved), "moved {moved}");
+        assert!((950_000..=1_060_000).contains(&moved), "moved {moved}");
     }
 
     #[test]
     fn limits_can_change_at_runtime() {
         let lim = RateLimiter::new(Some(1000), None);
         assert!(lim.is_limited(Dir::Down));
+        assert_eq!(lim.rate(Dir::Down), Some(1000));
         lim.set_limits(None, Some(10));
         assert!(!lim.is_limited(Dir::Down) && lim.is_limited(Dir::Up));
         let now = Instant::now();
-        assert_eq!(lim.charge(Dir::Down, Priority::High, 1 << 20, now), Duration::ZERO);
+        assert_eq!(lim.reserve(Dir::Down, Priority::High, 1 << 20, now), Reserve::Grant(1 << 20));
     }
 }
 
@@ -473,10 +772,11 @@ mod tests {
 mod shared_cap_tests {
     use super::*;
 
-    /// Virtual clock: `readers` share one cap; each moves `chunk` bytes, charges them and sleeps what the cap answers
-    /// plus up to `late_ms` (a coarse system timer: Windows wakes up to ~16 ms late). Nobody reads during `stall`
-    /// (`(ms, ending at ms)`). Returns bytes per second moved in [2 s, 7 s].
-    fn window_rate(rate: u64, readers: usize, chunk: u64, late_ms: u64, seed: u64, stall: Option<(u64, u64)>) -> f64 {
+    /// Virtual clock: `readers` share one cap; each reserves up to `chunk` bytes before moving them
+    /// and sleeps what the cap answers plus up to `late_ms` (a coarse system timer: Windows wakes
+    /// up to ~16 ms late). Nobody reads during `stall` (`(ms, ending at ms)`). Returns bytes per
+    /// second moved in [2 s, 7 s].
+    fn window_rate(rate: u64, readers: usize, chunk: usize, late_ms: u64, seed: u64, stall: Option<(u64, u64)>) -> f64 {
         let lim = TorrentLimit::default();
         lim.set(Some(rate));
         let t0 = Instant::now();
@@ -502,12 +802,18 @@ mod shared_cap_tests {
                 next[i] = end * 1000;
                 continue;
             }
-            let wait = lim.charge(chunk, t0 + Duration::from_micros(t));
-            if t >= from {
-                window += chunk;
-            }
             let late = if late_ms == 0 { 0 } else { rand() % (late_ms * 1000) };
-            next[i] = t + wait.as_micros() as u64 + late + 50;
+            match lim.reserve(chunk, t0 + Duration::from_micros(t)) {
+                Reserve::Grant(n) => {
+                    if t >= from {
+                        window += n as u64;
+                    }
+                    next[i] = t + 50;
+                }
+                Reserve::Wait(wait) => {
+                    next[i] = t + wait.as_micros() as u64 + late + 50;
+                }
+            }
         }
         window as f64 / 5.0
     }
@@ -525,12 +831,11 @@ mod shared_cap_tests {
     }
 
     #[test]
-    fn after_a_pause_at_most_one_second_of_the_rate_comes_at_once() {
+    fn after_a_pause_at_most_the_burst_comes_at_once() {
         for stall in [500, 1000, 3000] {
             let r = window_rate(800_000, 6, 65_536, 16, 1, Some((stall, 2000)));
-            // The window gets its five seconds at the cap, plus no more than the one second banked in the pause, plus
-            // what each reader moved last and pays for after the window (it is charged after it moved).
-            let most = (800_000.0 * 6.0 + 6.0 * 65_536.0) / 5.0;
+            // 5 seconds at the cap plus at most the 250 ms burst banked during the pause.
+            let most = (800_000.0 * 5.25 + 65_536.0) / 5.0;
             assert!(r <= most * 1.001, "after a {stall} ms pause: {r:.0} B/s, at most {most:.0}");
             assert!(r >= 800_000.0 * 0.99, "{r:.0}");
         }

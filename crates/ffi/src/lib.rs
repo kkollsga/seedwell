@@ -1241,7 +1241,7 @@ mod tests {
         let (core, dir, _tmp) = real_core_with(|st| st.agents.permission = AgentPermission::Full);
         let seen = Arc::new(Reloads::default());
         core.set_listener(seen.clone());
-        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let port = seedwell_platform::net::free_listen_port(std::net::Ipv4Addr::LOCALHOST.into());
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let changes = serde_json::json!({"general.launch_at_login": true, "general.keep_awake_for_agents": false, "network.listen_port": port, "updates.auto_install": true});
         rt.block_on(async {
@@ -1496,21 +1496,34 @@ mod tests {
             std::fs::write(&f, &t).unwrap();
             f.display().to_string()
         };
-        let pending_row = |id: &str| core.snapshot().downloading.into_iter().find(|r| r.id == id);
+        // A snapshot answers within 40 ms and shows the last read when the engine is slower (a loaded machine), so a
+        // change shows in a later one: wait for the row to show it, rather than expect it in the first.
+        let row_until = |id: &str, what: &str, ok: &dyn Fn(&TransferRow) -> bool| {
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                let row = core.snapshot().downloading.into_iter().find(|r| r.id == id);
+                match row {
+                    Some(r) if ok(&r) => return r,
+                    _ if std::time::Instant::now() > end => panic!("no row {what} within 10 s: {row:?}"),
+                    _ => std::thread::sleep(std::time::Duration::from_millis(20)),
+                }
+            }
+        };
+        let is_pending = |r: &TransferRow| r.pending.is_some();
         let night = pack("Night.of.the.Living.Dead.1968.1080p.BluRay.x264-GRP.mkv");
         let a = core.add_source(night.clone()).unwrap();
-        let p = pending_row(&a).and_then(|r| r.pending).expect("a pending row");
+        let r = row_until(&a, "pending", &is_pending);
+        let p = r.pending.as_ref().unwrap();
         assert!(!p.paused && p.remaining_ms > 2500 && p.remaining_ms <= 4000, "{p:?}");
-        assert_eq!(pending_row(&a).unwrap().state, TransferState::Queued);
-        assert!(!pending_row(&a).unwrap().awaiting_choice);
+        assert_eq!(r.state, TransferState::Queued);
+        assert!(!r.awaiting_choice);
         core.pending_pause(a.clone()).unwrap();
-        assert!(pending_row(&a).unwrap().pending.unwrap().paused);
+        row_until(&a, "paused", &|r| r.pending.as_ref().is_some_and(|p| p.paused));
         core.pending_resume(a.clone()).unwrap();
-        assert!(!pending_row(&a).unwrap().pending.unwrap().paused);
+        row_until(&a, "resumed", &|r| r.pending.as_ref().is_some_and(|p| !p.paused));
         // Choose Files…: the countdown ends, the torrent stays held for the chooser.
         assert!(core.pending_choose(a.clone()).unwrap());
-        let r = pending_row(&a).unwrap();
-        assert!(r.pending.is_none() && r.awaiting_choice, "{r:?}");
+        row_until(&a, "held for the chooser", &|r| r.pending.is_none() && r.awaiting_choice);
         assert!(matches!(core.pending_pause(a.clone()), Err(CoreError::InvalidSource { .. })), "no longer pending");
         // Cancel: removed, and its .torrent file in the Trash (the QA one: a test never uses the real Trash).
         let bin = work.path().join("bin");
@@ -1523,7 +1536,7 @@ mod tests {
         assert!(core.info(a).is_err(), "and the torrent is gone");
         // Cancel in the countdown, keeping the file: the engine does not cancel it, so it is removed.
         let c = core.add_source(pack("Big.Buck.Bunny.2008.1080p.BluRay.x264-GRP.mkv")).unwrap();
-        assert!(pending_row(&c).unwrap().pending.is_some());
+        row_until(&c, "pending", &is_pending);
         assert_eq!(core.cancel_held(c.clone(), true), None);
         let gone = (0..100).any(|_| {
             std::thread::sleep(std::time::Duration::from_millis(50));
@@ -1533,9 +1546,17 @@ mod tests {
         assert!(work.path().join("Big.Buck.Bunny.2008.1080p.BluRay.x264-GRP.mkv.torrent").is_file(), "the file is kept");
         // Start Now.
         let b = core.add_source(pack("Sintel.2010.1080p.BluRay.x264-GRP.mkv")).unwrap();
-        assert!(pending_row(&b).unwrap().pending.is_some());
+        row_until(&b, "pending", &is_pending);
         core.pending_start_now(b.clone()).unwrap();
-        assert!(core.snapshot().downloading.iter().chain(&core.snapshot().queued).all(|r| r.id != b || r.pending.is_none()));
+        let started = (0..500).any(|_| {
+            let s = core.snapshot();
+            let done = s.downloading.iter().chain(&s.queued).all(|r| r.id != b || r.pending.is_none());
+            done || {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                false
+            }
+        });
+        assert!(started, "Start Now ends the countdown");
         assert!(core.pending_start_now("nope".into()).is_err());
         let r = core.shutdown(5);
         assert!(r.finished);

@@ -193,6 +193,12 @@ sealed class FilesStore
         Redraw(id);
     }
 
+    internal void ToggleShowSkipped(string id)
+    {
+        Lists.ToggleShowSkipped(id);
+        Redraw(id);
+    }
+
     /// <summary>The check of a row (and of the selection it is in).</summary>
     internal void ToggleCheck(string id, uint node)
     {

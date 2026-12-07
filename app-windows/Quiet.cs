@@ -12,30 +12,44 @@ namespace Seedwell;
 static class Quiet
 {
     /// <summary>This run is a QA or visual-QA run.</summary>
-    public static bool On => Program.Render is not null || Program.QaControl;
+    public static bool On => Program.Render is not null || Program.QaControl
+        || (Program.StateDir is not null && Environment.GetEnvironmentVariable("SEEDWELL_QA_QUIET") == "1");
+
+    /// <summary>Prepares a window in a quiet run before it is ever shown: off-screen, out of switchers, non-activatable.</summary>
+    public static void Prepare(Window window)
+    {
+        if (!On) return;
+        window.AppWindow.IsShownInSwitchers = false;
+        window.AppWindow.Move(new Windows.Graphics.PointInt32(-32000, -32000));
+        var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(window);
+        SetWindowLongPtr(hwnd, GWL_EXSTYLE, GetWindowLongPtr(hwnd, GWL_EXSTYLE) | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW);
+    }
 
     /// <summary>Shows a window without activating it; in a quiet run also off the screen and out of the switchers.</summary>
     public static void Show(Window window)
     {
         if (On)
         {
-            window.AppWindow.IsShownInSwitchers = false;
-            window.AppWindow.Move(new Windows.Graphics.PointInt32(-32000, -32000));
-            // Never activatable: WinUI activates a window when it first shows it, Show(false) or not.
-            var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(window);
-            SetWindowLongPtr(hwnd, GWL_EXSTYLE, GetWindowLongPtr(hwnd, GWL_EXSTYLE) | WS_EX_NOACTIVATE);
+            Prepare(window);
+            ShowWindow(WinRT.Interop.WindowNative.GetWindowHandle(window), SW_SHOWNOACTIVATE);
+            return;
         }
         window.AppWindow.Show(false);
     }
 
     const int GWL_EXSTYLE = -20;
+    const nint WS_EX_TOOLWINDOW = 0x00000080;
     const nint WS_EX_NOACTIVATE = 0x08000000;
+    const int SW_SHOWNOACTIVATE = 4;
 
     [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")]
     static extern nint GetWindowLongPtr(nint hwnd, int index);
 
     [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW")]
     static extern nint SetWindowLongPtr(nint hwnd, int index, nint value);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    static extern bool ShowWindow(nint hwnd, int nCmdShow);
 
     /// <summary>What awaits this goes on in a dispatcher turn of its own: the UI thread answers in between.</summary>
     public static Task NextTurn()

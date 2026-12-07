@@ -192,6 +192,14 @@ if [ "$CHECK_APP" = 1 ]; then
     echo "check: the tests above use Task.detached; run blocking work with offPool (FileProviderTests.swift)" >&2
     exit 1
   fi
+  # A local named like the function its own initializer calls (`let layers = bands.map { layers(in: $0) }`): CI's
+  # Xcode 26.6 Swift refuses it ("cannot call value of non-function type"), and the newer Swift here accepts it, so
+  # only this scan catches it before CI (0.1.26's first CI run).
+  if find app -name '*.swift' -not -path '*/.build*' -not -path 'app/build/*' -print0 |
+    xargs -0 perl -ne 'print "$ARGV:$.: $_" if /\blet\s+(\w+)\s*=.*\{[^}]*(?<![.\w])\1\s*\(/; close ARGV if eof' | grep .; then
+    echo "check: the locals above call a function of their own name in their initializer; rename the local (older Swift refuses it)" >&2
+    exit 1
+  fi
   # One thread in Swift's cooperative pool (CI's Mac has three, shared by the tests running at once): a test that
   # blocks a pool thread while it waits for an actor hangs here, not only on CI (the 0.1.18 run that hung for 60 min).
   LIBDISPATCH_COOPERATIVE_POOL_STRICT=1 SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk swift test --package-path app -q \

@@ -141,6 +141,10 @@ pub struct Picker {
     wanted_missing: u32,
     /// Bytes of the wanted, missing pieces, padding aside (BEP 47 padding is never written).
     wanted_missing_bytes: u64,
+    /// Total written bytes of all wanted pieces (verified + missing), padding aside.
+    wanted_total_written_bytes: u64,
+    /// Wire bytes of the wanted, missing pieces (what peers actually send, for ETA).
+    wanted_wire_missing_bytes: u64,
     /// Padding inside the pieces that hold some.
     pad: PiecePadding,
     max_open: usize,
@@ -175,6 +179,8 @@ impl Picker {
             exclusive: HashMap::new(),
             wanted_missing: 0,
             wanted_missing_bytes: 0,
+            wanted_total_written_bytes: 0,
+            wanted_wire_missing_bytes: 0,
             pad: PiecePadding::default(),
             max_open: max_open.max(1),
             rng: Rng::seeded(seed),
@@ -201,13 +207,21 @@ impl Picker {
 
     fn recount(&mut self) {
         self.verified_bytes = self.have.iter_ones().map(|i| u64::from(self.piece_size(i))).sum();
-        self.wanted_missing = (0..self.piece_count)
-            .filter(|&i| !self.have.has(i) && self.prio_of(i) > 0)
-            .count() as u32;
-        self.wanted_missing_bytes = (0..self.piece_count)
-            .filter(|&i| !self.have.has(i) && self.prio_of(i) > 0)
-            .map(|i| u64::from(self.written_size(i)))
-            .sum();
+        self.wanted_missing = 0;
+        self.wanted_missing_bytes = 0;
+        self.wanted_total_written_bytes = 0;
+        self.wanted_wire_missing_bytes = 0;
+        for i in 0..self.piece_count {
+            if self.prio_of(i) > 0 {
+                let written = u64::from(self.written_size(i));
+                self.wanted_total_written_bytes += written;
+                if !self.have.has(i) {
+                    self.wanted_missing += 1;
+                    self.wanted_missing_bytes += written;
+                    self.wanted_wire_missing_bytes += u64::from(self.piece_size(i));
+                }
+            }
+        }
     }
 
     /// Bytes of piece `i` that are written: its size without the padding in it.
@@ -260,6 +274,48 @@ impl Picker {
     /// Bytes of the wanted pieces that are still missing (piece granularity), padding aside.
     pub fn wanted_missing_bytes(&self) -> u64 {
         self.wanted_missing_bytes
+    }
+
+    /// Received block bytes across currently open partial pieces that belong to wanted files.
+    fn wanted_partial_received_bytes(&self) -> u64 {
+        let mut total = 0u64;
+        for (&piece, p) in &self.partial {
+            if self.prio_of(piece) == 0 || p.received == 0 || self.have.has(piece) {
+                continue;
+            }
+            let psize = self.piece_size(piece);
+            let last_idx = p.blocks.len().saturating_sub(1);
+            let bytes = if p.blocks.get(last_idx).copied() == Some(DONE) {
+                let last_len = psize.saturating_sub(last_idx as u32 * BLOCK_SIZE);
+                u64::from(p.received - 1) * u64::from(BLOCK_SIZE) + u64::from(last_len)
+            } else {
+                u64::from(p.received) * u64::from(BLOCK_SIZE)
+            };
+            total += bytes.min(u64::from(psize));
+        }
+        total
+    }
+
+    /// Exact wire bytes still to download before every wanted file is complete: includes boundary
+    /// pieces overlapping skipped files (which peers still have to send in full) and subtracts
+    /// blocks already received in partial pieces. Used for completion time estimates (ETA).
+    pub fn wanted_remaining_bytes(&self) -> u64 {
+        self.wanted_wire_missing_bytes.saturating_sub(self.wanted_partial_received_bytes())
+    }
+
+    /// Progress bytes of the wanted files (in `[0, wanted_len]`). When subselected files share large
+    /// boundary pieces with skipped files (`wanted_total_written_bytes > wanted_len`), scales
+    /// proportionally so progress does not stay pinned at 0 while the boundary overhead downloads.
+    pub fn wanted_done_bytes(&self, wanted_len: u64) -> u64 {
+        if self.wanted_missing == 0 {
+            return wanted_len;
+        }
+        if self.wanted_total_written_bytes <= wanted_len {
+            wanted_len.saturating_sub(self.wanted_missing_bytes)
+        } else {
+            let done_pieces = self.wanted_total_written_bytes.saturating_sub(self.wanted_missing_bytes);
+            ((u128::from(wanted_len) * u128::from(done_pieces)) / u128::from(self.wanted_total_written_bytes)) as u64
+        }
     }
 
     /// Whether any wanted file overlaps the piece (verified or not).
@@ -748,6 +804,7 @@ impl Picker {
             if self.prio_of(piece) > 0 {
                 self.wanted_missing = self.wanted_missing.saturating_sub(1);
                 self.wanted_missing_bytes = self.wanted_missing_bytes.saturating_sub(u64::from(self.written_size(piece)));
+                self.wanted_wire_missing_bytes = self.wanted_wire_missing_bytes.saturating_sub(u64::from(self.piece_size(piece)));
             }
         }
         self.partial.remove(&piece);
@@ -1372,6 +1429,54 @@ mod tests {
         p.set_stream_hints(1, &[urgent(1, 2, 0, 0)], Instant::now());
         p.clear_stream_hints(1);
         assert_eq!(p.hints.capacity(), 0);
+    }
+
+    /// Failure: on a large torrent with subselection, boundary pieces overlapping skipped files make
+    /// `wanted_missing_bytes > wanted_len`, so clamping ETA to `wanted_len` underestimates time left
+    /// and pins `wanted_done` at 0; partial blocks already received also must shrink remaining bytes.
+    #[test]
+    fn subselection_eta_remaining_includes_boundary_pieces_and_subtracts_partial_blocks() {
+        // 100 pieces of 64 KiB (6.4 MiB total). Subselect 4 scattered files of 10 KiB each
+        // (wanted_len = 40 KiB) that land on 4 separate pieces (256 KiB of wire pieces to download).
+        let piece_len = 64 * 1024u32;
+        let total_len = 100 * u64::from(piece_len);
+        let mut prio = vec![0u8; 100];
+        for i in [5, 25, 50, 80] {
+            prio[i] = 2;
+        }
+        let wanted_len = 40 * 1024u64;
+        let mut p = Picker::new(piece_len, total_len, Bitfield::new(100), prio, 16, 1);
+        p.set_random_first(0);
+        assert_eq!(p.wanted_remaining_bytes(), 4 * u64::from(piece_len), "full wire bytes of the 4 wanted pieces");
+        assert_eq!(p.wanted_done_bytes(wanted_len), 0);
+
+        // Receive 2 blocks (32 KiB) of piece 5 in flight: remaining bytes drop immediately.
+        let mut reqs = Vec::new();
+        for i in 0..100 {
+            p.peer_have(i);
+        }
+        p.pick(&ctx(1, None, 2, &[]), &mut reqs);
+        assert_eq!(reqs.len(), 2);
+        for r in &reqs {
+            assert!(matches!(p.block_received(r.index, r.begin), Received::Accepted { complete: false }));
+        }
+        assert_eq!(
+            p.wanted_remaining_bytes(),
+            4 * u64::from(piece_len) - 2 * u64::from(BLOCK_SIZE),
+            "partial blocks count toward ETA"
+        );
+
+        // Verify 2 of the 4 wanted pieces: progress moves to 50% instead of staying stuck at 0.
+        p.piece_verified(5);
+        p.piece_verified(25);
+        assert_eq!(p.wanted_done_bytes(wanted_len), wanted_len / 2);
+        assert_eq!(p.wanted_remaining_bytes(), 2 * u64::from(piece_len));
+
+        // Verify the rest: 100% done, 0 remaining.
+        p.piece_verified(50);
+        p.piece_verified(80);
+        assert_eq!(p.wanted_done_bytes(wanted_len), wanted_len);
+        assert_eq!(p.wanted_remaining_bytes(), 0);
     }
 
     #[test]

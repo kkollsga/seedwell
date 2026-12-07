@@ -32,7 +32,7 @@ use crate::budget::{ConnPermit, HalfOpenPermit};
 use crate::chan::{self, Receiver, Sender};
 use crate::counters::Counters;
 use crate::net::{Dial, PeerIo};
-use crate::ratelimit::{Dir, RateLimiter};
+use crate::ratelimit::{Dir, RateLimiter, Reserve};
 use crate::torrent::TorrentMsg;
 
 /// Identifies a peer inside one torrent.
@@ -385,7 +385,8 @@ pub(crate) enum PeerEvent {
     AllowedFast(u32),
     Block { piece: u32, begin: u32, len: u32, ack: BlockAck },
     Rejected(BlockRequest),
-    Pex(Vec<(SocketAddr, bool)>),
+    /// Peers learned through BEP 11 (`(addr, utp, seed)`).
+    Pex(Vec<(SocketAddr, bool, bool)>),
     /// libtorrent's `upload_only` message: the peer wants nothing from us, or wants pieces again.
     UploadOnly(bool),
     MetaRequest(u32),
@@ -698,6 +699,8 @@ struct Peer {
     last_rx: Instant,
     last_tx: Instant,
     last_data: Instant,
+    /// Last moment either side was interested in the other (used to drop long-uninterested peers).
+    last_interested: Instant,
     /// Buffers were used since they were last released (the timer then trims them once idle).
     bufs_dirty: bool,
     reads: VecDeque<ReadJob>,
@@ -731,8 +734,12 @@ const MAX_QUEUED_READS: usize = 2 * seedwell_wire::extended::DEFAULT_REQQ as usi
 const MAX_UNWANTED_BLOCKS: u32 = 64;
 const KEEPALIVE_AFTER: Duration = Duration::from_secs(90);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(240);
-/// The encoder holds at most this much before we stop pulling finished reads.
-const ENC_HIGH_WATER: usize = 256 * 1024;
+/// Drop a connected peer when neither side is interested for this long (ENGINE.md 55: keepalives
+/// and `Have` messages do not keep an uninterested peer occupying a connection slot indefinitely).
+const UNINTERESTED_TIMEOUT: Duration = Duration::from_secs(120);
+/// The encoder holds at most this much before we stop pulling finished reads (1 MiB keeps
+/// high-BDP leechers saturated; released back to 0 once the peer goes idle).
+const ENC_HIGH_WATER: usize = 1024 * 1024;
 /// Largest `requested` list we keep per peer.
 const MAX_REQUESTED: usize = 512;
 
@@ -820,6 +827,7 @@ impl Peer {
             last_rx: now,
             last_tx: now,
             last_data: now,
+            last_interested: now,
             bufs_dirty: true,
             reads: VecDeque::new(),
             runs: VecDeque::new(),
@@ -895,6 +903,12 @@ impl Peer {
     fn deadline(&self, now: Instant) -> Instant {
         let mut d = self.last_tx + KEEPALIVE_AFTER;
         d = d.min(self.last_rx + IDLE_TIMEOUT);
+        if !self.st.peer_interested
+            && !self.st.am_interested
+            && self.ctx.metadata_size.load(Ordering::Relaxed) > 0
+        {
+            d = d.min(self.last_interested + UNINTERESTED_TIMEOUT);
+        }
         // The buffer-release deadline only counts when the timer could act on it; otherwise (a
         // half-received frame, a write that does not drain) an expired term would re-arm the timer
         // to "now" on every pass and spin the task.
@@ -977,6 +991,14 @@ impl Peer {
 
     fn on_timer(&mut self) -> Result<(), Close> {
         let now = Instant::now();
+        if self.st.peer_interested
+            || self.st.am_interested
+            || self.ctx.metadata_size.load(Ordering::Relaxed) == 0
+        {
+            self.last_interested = now;
+        } else if now.saturating_duration_since(self.last_interested) >= UNINTERESTED_TIMEOUT {
+            return Err(Close::Timeout);
+        }
         if now.saturating_duration_since(self.last_rx) >= IDLE_TIMEOUT {
             return Err(Close::Timeout);
         }
@@ -1042,46 +1064,169 @@ impl Peer {
         }
     }
 
+    /// Target read slice when download-limited: small enough that dozens of peers pace smoothly
+    /// without bursting above the cap, large enough to avoid tiny syscalls at high limits.
+    fn down_want(&self) -> usize {
+        let cap = match (self.ctx.limiter.rate(Dir::Down), self.ctx.group.rate(Dir::Down)) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) | (None, Some(a)) => a,
+            (None, None) => return LEASE_CAPACITY,
+        };
+        ((cap / 20) as usize).clamp(2 * 1024, 32 * 1024)
+    }
+
+    fn refund_down(&self, prio: Priority, global: usize, group: usize, used: usize) {
+        if global <= used && group <= used {
+            return;
+        }
+        let now = Instant::now();
+        if global > used {
+            self.ctx.limiter.refund(Dir::Down, prio, global - used, now);
+        }
+        if group > used {
+            self.ctx.group.refund(Dir::Down, group - used);
+        }
+    }
+
+    /// Atomically reserve `bytes` from every active upload limiter before queuing a piece block.
+    /// Returns `Some(wait)` if any limiter has no room yet (with earlier reservations refunded).
+    fn reserve_up(ctx: &PeerCtx, bytes: usize, now: Instant) -> Option<Duration> {
+        let lim_global = ctx.limiter.is_limited(Dir::Up);
+        let lim_own = ctx.torrent_up.is_limited();
+        let lim_group = ctx.group.is_limited(Dir::Up);
+        if !lim_global && !lim_own && !lim_group {
+            return None;
+        }
+        let prio = ctx.prio();
+        let mut got_global = false;
+        if lim_global {
+            match ctx.limiter.reserve_exact(Dir::Up, prio, bytes, now) {
+                Reserve::Grant(_) => got_global = true,
+                Reserve::Wait(w) => return Some(w),
+            }
+        }
+        let mut got_own = false;
+        if lim_own {
+            match ctx.torrent_up.reserve_exact(bytes, now) {
+                Reserve::Grant(_) => got_own = true,
+                Reserve::Wait(w) => {
+                    if got_global {
+                        ctx.limiter.refund(Dir::Up, prio, bytes, now);
+                    }
+                    return Some(w);
+                }
+            }
+        }
+        if lim_group
+            && let Reserve::Wait(w) = ctx.group.reserve_exact(Dir::Up, bytes, now)
+        {
+            if got_own {
+                ctx.torrent_up.refund(bytes);
+            }
+            if got_global {
+                ctx.limiter.refund(Dir::Up, prio, bytes, now);
+            }
+            return Some(w);
+        }
+        None
+    }
+
     async fn on_readable(&mut self) -> Result<(), Close> {
         let mut rx = self.rx.take().unwrap_or_else(|| self.ctx.pool.lease());
         let mut rounds = 0;
         let mut result = Ok(());
         while rounds < 8 {
             rounds += 1;
-            if rx.capacity() - rx.len() < BLOCK_SIZE as usize + 64 {
-                rx.reserve(LEASE_CAPACITY);
-            }
-            match self.stream.try_read_buf(&mut rx) {
+            let now = Instant::now();
+            let lim_global = self.ctx.limiter.is_limited(Dir::Down);
+            let lim_group = self.ctx.group.is_limited(Dir::Down);
+            let grant = if lim_global || lim_group {
+                let prio = self.ctx.prio();
+                let mut g = self.down_want();
+                let mut got_global = 0usize;
+                if lim_global {
+                    match self.ctx.limiter.reserve(Dir::Down, prio, g, now) {
+                        Reserve::Grant(n) => {
+                            got_global = n;
+                            g = n;
+                        }
+                        Reserve::Wait(w) => {
+                            self.read_pause_until = Some(now + w);
+                            break;
+                        }
+                    }
+                }
+                let mut got_group = 0usize;
+                if lim_group {
+                    match self.ctx.group.reserve(Dir::Down, g, now) {
+                        Reserve::Grant(n) => {
+                            got_group = n;
+                            if n < got_global {
+                                self.ctx.limiter.refund(Dir::Down, prio, got_global - n, now);
+                                got_global = n;
+                            }
+                            g = n;
+                        }
+                        Reserve::Wait(w) => {
+                            if got_global > 0 {
+                                self.ctx.limiter.refund(Dir::Down, prio, got_global, now);
+                            }
+                            self.read_pause_until = Some(now + w);
+                            break;
+                        }
+                    }
+                }
+                if rx.capacity() - rx.len() < g {
+                    rx.reserve(g);
+                }
+                Some((prio, g, got_global, got_group))
+            } else {
+                if rx.capacity() - rx.len() < BLOCK_SIZE as usize + 64 {
+                    rx.reserve(LEASE_CAPACITY);
+                }
+                None
+            };
+            let read_res = match grant {
+                Some((_, g, _, _)) => self.stream.try_read_limited(&mut rx, g),
+                None => self.stream.try_read_buf(&mut rx),
+            };
+            match read_res {
                 Ok(0) => {
+                    if let Some((prio, _, gg, gr)) = grant {
+                        self.refund_down(prio, gg, gr, 0);
+                    }
                     result = Err(Close::Eof);
                     break;
                 }
                 Ok(n) => {
+                    if let Some((prio, _, gg, gr)) = grant {
+                        self.refund_down(prio, gg, gr, n);
+                    }
                     let now = Instant::now();
                     self.last_rx = now;
                     self.last_data = now;
                     self.bufs_dirty = true;
-                    if self.ctx.limiter.is_limited(Dir::Down) || self.ctx.group.is_limited(Dir::Down) {
-                        let wait = self
-                            .ctx
-                            .limiter
-                            .charge(Dir::Down, self.ctx.prio(), n as u64, now)
-                            .max(self.ctx.group.charge(Dir::Down, n as u64, now));
-                        if !wait.is_zero() {
-                            self.read_pause_until = Some(now + wait);
-                        }
-                    }
                     if let Err(c) = self.process(&mut rx).await {
                         result = Err(c);
                         break;
                     }
-                    if self.read_pause_until.is_some_and(|t| t > now) {
-                        break;
-                    }
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if let Some((prio, _, gg, gr)) = grant {
+                        self.refund_down(prio, gg, gr, 0);
+                    }
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                    if let Some((prio, _, gg, gr)) = grant {
+                        self.refund_down(prio, gg, gr, 0);
+                    }
+                    continue;
+                }
                 Err(e) => {
+                    if let Some((prio, _, gg, gr)) = grant {
+                        self.refund_down(prio, gg, gr, 0);
+                    }
                     result = Err(Close::Io(e.to_string()));
                     break;
                 }
@@ -1134,8 +1279,11 @@ impl Peer {
                 self.emit(PeerEvent::Choked).await?
             }
             Message::Unchoke => self.emit(PeerEvent::Unchoked).await?,
-            Message::Interested => self.emit(PeerEvent::Interested).await?,
-            Message::NotInterested => self.emit(PeerEvent::NotInterested).await?,
+            Message::Interested | Message::NotInterested => {
+                self.last_interested = Instant::now();
+                let ev = if matches!(msg, Message::Interested) { PeerEvent::Interested } else { PeerEvent::NotInterested };
+                self.emit(ev).await?
+            }
             Message::Have(i) => self.emit(PeerEvent::Have(i)).await?,
             Message::Bitfield(b) => self.emit(PeerEvent::Bitfield(Bytes::copy_from_slice(b))).await?,
             Message::HaveAll => self.emit(PeerEvent::HaveAll).await?,
@@ -1333,6 +1481,11 @@ impl Peer {
             let Some(chunk) = bytes.get(off..off.saturating_add(req.length as usize)) else {
                 return Err(Close::Storage("short read".into()));
             };
+            let n = u64::from(req.length);
+            if let Some(wait) = Self::reserve_up(&self.ctx, n as usize, now) {
+                self.up_pause_until = Some(now + wait);
+                return Ok(());
+            }
             let at = self.enc_written + self.enc.pending().len() as u64 + 13;
             self.payload_marks.push_back((at, at + chunk.len() as u64));
             self.enc.push_piece(req.index, req.begin, chunk);
@@ -1340,21 +1493,10 @@ impl Peer {
             run.users = run.users.saturating_sub(1);
             self.reads.pop_front();
             self.trim_runs();
-            let n = u64::from(req.length);
             if let Some(d) = self.ctx.disk.get() {
                 self.ctx.file_up.add(&d.layout, req.index, req.begin, req.length);
             }
             self.shared.up.fetch_add(n, Ordering::Relaxed);
-            if self.ctx.limiter.is_limited(Dir::Up) || self.ctx.torrent_up.is_limited() || self.ctx.group.is_limited(Dir::Up) {
-                let now = Instant::now();
-                let global = self.ctx.limiter.charge(Dir::Up, self.ctx.prio(), n, now);
-                let own = self.ctx.torrent_up.charge(n, now);
-                let tracker = self.ctx.group.charge(Dir::Up, n, now);
-                let wait = global.max(own).max(tracker);
-                if !wait.is_zero() {
-                    self.up_pause_until = Some(now + wait);
-                }
-            }
         }
     }
 
@@ -1454,8 +1596,12 @@ impl Peer {
                 self.emit(PeerEvent::Ext(info)).await
             }
             ExtendedMessage::Metadata(m) => match m {
-                MetadataMessage::Request { piece } => self.emit(PeerEvent::MetaRequest(piece)).await,
+                MetadataMessage::Request { piece } => {
+                    self.last_interested = Instant::now();
+                    self.emit(PeerEvent::MetaRequest(piece)).await
+                }
                 MetadataMessage::Data { piece, total_size, data } => {
+                    self.last_interested = Instant::now();
                     self.emit(PeerEvent::MetaData {
                         piece,
                         total: total_size,
@@ -1470,8 +1616,11 @@ impl Peer {
                 if !self.ctx.pex.load(Ordering::Relaxed) {
                     return Ok(());
                 }
-                let addrs: Vec<(SocketAddr, bool)> =
-                    m.added().map(|p| (p.addr, p.flags.has(seedwell_wire::PexFlags::UTP))).take(200).collect();
+                let addrs: Vec<(SocketAddr, bool, bool)> = m
+                    .added()
+                    .map(|p| (p.addr, p.flags.has(seedwell_wire::PexFlags::UTP), p.flags.has(seedwell_wire::PexFlags::SEED)))
+                    .take(200)
+                    .collect();
                 if addrs.is_empty() {
                     return Ok(());
                 }
@@ -1523,6 +1672,7 @@ impl Peer {
             }
             PeerCmd::Interested(on) => {
                 if self.st.am_interested != on {
+                    self.last_interested = Instant::now();
                     let m = if on { Message::<&[u8]>::Interested } else { Message::NotInterested };
                     self.st.on_sent(&m);
                     self.enc.push(&m);

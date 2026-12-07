@@ -108,6 +108,11 @@ struct FilesHeader: View {
                 .help(header.summaryHelp)
             Spacer(minLength: 8)
             if let filter = header.filter { filterField(filter) }
+            if let showSkipped = header.showSkipped {
+                Button(showSkipped.title) { store.toggleShowSkipped(id) }
+                    .disabled(!showSkipped.enabled)
+                    .help(showSkipped.help)
+            }
             if let showAll = header.showAll { ShowAllButton(button: showAll) }
             Button(header.selectAll.title) { store.selectAll(id, true) }.disabled(!header.selectAll.enabled)
                 .help(header.selectAll.help)

@@ -30,11 +30,11 @@ struct Inner {
 
 /// Incoming connections that may be reading their handshake at once.
 pub const MAX_INCOMING_HANDSHAKES: usize = 128;
-/// Dials per second all seeding torrents together may start (libtorrent's `connection_speed`, 30 a
-/// second, is for every torrent; downloads here are bounded by the half-open cap alone).
-pub const SEED_DIALS_PER_SEC: f64 = 10.0;
-/// Dials seeding torrents may start at once after a quiet spell (about one torrent's boost).
-pub const SEED_DIAL_BURST: f64 = 20.0;
+/// Dials per second all seeding torrents together may start (comparable to libtorrent's
+/// `connection_speed = 30`).
+pub const SEED_DIALS_PER_SEC: f64 = 25.0;
+/// Dials seeding torrents may start at once after a quiet spell (2 s of `SEED_DIALS_PER_SEC`).
+pub const SEED_DIAL_BURST: f64 = 50.0;
 
 /// Shared budget.
 #[derive(Clone, Debug)]
@@ -81,6 +81,13 @@ impl ConnectionBudget {
     pub fn try_connection(&self) -> Option<ConnPermit> {
         Self::take(&self.0.total, self.0.max_total.load(Ordering::Relaxed))
             .then(|| ConnPermit(self.0.clone()))
+    }
+
+    /// Reserve a connection slot for an incoming peer, allowing `headroom` slots above `max_total`
+    /// while the session evicts an idle peer from another torrent.
+    pub fn try_incoming_connection(&self, headroom: usize) -> Option<ConnPermit> {
+        let cap = self.0.max_total.load(Ordering::Relaxed).saturating_add(headroom);
+        Self::take(&self.0.total, cap).then(|| ConnPermit(self.0.clone()))
     }
 
     /// Reserve a half-open slot, or `None` when too many handshakes are pending.

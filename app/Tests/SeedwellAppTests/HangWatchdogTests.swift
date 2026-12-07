@@ -264,18 +264,18 @@ struct HangWatchdogTests {
         #expect((p.first?.ms ?? 0) > 0, "said with its paused part: \(s), paused \(p)")
     }
 
-    /// The real watchdog (its thread, its pings): a queue held for 0.4 s is reported once, with the stall's length and
+    /// The real watchdog (its thread, its pings): a queue held for 1 s is reported once, with the stall's length and
     /// the last UI action; on-time beats are not.
     @Test func aHeldQueueIsReportedWithTheLastAction() async throws {
         let q = DispatchQueue(label: "watched")
         let seen = Seen()
-        let wd = HangWatchdog(policy: UiWatchdog(pingMs: 20, reportMs: 150, failMs: 400, stutterWindowMs: 3_000, stutterBusyPct: 60, captureExcusedMs: 4_000), failing: false, queue: q,
+        let wd = HangWatchdog(policy: UiWatchdog(pingMs: 20, reportMs: 400, failMs: 1_000, stutterWindowMs: 3_000, stutterBusyPct: 60, captureExcusedMs: 4_000), failing: false, queue: q,
                               lastAction: { seen.action }, onLate: { late, action in if case .stall(let ms, _) = late { seen.add(ms, action) } })
         wd.start()
         defer { wd.stop() }
-        try await Task.sleep(for: .milliseconds(150))
+        try await Task.sleep(for: .milliseconds(250))
         #expect(seen.all.isEmpty, "a free queue answers in time")
-        held(q, seconds: 0.4, marking: "test: hold the queue", in: seen)
+        held(q, seconds: 1.0, marking: "test: hold the queue", in: seen)
         // Until the hold is over and its stall reported (a busy machine runs both late), at most 10 s.
         let deadline = Date().addingTimeInterval(10)
         while (seen.lastHoldMs == 0 || seen.all.isEmpty) && Date() < deadline {
@@ -290,8 +290,8 @@ struct HangWatchdogTests {
         // average of 67). A stall measured from anything earlier than its ping is longer than that.
         let ms = s.first?.ms ?? 0
         let hold = seen.lastHoldMs
-        #expect(hold >= 400, "the hold ran")
-        #expect(ms >= 150 && ms <= hold + 100 && s.first?.action == "test: hold the queue", "\(s), the hold took \(hold) ms")
+        #expect(hold >= 1_000, "the hold ran")
+        #expect(ms >= 400 && ms <= hold + 100 && s.first?.action == "test: hold the queue", "\(s), the hold took \(hold) ms")
     }
 
     /// A snapshot render or QA run: a stall that reaches the limit is told at once, from the watch thread, while the

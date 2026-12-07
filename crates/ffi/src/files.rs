@@ -236,6 +236,58 @@ pub(crate) fn search_fold(s: &str) -> String {
     out
 }
 
+/// Parsed file-filter query (used by both the chooser and the expanded file list): space-separated
+/// terms, folded via [`search_fold`]. A term starting with `-` (like `-bond` in `james -bond`)
+/// excludes paths containing that word; every other term must appear in the path. A bare `-` is
+/// ignored so typing `james -` before `bond` does not clear the current matches.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SearchQuery {
+    includes: Vec<String>,
+    excludes: Vec<String>,
+}
+
+impl SearchQuery {
+    pub(crate) fn parse(text: &str) -> Self {
+        let mut includes = Vec::new();
+        let mut excludes = Vec::new();
+        for tok in text.split_whitespace() {
+            if let Some(rest) = tok.strip_prefix('-') {
+                if !rest.is_empty() {
+                    let f = search_fold(rest);
+                    if !f.is_empty() {
+                        excludes.push(f);
+                    }
+                }
+            } else {
+                let f = search_fold(tok);
+                if !f.is_empty() {
+                    includes.push(f);
+                }
+            }
+        }
+        Self { includes, excludes }
+    }
+
+    pub(crate) fn is_active(&self) -> bool {
+        !self.includes.is_empty() || !self.excludes.is_empty()
+    }
+
+    /// Whether `folded` (already passed through [`search_fold`]) satisfies every include and
+    /// exclude term.
+    pub(crate) fn matches(&self, folded: &str) -> bool {
+        self.includes.iter().all(|t| folded.contains(t.as_str()))
+            && self.excludes.iter().all(|t| !folded.contains(t.as_str()))
+    }
+
+    /// True when every path matching `self` is guaranteed to have matched `prev`, so the chooser
+    /// can search only within `prev`'s matches.
+    pub(crate) fn narrows(&self, prev: &Self) -> bool {
+        prev.is_active()
+            && prev.includes.iter().all(|p| self.includes.iter().any(|n| n.contains(p.as_str())))
+            && prev.excludes.iter().all(|p| self.excludes.iter().any(|n| p.contains(n.as_str())))
+    }
+}
+
 /// "↓ 1.2 MB/s" or "↑ 340 KB/s" (download first); empty below 1 KB/s so a quiet file shows nothing.
 fn rate_label(down: f64, up: f64) -> String {
     if down >= 1_000.0 {
@@ -656,23 +708,29 @@ impl Tree {
     }
 
     pub(crate) fn rows(&self, expanded: &HashSet<usize>, filter: &str) -> Vec<FileRow> {
-        let needle = search_fold(filter.trim());
+        self.rows_in(expanded, filter, false)
+    }
+
+    /// Visible rows: `selected_only` hides skipped files and folders that hold only skipped files.
+    pub(crate) fn rows_in(&self, expanded: &HashSet<usize>, filter: &str, selected_only: bool) -> Vec<FileRow> {
+        let query = SearchQuery::parse(filter);
         let mut out = Vec::new();
-        if needle.is_empty() {
-            let mut stack: Vec<(usize, u32)> = self.top().iter().rev().map(|&i| (i, 0)).collect();
+        let keep = |id: usize| !selected_only || self.nodes[id].wanted_count > 0;
+        if !query.is_active() {
+            let mut stack: Vec<(usize, u32)> = self.top().iter().rev().copied().filter(|&i| keep(i)).map(|i| (i, 0)).collect();
             while let Some((id, depth)) = stack.pop() {
                 let open = self.nodes[id].is_folder() && expanded.contains(&id);
                 out.push(self.row(id, depth, open));
                 if open {
-                    stack.extend(self.nodes[id].children.iter().rev().map(|&c| (c, depth + 1)));
+                    stack.extend(self.nodes[id].children.iter().rev().copied().filter(|&c| keep(c)).map(|c| (c, depth + 1)));
                 }
             }
             return out;
         }
-        // A filter shows the files whose path holds the text, with the folders above them open.
+        // A filter shows the files whose path satisfies the query, with the folders above them open.
         let mut hit = vec![false; self.nodes.len()];
         for (i, n) in self.nodes.iter().enumerate() {
-            if !n.is_folder() && search_fold(&n.path).contains(&needle) {
+            if !n.is_folder() && keep(i) && query.matches(&search_fold(&n.path)) {
                 let mut p = i;
                 while p > 0 && !hit[p] {
                     hit[p] = true;
@@ -753,12 +811,28 @@ impl Tree {
         (id > 0 && id < self.nodes.len()).then(|| self.row(id, 0, false))
     }
 
-    /// Folders that start open in the window: a single top folder (Season 1/…).
+    /// Folders that start open in the window: a lone visible folder chain (Season 1/…).
     pub(crate) fn initially_expanded(&self) -> Vec<usize> {
-        match self.top() {
-            [only] if self.nodes[*only].is_folder() => vec![*only],
-            _ => Vec::new(),
+        self.initially_expanded_in(false)
+    }
+
+    pub(crate) fn initially_expanded_in(&self, selected_only: bool) -> Vec<usize> {
+        let keep = |id: usize| !selected_only || self.nodes[id].wanted_count > 0;
+        let mut out = Vec::new();
+        let mut cur = 0usize;
+        loop {
+            let mut visible = self.nodes[cur].children.iter().copied().filter(|&id| keep(id));
+            let Some(only) = visible.next() else { break };
+            if visible.next().is_some() || !self.nodes[only].is_folder() {
+                break;
+            }
+            out.push(only);
+            cur = only;
+            if !selected_only {
+                break;
+            }
         }
+        out
     }
 
     /// Folders that start open in the menu: every one when the whole torrent has at most `limit` rows, else none.
@@ -1101,6 +1175,37 @@ mod tests {
         assert_eq!(search_fold("Мир"), "мир", "other scripts are lower-cased");
         let t = tree(&[file(0, "Bonus/Café.mkv", 1, 0, Normal), file(1, "Bonus/Tea.mkv", 1, 0, Normal)]);
         assert_eq!(t.rows(&HashSet::new(), "CAFE").iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["Bonus", "Café.mkv"]);
+    }
+
+    /// Failure: exclude terms like `james -bond` are treated as a literal substring instead of
+    /// filtering in `james` and excluding `bond`.
+    #[test]
+    fn filter_supports_exclude_terms() {
+        let t = tree(&[
+            file(0, "Movies/James Bond - Casino Royale.mkv", 10, 0, Normal),
+            file(1, "Movies/James Cameron - Aliens.mkv", 10, 0, Normal),
+            file(2, "Movies/James and the Giant Peach.mkv", 10, 0, Normal),
+            file(3, "Movies/James Cameron - Trailer.mkv", 10, 0, Normal),
+            file(4, "Movies/X-Men.mkv", 10, 0, Normal),
+        ]);
+        let names = |q: &str| {
+            t.rows(&HashSet::new(), q)
+                .into_iter()
+                .filter(|r| !r.is_folder)
+                .map(|r| r.name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names("james -bond"),
+            ["James and the Giant Peach.mkv", "James Cameron - Aliens.mkv", "James Cameron - Trailer.mkv"]
+        );
+        assert_eq!(
+            names("james -bond -trailer"),
+            ["James and the Giant Peach.mkv", "James Cameron - Aliens.mkv"]
+        );
+        assert_eq!(names("james -"), names("james"), "a trailing bare dash does not drop matches");
+        assert_eq!(names("-james"), ["X-Men.mkv"], "exclude-only filter keeps non-matching files");
+        assert_eq!(names("x-men"), ["X-Men.mkv"], "a hyphen inside a word stays a normal include term");
     }
 
     #[test]

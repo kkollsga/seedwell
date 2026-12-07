@@ -21,6 +21,7 @@ public sealed partial class MainWindow : Window
         SystemBackdrop = new Microsoft.UI.Xaml.Media.MicaBackdrop();
         AppWindow.SetIcon(Path.Combine(AppContext.BaseDirectory, "Seedwell.ico"));
         AppWindow.Resize(new Windows.Graphics.SizeInt32(1100, 720));
+        Quiet.Prepare(this);
         AppWindow.Closing += (_, e) =>
         {
             if (!quitting)

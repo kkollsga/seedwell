@@ -16,15 +16,20 @@ static class AppLog
         path = Path.Combine(dir, "app.log");
     }
 
-    public static void Write(string line)
+    public static void Write(string line) => WriteLine(line);
+
+    /// <summary>Appends <paramref name="line"/> and returns the exact timestamped line written to <c>app.log</c>.</summary>
+    internal static string WriteLine(string line)
     {
+        var formatted = $"{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff} [{Environment.ProcessId}] {line}";
         if (path is null)
         {
-            return;
+            return formatted;
         }
         lock (gate)
         {
-            try { File.AppendAllText(path, $"{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff} [{Environment.ProcessId}] {line}{Environment.NewLine}"); } catch { }
+            try { File.AppendAllText(path, formatted + Environment.NewLine); } catch { }
         }
+        return formatted;
     }
 }

@@ -25,12 +25,11 @@ const MAX_DUP_LOST: usize = 64;
 pub(super) const SEED_DIAL_RESERVE: u8 = 4;
 /// Dials a seeding torrent may make at once for the new addresses of a tracker response, a DHT lookup or
 /// a wake (libtorrent's `torrent_connect_boost` is 30).
-const SEED_CONNECT_BOOST: u8 = 24;
+const SEED_CONNECT_BOOST: u8 = 30;
 /// After the boost, a seeding torrent earns one more outgoing attempt this often.
-const SEED_DIAL_EVERY: Duration = Duration::from_secs(2);
-/// Outgoing attempts of a seeding torrent that may be connecting at the same time (each is bounded by
-/// `connect_timeout` and `handshake_timeout`, 10 s each).
-const SEED_MAX_CONNECTING: usize = 8;
+const SEED_DIAL_EVERY: Duration = Duration::from_secs(1);
+/// Outgoing attempts of a seeding torrent that may be connecting at the same time.
+const SEED_MAX_CONNECTING: usize = 16;
 /// Allowed-fast pieces kept per peer.
 const MAX_ALLOWED_IN: usize = 32;
 
@@ -120,6 +119,13 @@ impl Torrent {
         let shared = std::sync::Arc::new(PeerShared::default());
         let now = Instant::now();
         let is_in = incoming.is_some();
+        let initial_depth = match self.effective_down_cap() {
+            Some(cap) => {
+                let peers = (self.peers.len() as u64).max(1);
+                seedwell_wire::target_depth(cap / peers, 250, None).clamp(2, 16)
+            }
+            None => 16,
+        };
         self.peers.insert(
             key,
             PeerEntry {
@@ -139,7 +145,7 @@ impl Torrent {
                 have: PeerHave::Unknown,
                 inflight: Vec::new(),
                 allowed_in: Vec::new(),
-                depth: 16,
+                depth: initial_depth,
                 down: Rate::default(),
                 up: Rate::default(),
                 connected_at: now,
@@ -580,8 +586,8 @@ impl Torrent {
         true
     }
 
-    fn evict_for_newcomer(&mut self) -> bool {
-        const STILL_DOWNLOADING: Duration = Duration::from_secs(300);
+    pub(super) fn evict_for_newcomer(&mut self) -> bool {
+        const STILL_DOWNLOADING: Duration = Duration::from_secs(60);
         if !self.upload_only_now() {
             return false;
         }
@@ -1139,6 +1145,9 @@ impl Torrent {
     fn boost_seed_dials(&mut self, fresh: usize) {
         let boost = fresh.min(usize::from(SEED_CONNECT_BOOST)) as u8;
         self.seed_dials = self.seed_dials.max(boost);
+        // Fresh non-seed candidates are demand: refresh last_demand so tier_tick does not
+        // immediately demote the torrent right after promoting it for the boost.
+        self.last_demand = Instant::now();
         if self.tier == crate::tier::Tier::Warm && self.peers.len() + usize::from(boost) > self.peer_cap() {
             self.tier = crate::tier::Tier::Hot;
             self.sh.diag.promotions.fetch_add(1, Ordering::Relaxed);

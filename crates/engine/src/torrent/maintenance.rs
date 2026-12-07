@@ -159,9 +159,20 @@ impl Torrent {
         self.publish_stats();
     }
 
+    /// Effective download cap for this torrent (the stricter of global and tracker group), if any.
+    pub(super) fn effective_down_cap(&self) -> Option<u64> {
+        use crate::ratelimit::Dir;
+        match (self.sh.limiter.rate(Dir::Down), self.ctx.group.rate(Dir::Down)) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        }
+    }
+
     fn sample_rates(&mut self, now: Instant) {
         let dt = now.saturating_duration_since(self.last_tick).as_secs_f64().max(0.001);
         self.last_tick = now;
+        let down_cap = self.effective_down_cap();
         let (mut down, mut up) = (0.0f64, 0.0f64);
         let mut interested = 0u32;
         let mut uploading = 0u32;
@@ -176,7 +187,15 @@ impl Torrent {
             if p.up.per_sec > 0.0 {
                 uploading += 1;
             }
-            p.depth = target_depth(p.down.per_sec as u64, 250, Some(p.reqq)).max(8);
+            p.depth = match down_cap {
+                // Under a download limit, keep per-peer request queues proportional so dozens of
+                // peers do not flood the link's buffers or stall waiting for a slow slice.
+                Some(cap) => {
+                    let ceiling = target_depth(cap, 250, Some(p.reqq)).max(2);
+                    target_depth(p.down.per_sec as u64, 250, Some(p.reqq)).clamp(2, ceiling)
+                }
+                None => target_depth(p.down.per_sec as u64, 250, Some(p.reqq)).max(8),
+            };
         }
         if down > 0.0 || up > 0.0 {
             // Payload moving over established connections proves the network works (SPEC 7C.4c):
@@ -325,11 +344,17 @@ impl Torrent {
             return;
         }
         let inputs = self.tier_inputs(now);
+        // Only actual in-flight outbound dials (bounded by connect/handshake timeout, and capped to
+        // +30 s past warm_to_cold) defer Warm -> Cold; never `dials_pending`, which can stay true
+        // while the global half-open budget is busy and spin Warm at 500 ms.
+        let dialing = self.peers.values().any(|p| !p.connected && !p.incoming)
+            && now.saturating_duration_since(self.last_demand) < self.cfg.tiers.warm_to_cold + Duration::from_secs(30);
         let next = if inputs.downloading && self.meta.as_ref().is_some_and(|m| m.picker.is_some()) {
             // An incomplete torrent keeps its picker state: always Hot.
             Tier::Hot
         } else {
-            tier::next_tier(&inputs, &self.cfg.tiers)
+            let n = tier::next_tier(&inputs, &self.cfg.tiers);
+            if n == Tier::Cold && dialing { Tier::Warm } else { n }
         };
         match (self.tier, next) {
             (a, b) if a == b => {}
@@ -339,6 +364,9 @@ impl Torrent {
             }
             (Tier::Hot, Tier::Warm) => {
                 self.tier = Tier::Warm;
+                // Give Warm its full `warm_to_cold` lifetime before demoting to Cold instead of
+                // double-demoting on the very next tick against the old Hot timestamp.
+                self.last_demand = now;
                 self.sh.diag.demotions.fetch_add(1, Ordering::Relaxed);
                 self.trim_peers();
             }
@@ -381,7 +409,10 @@ impl Torrent {
                 .done_bytes
                 .store(m.total_len.saturating_sub(self.counters.left()), Ordering::Relaxed);
             if let Some(pk) = &m.picker {
-                self.counters.set_wanted_done(m.wanted_len.saturating_sub(pk.wanted_missing_bytes()));
+                self.counters.set_wanted_done(pk.wanted_done_bytes(m.wanted_len));
+                self.live.wanted_remaining.store(pk.wanted_remaining_bytes(), Ordering::Relaxed);
+            } else {
+                self.live.wanted_remaining.store(0, Ordering::Relaxed);
             }
         }
     }
@@ -480,6 +511,7 @@ impl Torrent {
         self.finished_reported = true;
         self.downloading = false;
         self.live.wanted_done.store(true, Ordering::Relaxed);
+        self.live.wanted_remaining.store(0, Ordering::Relaxed);
         let (complete, files_completed, files_bytes) = match &self.meta {
             Some(m) => {
                 let wanted: Vec<usize> = (0..m.layout.file_count())
@@ -756,7 +788,8 @@ impl Torrent {
         m.file_prio = fp;
         let Some(pk) = m.picker.as_mut() else { return };
         pk.set_priorities(pp);
-        self.counters.set_wanted_done(m.wanted_len.saturating_sub(pk.wanted_missing_bytes()));
+        self.counters.set_wanted_done(pk.wanted_done_bytes(m.wanted_len));
+        self.live.wanted_remaining.store(pk.wanted_remaining_bytes(), Ordering::Relaxed);
         let done = pk.wanted_done();
         let was_done = self.live.wanted_done.swap(done, Ordering::Relaxed);
         if !done {

@@ -256,10 +256,15 @@ impl Session {
             }
             return;
         }
-        // A Cold torrent wakes for a tracker response only if the tracker knows of leechers.
-        // It keeps every address (its pool is bounded) and gets the response as the live one would once it
-        // is up: the new addresses that are not known seeds earn a boost of dials (SPEC §6).
-        if e.cold.want == Want::Active && !e.cold.has(F_QUEUED) && incomplete.is_some_and(|n| n > 0) {
+        // A Cold torrent wakes for a tracker response when the tracker reports leechers, or when
+        // the tracker omits `incomplete` (valid BEP 3) and returned at least one peer not already
+        // known to be a seed.
+        let has_candidates = incomplete.is_some_and(|n| n > 0)
+            || (incomplete.is_none() && {
+                let known = e.cold.known_seeds.as_deref().unwrap_or(&[]);
+                peers.iter().any(|a| !known.contains(&crate::net::canonical(*a)))
+            });
+        if e.cold.want == Want::Active && !e.cold.has(F_QUEUED) && has_candidates {
             self.spawn_torrent(id, vec![TorrentMsg::TrackerPeers(peers, incomplete)], Vec::new());
         }
     }
@@ -270,10 +275,20 @@ impl Session {
             return;
         }
         let Some(e) = self.table.get(&id) else { return };
-        if let Some(l) = &e.live
-            && !l.stopping {
+        if let Some(l) = &e.live {
+            if !l.stopping {
                 let _ = l.tx.try_send(TorrentMsg::AddPeers(peers));
             }
+            return;
+        }
+        // Wake a Cold active public torrent when DHT returns at least one peer not already known
+        // to be a seed, so public seeds do not discard every periodic DHT lookup while Cold.
+        if e.cold.want == Want::Active && !e.cold.has(F_QUEUED) && !e.cold.private() {
+            let known = e.cold.known_seeds.as_deref().unwrap_or(&[]);
+            if peers.iter().any(|a| !known.contains(&crate::net::canonical(*a))) {
+                self.spawn_torrent(id, vec![TorrentMsg::TrackerPeers(peers, None)], Vec::new());
+            }
+        }
     }
 
     // ---- shutdown -----------------------------------------------------------------------

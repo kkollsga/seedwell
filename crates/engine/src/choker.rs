@@ -77,9 +77,18 @@ impl Choker {
             self.optimistic = None;
             return Vec::new();
         }
-        let regular = slots.saturating_sub(1);
         // Fastest first; key as a stable tie-break so equal rates do not flap.
         interested.sort_by(|a, b| b.rate.cmp(&a.rate).then(a.key.cmp(&b.key)));
+        // With a single seeding slot, keep the fastest actively uploading peer instead of forcibly
+        // kicking it every 30 s; rotate optimistically only when no peer is pulling or slots >= 2.
+        if slots == 1
+            && mode == Mode::Seeding
+            && let Some(best) = interested.iter().find(|p| !p.snubbed && p.rate > 0)
+        {
+            self.optimistic = None;
+            return vec![best.key];
+        }
+        let regular = slots.saturating_sub(1);
         let mut out: Vec<u32> = interested
             .iter()
             .filter(|p| !p.snubbed)
@@ -319,6 +328,25 @@ mod tests {
         let peers = vec![pv(1, true, 1), pv(2, false, 2)];
         assert!(c.rechoke(&peers, 0, Mode::Seeding, Instant::now()).is_empty());
         assert!(c.rechoke(&[pv(1, false, 1)], 5, Mode::Seeding, Instant::now()).is_empty());
+    }
+
+    /// Failure: a seeding torrent allocated 1 upload slot treats that sole slot as optimistic and
+    /// forcibly kicks an actively uploading leecher every 30 s onto an arbitrary peer.
+    #[test]
+    fn single_seeding_slot_keeps_an_actively_uploading_peer() {
+        let mut c = Choker::new(7);
+        let t0 = Instant::now();
+        let mut peers = vec![pv(1, true, 500_000), pv(2, true, 0)];
+        peers[0].unchoked = true;
+        peers[0].last_unchoked = Some(t0);
+        for dt in [0, 10, 35, 70] {
+            let out = c.rechoke(&peers, 1, Mode::Seeding, t0 + Duration::from_secs(dt));
+            assert_eq!(out, vec![1], "active uploader must stay unchoked at +{dt}s");
+        }
+        // Once every peer is at 0 rate, the sole slot rotates normally to probe waiting peers.
+        peers[0].rate = 0;
+        let out = c.rechoke(&peers, 1, Mode::Seeding, t0 + Duration::from_secs(105));
+        assert_eq!(out, vec![2], "idle single slot rotates to a waiting peer");
     }
 
     #[test]

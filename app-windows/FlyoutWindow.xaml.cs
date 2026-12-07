@@ -62,8 +62,10 @@ public sealed partial class FlyoutWindow : Window
         p.IsAlwaysOnTop = true;
         AppWindow.SetPresenter(p);
         AppWindow.IsShownInSwitchers = false;
+        AppWindow.Title = "Seedwell Flyout";
         AppWindow.SetIcon(System.IO.Path.Combine(AppContext.BaseDirectory, "Seedwell.ico"));
         hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
+        Quiet.Prepare(this);
         Activated += (_, e) =>
         {
             if (e.WindowActivationState == WindowActivationState.Deactivated && IsOpen && !menuOpen && !Pinned)

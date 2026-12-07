@@ -29,7 +29,7 @@ use seedwell_platform::computer;
 
 use crate::calls::{Polled, UI_WAIT};
 use crate::file_list::{FileFilterField, FILTER_FROM, MENU_OPEN_LIMIT};
-use crate::files::{search_fold, FileCheck, Tree};
+use crate::files::{search_fold, FileCheck, SearchQuery, Tree};
 use crate::held::{cancel_help, choice_default_files, written_bytes, CancelNote};
 use crate::row_text::category_label;
 use crate::types::{
@@ -373,8 +373,8 @@ struct Mark {
 struct Filter {
     /// As typed (the field shows it).
     text: String,
-    /// As compared ([`search_fold`]); empty: no filter.
-    needle: String,
+    /// Parsed include/exclude terms ([`SearchQuery`]); inactive: no filter.
+    query: SearchQuery,
     /// The matching files, as positions in `State::file_nodes`.
     matched: Vec<usize>,
     /// Per node: the matching files at or below it, and how many of them are ticked.
@@ -390,7 +390,7 @@ struct Filter {
 
 impl Filter {
     fn active(&self) -> bool {
-        !self.needle.is_empty()
+        self.query.is_active()
     }
 }
 
@@ -890,24 +890,25 @@ impl State {
         p.strip_prefix(self.tree.path(self.start)).and_then(|r| r.strip_prefix('/')).unwrap_or(p)
     }
 
-    /// The filter field's text: the files whose path holds it (case and accents aside, [`search_fold`]) show, with
-    /// their folders open. Typing on (a longer text holding the last one) looks only among the last matches.
+    /// The filter field's text: the files whose path satisfies the query (include terms and `-exclude`
+    /// terms, case and accents aside, [`SearchQuery`]) show, with their folders open. Narrowing
+    /// keystrokes look only among the last matches.
     fn set_filter(&mut self, text: &str) {
-        let needle = search_fold(text.trim());
-        if needle == self.filter.needle {
+        let query = SearchQuery::parse(text);
+        if query == self.filter.query {
             if self.filter.text != text {
                 self.filter.text = text.into();
                 self.revision = next_revision();
             }
             return;
         }
-        if needle.is_empty() {
+        if !query.is_active() {
             self.filter = Filter { text: text.into(), ..Filter::default() };
         } else {
             if self.folded.is_empty() {
                 self.folded = self.file_nodes.iter().map(|&n| search_fold(self.below_start(n))).collect();
             }
-            let narrowing = self.filter.active() && needle.contains(self.filter.needle.as_str());
+            let narrowing = query.narrows(&self.filter.query);
             // Each path looked in goes through `holds` (counted in tests: a narrowing keystroke looks only among the
             // last matches).
             #[cfg(test)]
@@ -919,7 +920,7 @@ impl State {
                 {
                     searched += 1;
                 }
-                folded[k].contains(&needle)
+                query.matches(&folded[k])
             };
             let matched: Vec<usize> = if narrowing {
                 self.filter.matched.iter().copied().filter(|&k| holds(k)).collect()
@@ -928,7 +929,7 @@ impl State {
             };
             self.filter = Filter {
                 text: text.into(),
-                needle,
+                query,
                 matched,
                 #[cfg(test)]
                 searched,

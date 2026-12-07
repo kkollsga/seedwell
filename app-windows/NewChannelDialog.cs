@@ -50,11 +50,15 @@ sealed class NewChannelDialog
             e.Cancel = !await Start();
             deferral.Complete();
         };
+        dialog.Opened += (_, _) => QaShown = true;
         Draw();
     }
 
     /// <summary>The dialog open now (QA).</summary>
     internal static NewChannelDialog? Open { get; private set; }
+
+    /// <summary>Its popup has opened and laid out (QA).</summary>
+    internal bool QaShown { get; private set; }
 
     /// <summary>
     /// Opens the dialog: on Join with <paramref name="prefill"/> (a link that opened the app), else with the clipboard's

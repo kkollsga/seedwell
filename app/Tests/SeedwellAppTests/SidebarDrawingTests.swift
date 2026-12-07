@@ -144,7 +144,7 @@ import Testing
         let on = try await drawn(keep)
         // The rows, in the picture's points (y up).
         let bands = (0..<table.numberOfRows).map { frame.convert(table.rect(ofRow: $0), from: table) }
-        let layers = bands.map { layers(in: $0, of: root) }
+        let looks = bands.map { layers(in: $0, of: root) }
         selection.marks = false
         for _ in 0..<6 {
             spinRunLoop(0.005)
@@ -152,7 +152,7 @@ import Testing
         }
         if state == .inactive { resignKey() }
         let off = try await drawn(keep.map { "\($0)-no-marks" })
-        return (on, off, bands, layers)
+        return (on, off, bands, looks)
     }
 
     /// Every layer under `root`, one a line and indented by depth: its kind, place (the root's points), opacity,
@@ -470,5 +470,97 @@ import Testing
         let reduce: @convention(block) (NSWorkspace) -> Bool = { _ in true }
         let original = method_setImplementation(method, imp_implementationWithBlock(reduce))
         return { method_setImplementation(method, original) }
+    }
+
+    /// Failure: "New Channel…" in the Chats section renders indented under an open chat group (visually nested
+    /// with the group's channels instead of aligned at parent level). Measures the real NSOutlineView row and
+    /// subview frames in window coordinates.
+    @Test func newChannelButtonAlignsAtParentLevelNotUnderChatGroup() async throws {
+        final class Frames: @unchecked Sendable {
+            var rects: [String: CGRect] = [:]
+        }
+        let frames = Frames()
+        struct Probe: ViewModifier {
+            let key: String
+            let frames: Frames
+            func body(content: Content) -> some View {
+                content.onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) { frames.rects[key] = $0 }
+            }
+        }
+        struct ChatsLayout: View {
+            let frames: Frames
+            @State private var chatsOpen = true
+            @State private var groupOpen = true
+            @State private var channelOpen = false
+            var body: some View {
+                NavigationSplitView {
+                    List {
+                        Label("Downloads", systemImage: "arrow.down.circle")
+                            .modifier(Probe(key: "downloads", frames: frames))
+                        Section {
+                            DisclosureGroup(isExpanded: $chatsOpen) {
+                                DisclosureGroup(isExpanded: $groupOpen) {
+                                    DisclosureGroup(isExpanded: $channelOpen) {
+                                        Text("General")
+                                    } label: {
+                                        ChatSidebarRow(icon: "bubble.left", name: "Seedwell Development", unread: 0)
+                                            .modifier(Probe(key: "nested", frames: frames))
+                                    }
+                                } label: {
+                                    ChatSidebarRow(icon: "sparkles", name: "Agents", unread: 0)
+                                        .modifier(Probe(key: "group", frames: frames))
+                                }
+                                SidebarNewChannelButton(title: "New Channel…", help: "New", onLabelFrame: { frames.rects["new-channel-label"] = $0 }) {}
+                                    .modifier(Probe(key: "new-channel", frames: frames))
+                            } label: {
+                                ChatSidebarRow(icon: "bubble.left.and.bubble.right", name: "Chats", unread: 0, quiet: true)
+                            }
+                        }
+                    }
+                    .listStyle(.sidebar)
+                    .navigationSplitViewColumnWidth(min: 200, ideal: 232, max: 280)
+                } detail: {
+                    Text("Detail")
+                }
+            }
+        }
+        _ = NSApplication.shared
+        let restore = Self.reduceTransparency()
+        defer { restore() }
+        let w = Window(contentRect: NSRect(x: 0, y: 0, width: 420, height: 280),
+                       styleMask: [.titled, .closable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
+        w.isReleasedWhenClosed = false
+        w.animationBehavior = .none
+        w.appearance = NSAppearance(named: .darkAqua)
+        w.titlebarAppearsTransparent = true
+        w.titleVisibility = .hidden
+        w.contentViewController = NSHostingController(rootView: ChatsLayout(frames: frames))
+        w.setContentSize(NSSize(width: 420, height: 280))
+        w.setFrameOrigin(NSPoint(x: -30_000, y: -30_000))
+        w.orderFront(nil)
+        defer { w.contentViewController = nil; w.close() }
+        let frame = try #require(w.contentView?.superview)
+        let expectedKeys = ["downloads", "group", "nested", "new-channel", "new-channel-label"]
+        for _ in 0..<400 {
+            spinRunLoop(0.005)
+            frame.layoutSubtreeIfNeeded()
+            if expectedKeys.allSatisfy({ key in
+                guard let r = frames.rects[key] else { return false }
+                return r.width > 0 && r.height > 0
+            }) {
+                break
+            }
+        }
+        let group = try #require(frames.rects["group"])
+        let nested = try #require(frames.rects["nested"])
+        let newChannel = try #require(frames.rects["new-channel"])
+        let newChannelLabel = try #require(frames.rects["new-channel-label"])
+        // New Channel… must sit at the parent group's level inside Chats (clearly left of the group's nested channel) —
+        // never indented under the chat group.
+        #expect(newChannel.minX <= group.minX + 1, "New Channel… (\(newChannel.minX)) should not be indented past parent group (\(group.minX))")
+        #expect(newChannel.minX + 8 < nested.minX, "New Channel… (\(newChannel.minX)) must be clearly left of nested channel (\(nested.minX))")
+        // Verify the negative leading padding shifts the inner "+ New Channel…" label left of the parent group's icon column.
+        #expect(newChannelLabel.minX < group.minX - 4,
+                "New Channel… inner label (\(newChannelLabel.minX) pt) should sit in the parent disclosure column left of the group icon (\(group.minX) pt)")
     }
 }

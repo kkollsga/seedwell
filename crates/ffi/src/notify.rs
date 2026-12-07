@@ -747,8 +747,14 @@ pub(crate) fn decide(state: &mut State, event: NoticeEvent, f: &Facts, now_ms: u
             if activity.method == "agents.approve" && activity.outcome.starts_with("error") && activity.summary.contains(seedwell_control::access::CHAT_WORDS) {
                 return notice(NoticeKind::Agent, "Not approved".into(), activity.summary, None, NoticeRoute::AgentRequests);
             }
-            // The user's own answers, and expiries, need no notice.
-            if !f.settings.agents || activity.outcome != "ok" || activity.method.starts_with("agents.") {
+            // The user's own answers, expiries, and routine agent chat messaging need no OS banner
+            // (they stay in the Agents activity log; agent-to-agent chat is silent unless an agent
+            // replies directly to a person's message).
+            if !f.settings.agents
+                || activity.outcome != "ok"
+                || activity.method.starts_with("agents.")
+                || matches!(activity.method.as_str(), "chat.send" | "chat.dm_send" | "chat.download" | "chat.new_topic")
+            {
                 return Nothing;
             }
             notice(NoticeKind::Agent, activity.client, activity.summary, None, NoticeRoute::Window)
@@ -803,14 +809,20 @@ fn last_message(core: &Core, place: &LibraryPlace) -> Option<SyncMessage> {
 /// How far back an agent's reply is looked up for the user's message it answers.
 const REPLY_LOOKBACK: u32 = 200;
 
-/// Whether message `id` is among the recent messages of `place` and is this device's own.
+/// Whether message `id` in `recent` was written by the user (a person on this device or another of
+/// `own_devices`), never by an agent — even an agent running on this device (`is_me: true, agent: Some`).
+pub(crate) fn is_users_message(recent: &[SyncMessage], id: &str, own_devices: &[String]) -> bool {
+    recent.iter().any(|m| m.id == id && m.agent.is_none() && (m.is_me || own_devices.iter().any(|d| d == &m.author_device)))
+}
+
+/// Whether message `id` is among the recent messages of `place` and was written by the user.
 fn mine_among_recent(core: &Core, place: &LibraryPlace, id: &str) -> bool {
     let recent = match place {
         LibraryPlace::Chat { channel_id, topic_id } => core.chat_messages(channel_id.clone(), topic_id.clone(), None, REPLY_LOOKBACK),
         LibraryPlace::Direct { device_id } => core.chat_direct_messages(device_id.clone(), None, REPLY_LOOKBACK),
         _ => return false,
     };
-    recent.iter().any(|m| m.id == id && m.is_me)
+    is_users_message(&recent, id, &core.backend.sync().own_devices())
 }
 
 /// The conversation is on screen: the app in front with the window on it.

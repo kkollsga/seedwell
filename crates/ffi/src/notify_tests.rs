@@ -567,3 +567,49 @@ fn an_agents_message_makes_a_banner_only_when_it_answers_the_user() {
     assert_eq!(to_me.len(), 1, "an agent answering the user");
     assert_eq!(chat_step(&mut seen, convs(4), &AWAY, |_| Some(message("From a person", false)), |_, _| false).len(), 1, "a person");
 }
+
+/// Failure: a local agent posting to an agents channel fires an Agent OS banner, or a remote agent
+/// replying to that local agent (`is_me: true, agent: Some(...)`) passes the user-message check and
+/// fires a ChatMessage banner.
+#[test]
+fn agent_to_agent_chat_and_replies_to_local_agents_never_notify() {
+    // Routine agent chat RPCs must not pop an Agent OS banner even when Settings > Agents > Notify me is on.
+    for method in ["chat.send", "chat.dm_send", "chat.download", "chat.new_topic"] {
+        let act = AgentActivity { at_ms: 0, client: "Seedwell".into(), method: method.into(), summary: "post 42 bytes".into(), outcome: "ok".into() };
+        assert_eq!(run(NoticeEvent::Agent { activity: act }, &facts()), NoticeOutcome::Nothing, "{method} should stay silent");
+    }
+    // Structural channel actions still notify when Settings > Agents > Notify me is on.
+    let leave = AgentActivity { at_ms: 0, client: "Seedwell".into(), method: "chat.leave".into(), summary: "Left Dev".into(), outcome: "ok".into() };
+    assert_eq!(posted(run(NoticeEvent::Agent { activity: leave }, &facts())).kind, NoticeKind::Agent);
+
+    // Recent messages include a local agent post (`is_me: true, agent: Some`), a human post here,
+    // and a human post from another of the user's devices.
+    let local_agent_msg = SyncMessage { id: "local-agent-1".into(), agent: Some("Seedwell".into()), ..message("Start-phase handover", true) };
+    let local_human_msg = SyncMessage { id: "local-human-1".into(), agent: None, ..message("Status?", true) };
+    let phone_human_msg = SyncMessage { id: "phone-human-1".into(), author_device: "PHONE".into(), agent: None, ..message("Checking in", false) };
+    let recent = vec![local_agent_msg, local_human_msg, phone_human_msg];
+    let own = vec!["PHONE".to_string()];
+
+    assert!(!is_users_message(&recent, "local-agent-1", &own), "local agent message must not count as user's");
+    assert!(is_users_message(&recent, "local-human-1", &own), "local human message counts as user's");
+    assert!(is_users_message(&recent, "phone-human-1", &own), "paired own device human message counts as user's");
+
+    let mut seen = None;
+    let convs = |n| vec![conv(general("Dev"), n, "Dev", false)];
+    let remote_reply = |to: &str| SyncMessage { id: format!("r-{to}"), agent: Some("Seedwell-Windows".into()), reply_to: Some(to.into()), ..message("Done", false) };
+    chat_step(&mut seen, convs(0), &AWAY, |_| None, |_, _| false);
+    assert!(
+        chat_step(&mut seen, convs(1), &AWAY, |_| Some(remote_reply("local-agent-1")), |_, id| is_users_message(&recent, id, &own)).is_empty(),
+        "remote agent replying to local agent must not notify"
+    );
+    assert_eq!(
+        chat_step(&mut seen, convs(2), &AWAY, |_| Some(remote_reply("local-human-1")), |_, id| is_users_message(&recent, id, &own)).len(),
+        1,
+        "remote agent replying to local human must notify"
+    );
+    assert_eq!(
+        chat_step(&mut seen, convs(3), &AWAY, |_| Some(remote_reply("phone-human-1")), |_, id| is_users_message(&recent, id, &own)).len(),
+        1,
+        "remote agent replying to user's other device must notify"
+    );
+}

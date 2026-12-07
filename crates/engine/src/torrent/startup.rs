@@ -457,7 +457,8 @@ impl Torrent {
             .filter(|&i| !layout.file_is_padding(i) && file_prio[i] > 0)
             .map(|i| layout.file_len(i))
             .sum();
-        self.counters.set_wanted_done(wanted_length.saturating_sub(picker.as_ref().map_or(0, Picker::wanted_missing_bytes)));
+        self.counters.set_wanted_done(picker.as_ref().map_or(wanted_length, |pk| pk.wanted_done_bytes(wanted_length)));
+        self.live.wanted_remaining.store(picker.as_ref().map_or(0, Picker::wanted_remaining_bytes), Ordering::Relaxed);
         self.meta = Some(Meta {
             wanted_len: wanted_length,
             layout: layout.clone(),
@@ -486,7 +487,7 @@ impl Torrent {
         if fresh_fingerprints && complete {
             self.spawn_fingerprints();
         }
-        self.live.ready.store(true, Ordering::Relaxed);
+        self.live.ready.store(true, Ordering::Release);
         self.after_ready(first).await;
         Ok(Flow::Run)
     }

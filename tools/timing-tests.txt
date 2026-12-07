@@ -61,3 +61,5 @@ package(seedwell-cli) & test(/^restart::tests::/)
 package(seedwell-engine) & test(/^pending_start::(start_now_starts_at_once_even_from_a_paused_countdown|a_zero_delay_start_now_a_paused_add_and_a_chosen_selection_skip_the_wait|a_users_resume_announces_at_once)$/)
 # A file a host asks for goes ahead of background work (a kept folder filling) and a background stream gives way to it.
 package(seedwell-sync-net) & test(/^ondemand::(a_file_a_host_asks_for_goes_ahead_of_a_kept_folder_filling|a_background_stream_gives_way_to_a_file_a_host_asks_for)$/)
+# Global download rate limit holds across multiple seeders without exceeding the configured cap.
+package(seedwell-engine) & test(/^swarm::global_download_limit_holds_across_multiple_seeders$/)

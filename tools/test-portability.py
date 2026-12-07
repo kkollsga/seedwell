@@ -15,6 +15,10 @@ Each check below is a failure Windows CI found in 0.1.15 or 0.1.16. A test must 
 - `config-path` (0.1.26): a settings folder set to a path with no drive (`download_dir = "/Volumes/x"`,
   `WatchFolder { path: "/tmp/w" }`) in a test that then saves or checks the settings. The config wants absolute
   folders, so Windows refuses the save before the test begins. Use a temp folder, or a `C:` in front on Windows.
+- `port-zero` (0.1.26): a port number taken from a bind to port 0 whose socket is let go at once
+  (`TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()`), to listen at later. Windows hands
+  ports out in order, so the next outgoing connection of any test running meanwhile gets it and the listen fails with
+  "address in use": use `seedwell_platform::net::free_listen_port`, or `closed_tcp_port` for a port nothing answers.
 - `unix-only-helper`: a test helper that only `#[cfg(unix)]` (or `not(windows)`) code uses, without that cfg itself:
   dead code on Windows, which fails clippy's `-D warnings` there.
 - `home-env` (0.1.18; code that is not a test, the mock included): `$HOME` read directly. GitHub's Windows runner and a
@@ -310,6 +314,9 @@ def check(f, ctx):
         end = f.bare.find(";", m.end())
         if re.search(r"\.display\(\)|to_string_lossy\(\)|\.to_str\(\)", f.code[m.end() : end]):
             report(m.start(), "joined", f'.join("{m.group(1)}") as text: Windows writes \\ between the names (join each name)')
+    for m in re.finditer(r"(?:Tcp|Udp)(?:Listener|Socket)::bind\(\s*(?:\"[^\"]*:0\"|\([^()]*,\s*0\s*\))\s*\)(?:\.await)?\.unwrap\(\)\.local_addr\(\)\.unwrap\(\)\.port\(\)", f.code):
+        if f.live(m.start()):
+            report(m.start(), "port-zero", "a port from a bind to port 0, let go: Windows gives it to the next outgoing connection (free_listen_port)")
     for m in re.finditer(r"(?m)^[ \t]*((?:pub(?:\([^)]*\))?\s+)?)(?:async\s+)?fn\s+(\w+)", f.bare):
         public, name, at = m.group(1), m.group(2), m.start()
         if not f.live(at):

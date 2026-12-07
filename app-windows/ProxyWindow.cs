@@ -349,6 +349,9 @@ sealed class ProxyWindow
     /// <summary>The window last made, open or not (QA).</summary>
     internal static ProxyWindow? QaLast { get; private set; }
 
+    /// <summary>It closed or failed to open (QA).</summary>
+    internal bool QaDone => done;
+
     /// <summary>Opens it. One at a time.</summary>
     internal static async void Show(App app)
     {

@@ -100,8 +100,11 @@ struct ChatSidebarRow: View {
     var tag: SidebarTag?
     /// What a screen reader says for the icon (a group's: "Sparkles"); nil: the symbol's own.
     var iconLabel: String?
-    /// The icon in the accent colour: a closed group that holds the channel shown (`SidebarChatGroup.holdsSelection`).
+    /// The icon in the accent colour: a closed group or Chats row that holds the conversation shown (`holdsSelection`).
     var iconAccent = false
+    /// Slightly toned-down secondary label (used on the collapsed Chats row when nothing is unread).
+    var quiet = false
+    @Environment(\.backgroundProminence) private var prominence
 
     var body: some View {
         HStack(spacing: 8) {
@@ -112,7 +115,10 @@ struct ChatSidebarRow: View {
                 let image = Image(systemName: icon).frame(width: 20).foregroundStyle(.secondary)
                 if let iconLabel { image.accessibilityLabel(iconLabel) } else { image }
             }
-            Text(name).lineLimit(1).fontWeight(unread > 0 ? .semibold : .regular)
+            Text(name)
+                .lineLimit(1)
+                .fontWeight(unread > 0 ? .semibold : .regular)
+                .foregroundStyle(quiet && prominence != .increased ? .secondary : .primary)
             if let tag { ChatTagCapsule(text: tag.text, help: tag.help) }
             if let online {
                 Circle().fill(online ? Color.green : Color.secondary.opacity(0.4)).frame(width: 6, height: 6)

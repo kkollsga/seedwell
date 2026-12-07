@@ -177,6 +177,8 @@ pub(crate) struct LibraryState {
     /// How many rows of a Sharing group are fetched ([`PAGE`] when not set).
     pub shown: HashMap<SeedGroup, u32>,
     pub visible: bool,
+    /// Whether the top-level Chats disclosure in the sidebar is open (starts collapsed so torrents stay the focus).
+    pub chats_open: bool,
     /// The channels whose topics the sidebar shows.
     pub open_channels: HashSet<String>,
     /// The groups of channels the sidebar shows closed (a group starts open).
@@ -219,6 +221,7 @@ impl LibraryState {
             folded: folded.into_iter().collect(),
             shown: HashMap::new(),
             visible: false,
+            chats_open: false,
             open_channels: HashSet::new(),
             closed_groups: HashSet::new(),
             downloads_flag: false,
@@ -467,6 +470,7 @@ pub(crate) fn build(i: &Inputs, st: &LibraryState, now_ms: u64, clock: &dyn Loca
         channels: &i.channels,
         topics: &topics,
         open: &open,
+        chats_open: st.chats_open,
         // A host that cannot draw groups lists every channel plainly.
         groups: if has(&st.host, Some(HostWindow::ChatGroups)) { &i.groups } else { &[] },
         group_open: &group_open,
@@ -664,12 +668,16 @@ impl Library {
     /// Shows a place: on its torrents (not a tracker's Info), unfiltered, its Sharing groups on their first page; the
     /// Downloads flag goes when Downloads is shown.
     pub fn select_place(&self, place: LibraryPlace) {
-        // A channel shown from elsewhere (a notification, a link) in a closed group: the group opens to show it.
+        // A channel or direct message shown from elsewhere (a notification, a link): open Chats and its group to show it.
         let group = match (&place, lock(&self.last).as_ref()) {
             (LibraryPlace::Chat { channel_id, .. }, Some(i)) => i.channels.iter().find(|c| &c.id == channel_id).and_then(|c| c.group.clone()),
             _ => None,
         };
+        let open_chats = matches!(place, LibraryPlace::Chat { .. } | LibraryPlace::Direct { .. });
         self.with_state(|st| {
+            if open_chats {
+                st.chats_open = true;
+            }
             if let Some(g) = group {
                 st.closed_groups.remove(&g);
             }
@@ -712,6 +720,11 @@ impl Library {
     /// The window can be seen (open, and not minimised or covered): only then does the model ask to be refreshed.
     pub fn set_visible(&self, visible: bool) {
         self.with_state(|st| st.visible = visible);
+    }
+
+    /// Opens or closes the top-level Chats section in the sidebar (starts collapsed).
+    pub fn set_chats_open(&self, open: bool) {
+        self.with_state(|st| st.chats_open = open);
     }
 
     /// Opens or closes a channel in the sidebar (its topics under it).

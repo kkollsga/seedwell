@@ -2,7 +2,10 @@
 //! `stopped` announces are independent, so they run side by side and the common quit is fast.
 //! Loopback only: a NAT-PMP gateway, a silent DHT bootstrap node and mock trackers.
 use crate::common;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicUsize, Ordering},
+};
 use std::time::{Duration, Instant};
 
 use common::*;
@@ -84,17 +87,21 @@ async fn gateway() -> (std::net::SocketAddrV4, Arc<Mutex<GwState>>) {
     (addr, st)
 }
 
-/// A tracker that accepts connections and never answers.
-async fn tarpit() -> String {
+/// A tracker that accepts connections and never answers, counting accepted connections so the test can wait until
+/// `started` is actually in flight (not still queued behind the other loopback torrents in `HostGate`).
+async fn tarpit() -> (String, Arc<AtomicUsize>) {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let a = l.local_addr().unwrap();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let n = accepted.clone();
     tokio::spawn(async move {
         let mut held = Vec::new();
         while let Ok((s, _)) = l.accept().await {
+            n.fetch_add(1, Ordering::Relaxed);
             held.push(s);
         }
     });
-    format!("http://{a}/announce")
+    (format!("http://{a}/announce"), accepted)
 }
 
 struct Quit {
@@ -123,9 +130,13 @@ async fn quit(dead_tracker: bool, gw_at_quit: impl FnOnce(&mut GwState)) -> Quit
     for i in 0..3 {
         ts.push(standard_named(&format!("quit-{i}"), 200_000, Some(tracker.url()), false, 900 + i));
     }
-    if dead_tracker {
-        ts.push(standard_named("quit-dead", 200_000, Some(tarpit().await), false, 950));
-    }
+    let tarpit_hits = if dead_tracker {
+        let (url, hits) = tarpit().await;
+        ts.push(standard_named("quit-dead", 200_000, Some(url), false, 950));
+        Some(hits)
+    } else {
+        None
+    };
     for t in &ts {
         t.write_to(n.dir.path());
         n.h.add_torrent_file(t.bytes.clone(), AddOptions::default()).await.unwrap();
@@ -134,6 +145,11 @@ async fn quit(dead_tracker: bool, gw_at_quit: impl FnOnce(&mut GwState)) -> Quit
         wait_done(&n, &t.id, 30).await;
     }
     wait_for("started announces", 20, || async { (tracker.log().len() >= 3).then_some(()) }).await;
+    if let Some(hits) = &tarpit_hits {
+        // Wait until the dead tracker actually has `started` in flight: it shares host `127.0.0.1` with `tracker`,
+        // whose 3 torrents consume `HostGate`'s burst of 3, so under load `quit-dead` can still be queued after 2 s.
+        wait_for("dead tracker accepted started", 20, || async { (hits.load(Ordering::Relaxed) >= 1).then_some(()) }).await;
+    }
     wait_for("mapped", 20, || async { (gws.lock().unwrap().mapped >= 2).then_some(()) }).await;
     tokio::time::sleep(Duration::from_secs(2)).await;
     gw_at_quit(&mut gws.lock().unwrap());

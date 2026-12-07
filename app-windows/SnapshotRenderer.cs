@@ -335,7 +335,7 @@ sealed class SnapshotRenderer(App app, FlyoutWindow flyout, string dir, string t
                 page.QaType("");
             }
         }
-        if (pane.Model?.Sidebar.Directs?.Items.FirstOrDefault() is SidebarItem chatDirect)
+        if (pane.Model?.Sidebar.Chats.Directs.FirstOrDefault() is SidebarItem chatDirect)
         {
             await Place(chatDirect.Place, "library-direct");
         }

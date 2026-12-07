@@ -160,16 +160,16 @@ where
     let mut tail = rest[head + 14..head + 14 + pad_c + 2].to_vec();
     dec.apply(&mut tail);
     let ia_len = usize::from(u16::from_be_bytes([tail[pad_c], tail[pad_c + 1]]));
-    // The initial payload is the initiator's handshake, nothing else (it waits for our answer).
-    if ia_len > HANDSHAKE_LEN {
-        return Err(bad("initial payload is not a handshake"));
+    // The initial payload carries the 68-byte BT handshake and may also bundle subsequent initial
+    // messages (BEP 10 extended handshake, bitfield, HaveAll) in the same flight (libtorrent/qBittorrent).
+    const MAX_IA: usize = 16 * 1024;
+    if ia_len > MAX_IA {
+        return Err(bad("initial payload too large"));
     }
     let end = head + 14 + pad_c + 2 + ia_len;
     fill(&mut s, &mut rest, end).await?;
-    if rest.len() > end {
-        return Err(bad("data after the initial payload"));
-    }
     let mut ia = rest[end - ia_len..end].to_vec();
+    let after_ia = rest[end..].to_vec();
     dec.apply(&mut ia);
     // 5. Choose. Plain is cheaper; RC4 when it is all that is offered or the policy insists.
     let select = if provide & CRYPTO_PLAIN != 0 && policy == EncryptionPolicy::Prefer {
@@ -184,6 +184,8 @@ where
     reply[8..12].copy_from_slice(&select.to_be_bytes());
     enc.apply(&mut reply);
     s.write_all(&reply).await?;
+    // Any bytes pipelined right after IA belong to the chosen cipher stream (decrypted if RC4).
+    let s = PeerIo::prefixed(s, after_ia);
     // The rest of the initiator's handshake (if its initial payload held only part) follows in the
     // chosen cipher.
     let mut io = if select == CRYPTO_RC4 {
@@ -192,9 +194,10 @@ where
         s
     };
     let mut hs = [0u8; HANDSHAKE_LEN];
-    hs[..ia.len()].copy_from_slice(&ia);
-    if ia.len() < HANDSHAKE_LEN {
-        io.read_exact(&mut hs[ia.len()..]).await?;
+    let take_hs = ia.len().min(HANDSHAKE_LEN);
+    hs[..take_hs].copy_from_slice(&ia[..take_hs]);
+    if take_hs < HANDSHAKE_LEN {
+        io.read_exact(&mut hs[take_hs..]).await?;
     }
     let handshake = match Handshake::decode(&hs) {
         Ok(Some(h)) => h,
@@ -203,6 +206,8 @@ where
     if handshake.info_hash != skey {
         return Err(bad("handshake names another torrent"));
     }
+    let trailing_ia = if ia.len() > HANDSHAKE_LEN { ia[HANDSHAKE_LEN..].to_vec() } else { Vec::new() };
+    let io = PeerIo::prefixed(io, trailing_ia);
     Ok(Accepted { io, handshake })
 }
 
@@ -395,6 +400,43 @@ mod tests {
         assert!(!stalled.is_finished(), "A is still waiting for its peer");
         stalled.abort();
         drop(a);
+    }
+
+    /// Failure: an incoming encrypted peer (such as libtorrent/qBittorrent) bundles its BEP 10
+    /// extended handshake or bitfield after the 68-byte BT handshake inside MSE IA (`ia_len > 68`),
+    /// and `respond` rejects the connection instead of accepting and delivering the trailing bytes.
+    #[tokio::test]
+    async fn respond_accepts_initial_payload_larger_than_handshake_and_delivers_trailing_bytes() {
+        let ih = [0x42u8; 20];
+        let mut payload = handshake(ih, b'L').to_vec();
+        let extra = b"\x00\x00\x00\x05\x05\xff\x00\xff\xaa";
+        payload.extend_from_slice(extra);
+        for policy in [EncryptionPolicy::Prefer, EncryptionPolicy::Require] {
+            let (c, mut s) = pair().await;
+            let p = payload.clone();
+            let init = tokio::spawn(async move { initiate(c, &ih, &p, policy).await });
+            let mut first = [0u8; 20];
+            s.read_exact(&mut first).await.unwrap();
+            let cpu = tokio::sync::Semaphore::new(1);
+            let mut acc = respond(s, &first, policy, &cpu, |req2| async move {
+                (req2 == mse::hash(&[b"req2", &ih])).then_some(ih)
+            })
+            .await
+            .expect("respond must accept IA > 68 bytes");
+            assert_eq!(acc.handshake.info_hash, ih);
+            let mut init_io = init.await.unwrap().expect("initiate ok");
+            // Trailing IA bytes arrive first via try_read_buf, followed by normal stream bytes.
+            init_io.write_all(b"post-ia").await.unwrap();
+            let mut got = bytes::BytesMut::with_capacity(64);
+            while got.len() < extra.len() + 7 {
+                let mut tmp = [0u8; 32];
+                let n = acc.io.read(&mut tmp).await.unwrap();
+                assert!(n > 0);
+                got.extend_from_slice(&tmp[..n]);
+            }
+            assert_eq!(&got[..extra.len()], extra);
+            assert_eq!(&got[extra.len()..], b"post-ia");
+        }
     }
 
     #[tokio::test]

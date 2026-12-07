@@ -25,11 +25,15 @@ sealed class ChooserDialog
 
     internal string TorrentId => id;
 
+    /// <summary>Its popup has opened and laid out (QA).</summary>
+    internal bool QaShown { get; private set; }
+
     ChooserDialog(App app, string id, XamlRoot root)
     {
         this.app = app;
         this.id = id;
         dialog = new ContentDialog { XamlRoot = root, Content = body };
+        dialog.Opened += (_, _) => QaShown = true;
         // The page is 640 wide (the Mac's); the dialog's own limit is narrower.
         dialog.Resources["ContentDialogMaxWidth"] = 720.0;
         dialog.Resources["ContentDialogMaxHeight"] = 900.0;

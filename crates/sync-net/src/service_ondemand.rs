@@ -73,6 +73,11 @@ struct FetchState {
     /// Every file asked for and not here has all its bytes here already, waiting for the pull round that places and
     /// records it (none from the devices that have it is to come any more).
     recording: bool,
+    /// Sum of [`seedwell_sync::lazy::Streams::finished_gen`] over finished asked files, distinguishing one slow
+    /// recording pass from repeated failed retries of the same bytes.
+    recording_sig: u64,
+    /// True when at least one asked file was already placed on disk between the index snapshot and the live check.
+    placed: bool,
     /// The fetch's own bytes here: of its files here, and in the temp files of those not here yet (what their jobs
     /// hold). The one measure of it getting further ([`crate::shared::FetchWatch::high`]).
     bytes_here: u64,
@@ -511,21 +516,44 @@ impl SyncHandle {
                 let (e, gap) = w.look(path, now, cap);
                 if st.bytes_here > e.high {
                     (e.high, e.since, e.quiet, e.restarted) = (st.bytes_here, now, now, "it got further");
-                } else if e.held || st.recording {
-                    // All of it here to record (or its request on its way, before): this device's own wait, which does
-                    // not count toward the stall (the cap does not stop).
-                    e.quiet = (e.quiet + gap).min(now);
+                    e.recording_ended = false;
+                    e.recording_sig = st.recording.then_some(st.recording_sig);
+                    e.held = st.recording;
+                } else {
+                    let same_recording = st.recording
+                        && !e.recording_ended
+                        && (st.placed
+                            || match e.recording_sig {
+                                None => true,
+                                Some(sig) => sig == st.recording_sig,
+                            });
+                    if e.held || same_recording {
+                        // All of it here to record (the first pass since `high` rose), or its request on its way
+                        // before: this device's own wait, which does not count toward the stall (the cap does not stop).
+                        e.quiet = (e.quiet + gap).min(now);
+                    }
+                    if same_recording {
+                        if !st.placed {
+                            e.recording_sig = Some(st.recording_sig);
+                        }
+                    } else if e.recording_sig.is_some() {
+                        // The first recording pass at this `high` ended without placing (or was replaced by a new
+                        // retry of the same bytes): stop excusing further retries until `high` rises again.
+                        e.recording_ended = true;
+                        e.recording_sig = None;
+                    }
+                    e.held = same_recording;
                 }
-                e.held = st.recording;
                 (now.duration_since(e.quiet) >= stall, now.duration_since(e.since) >= cap, *e)
             };
             let settling = now < *lock(&self.inner.ctx.settling);
             // All of it is here and waits for the round that records it (a round late under load, a slow flush): coming,
-            // whoever is connected now, up to the cap.
+            // whoever is connected now, up to the cap — except that repeated failed retries of the same bytes still give
+            // up at the stall.
             let why = if capped {
                 Some("it got no further for too long")
             } else if st.recording {
-                None
+                (stalled && watched.recording_ended).then_some("the devices that have it sent none of it for a while")
             } else if asked.is_empty() && !settling && !self.inner.ctx.reaching_any(&st.holders) {
                 Some("no device that has it is connected")
             } else if stalled {
@@ -717,6 +745,9 @@ impl SyncHandle {
                     .iter()
                     .map(|p| {
                         let d = jobs.finished(p);
+                        if d {
+                            st.recording_sig = st.recording_sig.wrapping_add(jobs.finished_gen(p));
+                        }
                         (d, !d && !jobs.job_taken(p))
                     })
                     .unzip()
@@ -742,6 +773,7 @@ impl SyncHandle {
                 } else if placed[i] {
                     // Here now (the next read finds it so): nothing of it is to come from anyone.
                     finished += 1;
+                    st.placed = true;
                     st.places.add(7, p);
                 } else if let Some(k) = lane {
                     // (Its bytes are asked now, also if a later job of it waits its turn too.)

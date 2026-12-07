@@ -93,6 +93,7 @@ pub fn engine_config(cfg: &Config, base: &EngineConfig) -> EngineConfig {
 
     let n = &cfg.network;
     e.listen_port = n.listen_port;
+    e.ipv6 = n.ipv6;
     e.dht_enabled = n.dht;
     e.pex_enabled = n.pex;
     e.utp = n.utp;
@@ -194,7 +195,7 @@ mod tests {
         assert!(e.detect.is_some_and(|d| d.skip_junk && d.confidence_threshold > 0.79));
         assert_eq!(e.watch.len(), 1);
         assert!(e.portmap.enabled && e.portmap.upnp && e.portmap.natpmp);
-        assert_eq!(e.fd_cache, 256);
+        assert_eq!(e.fd_cache, 512);
     }
 
     #[test]

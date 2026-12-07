@@ -62,6 +62,9 @@ pub(crate) enum TorrentMsg {
     /// The network is back after an outage or a wake (SPEC 7C.4c): a torrent with nobody
     /// connected forgets its dial backoff and dials again.
     NetRestored,
+    /// Global connection cap was reached by an incoming peer on another torrent: drop one idle
+    /// uninterested peer if possible to stay within `max_connections`.
+    EvictIdle,
 }
 
 /// An accepted socket whose handshake was read; boxed so idle inboxes stay small.
@@ -203,6 +206,8 @@ pub(crate) struct LiveStats {
     pub interested: AtomicU32,
     pub uploading: AtomicU32,
     pub done_bytes: AtomicU64,
+    /// Exact wire bytes still to receive for wanted pieces (includes boundary pieces, minus partial blocks).
+    pub wanted_remaining: AtomicU64,
     pub wanted_done: AtomicBool,
     pub verifying: AtomicBool,
     /// Needs to verify its files and waits for one of the verification slots (`Shared::verify_slot`).
@@ -222,6 +227,7 @@ impl LiveStats {
             interested: AtomicU32::new(0),
             uploading: AtomicU32::new(0),
             done_bytes: AtomicU64::new(0),
+            wanted_remaining: AtomicU64::new(0),
             wanted_done: AtomicBool::new(false),
             verifying: AtomicBool::new(false),
             verify_wait: AtomicBool::new(false),
@@ -867,6 +873,9 @@ impl Torrent {
                     self.pool.clear_backoff();
                 }
                 self.connect_more(Instant::now());
+            }
+            TorrentMsg::EvictIdle => {
+                let _ = self.evict_for_newcomer();
             }
             TorrentMsg::AddPeers(v) => {
                 self.offer_peers(v);

@@ -941,7 +941,16 @@ impl Session {
         if !self.dht_inflight.insert(id) {
             return false;
         }
-        let port = self.sh.port();
+        // Advertise the router-mapped external UDP port when available (falls back to the local listen port).
+        let port = self
+            .sh
+            .portmap_status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|s| s.external_udp_port)
+            .filter(|&p| p != 0)
+            .unwrap_or_else(|| self.sh.port());
         let tx = self.sh.session.clone();
         let diag = self.sh.diag.clone();
         if announce {

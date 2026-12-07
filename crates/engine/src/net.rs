@@ -24,6 +24,29 @@ pub(crate) enum PeerIo {
     Utp(UtpStream),
     /// Either of them with the RC4 stream cipher of an encrypted connection (MSE) on top.
     Rc4(Box<Rc4Io>),
+    /// Already-read bytes (for example trailing MSE initial payload after the 68-byte handshake)
+    /// drained before reading from `inner`.
+    Prefixed(Box<PrefixedIo>),
+}
+
+pub(crate) struct PrefixedIo {
+    inner: PeerIo,
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+impl PrefixedIo {
+    fn remaining(&self) -> &[u8] {
+        &self.buf[self.pos..]
+    }
+
+    fn take(&mut self, n: usize) {
+        self.pos += n;
+        if self.pos >= self.buf.len() {
+            self.buf = Vec::new();
+            self.pos = 0;
+        }
+    }
 }
 
 /// A transport whose bytes go through RC4 in both directions.
@@ -94,10 +117,19 @@ pub(crate) enum Dial {
 }
 
 impl PeerIo {
+    pub(crate) fn prefixed(inner: PeerIo, buf: Vec<u8>) -> PeerIo {
+        if buf.is_empty() {
+            inner
+        } else {
+            PeerIo::Prefixed(Box::new(PrefixedIo { inner, buf, pos: 0 }))
+        }
+    }
+
     pub(crate) fn is_utp(&self) -> bool {
         match self {
             PeerIo::Utp(_) => true,
             PeerIo::Rc4(r) => r.inner.is_utp(),
+            PeerIo::Prefixed(p) => p.inner.is_utp(),
             PeerIo::Tcp(_) => false,
         }
     }
@@ -105,7 +137,11 @@ impl PeerIo {
     /// The connection is encrypted with RC4.
     #[cfg(test)]
     pub(crate) fn is_encrypted(&self) -> bool {
-        matches!(self, PeerIo::Rc4(_))
+        match self {
+            PeerIo::Rc4(_) => true,
+            PeerIo::Prefixed(p) => p.inner.is_encrypted(),
+            _ => false,
+        }
     }
 
     pub(crate) fn set_nodelay(&self) {
@@ -114,13 +150,18 @@ impl PeerIo {
                 let _ = s.set_nodelay(true);
             }
             PeerIo::Rc4(r) => r.inner.set_nodelay(),
+            PeerIo::Prefixed(p) => p.inner.set_nodelay(),
             PeerIo::Utp(_) => {}
         }
     }
 
     /// Encrypted bytes are waiting for the socket (the write buffer above may be empty).
     pub(crate) fn has_pending_write(&self) -> bool {
-        matches!(self, PeerIo::Rc4(r) if r.sent < r.out.len())
+        match self {
+            PeerIo::Rc4(r) => r.sent < r.out.len(),
+            PeerIo::Prefixed(p) => p.inner.has_pending_write(),
+            _ => false,
+        }
     }
 
     /// Poll for read readiness (data, EOF or an error is pending). Stateless: the future of a peer
@@ -130,6 +171,8 @@ impl PeerIo {
             PeerIo::Tcp(s) => s.poll_read_ready(cx),
             PeerIo::Utp(s) => s.poll_read_ready(cx),
             PeerIo::Rc4(r) => r.inner.poll_read_ready(cx),
+            PeerIo::Prefixed(p) if !p.remaining().is_empty() => Poll::Ready(Ok(())),
+            PeerIo::Prefixed(p) => p.inner.poll_read_ready(cx),
         }
     }
 
@@ -141,6 +184,7 @@ impl PeerIo {
             // Held-back bytes need the socket; with nothing held back a write can be taken.
             PeerIo::Rc4(r) if r.sent < r.out.len() => r.inner.poll_write_ready(cx),
             PeerIo::Rc4(_) => Poll::Ready(Ok(())),
+            PeerIo::Prefixed(p) => p.inner.poll_write_ready(cx),
         }
     }
 
@@ -172,6 +216,60 @@ impl PeerIo {
                 r.dec.apply(&mut buf[start..start + n]);
                 Ok(n)
             }
+            PeerIo::Prefixed(p) => {
+                if !p.remaining().is_empty() {
+                    let room = (buf.capacity() - buf.len()).max(1);
+                    let n = p.remaining().len().min(room);
+                    buf.extend_from_slice(&p.remaining()[..n]);
+                    p.take(n);
+                    return Ok(n);
+                }
+                p.inner.try_read_buf(buf)
+            }
+        }
+    }
+
+    /// Read at most `max` bytes into `buf` without waiting (for rate-limited reads so a single
+    /// syscall never pulls more than the limiter granted).
+    pub(crate) fn try_read_limited(&mut self, buf: &mut BytesMut, max: usize) -> io::Result<usize> {
+        use bytes::BufMut;
+        let max = max.max(1);
+        match self {
+            PeerIo::Tcp(s) => {
+                let mut lim = buf.limit(max);
+                s.try_read_buf(&mut lim)
+            }
+            PeerIo::Utp(s) => {
+                let start = buf.len();
+                let room = (buf.capacity() - start).min(max).clamp(1, 64 * 1024);
+                buf.resize(start + room, 0);
+                match s.try_read(&mut buf[start..]) {
+                    Ok(n) => {
+                        buf.truncate(start + n);
+                        Ok(n)
+                    }
+                    Err(e) => {
+                        buf.truncate(start);
+                        Err(e)
+                    }
+                }
+            }
+            PeerIo::Rc4(r) => {
+                let start = buf.len();
+                let n = r.inner.try_read_limited(buf, max)?;
+                r.dec.apply(&mut buf[start..start + n]);
+                Ok(n)
+            }
+            PeerIo::Prefixed(p) => {
+                if !p.remaining().is_empty() {
+                    let room = (buf.capacity() - buf.len()).min(max).max(1);
+                    let n = p.remaining().len().min(room);
+                    buf.extend_from_slice(&p.remaining()[..n]);
+                    p.take(n);
+                    return Ok(n);
+                }
+                p.inner.try_read_limited(buf, max)
+            }
         }
     }
 
@@ -195,6 +293,7 @@ impl PeerIo {
                 r.flush_out()?;
                 Ok(n)
             }
+            PeerIo::Prefixed(p) => p.inner.try_write(data),
         }
     }
 }
@@ -211,6 +310,15 @@ impl AsyncRead for PeerIo {
                     r.dec.apply(&mut buf.filled_mut()[before..]);
                 }
                 res
+            }
+            PeerIo::Prefixed(p) => {
+                if !p.remaining().is_empty() {
+                    let n = p.remaining().len().min(buf.remaining());
+                    buf.put_slice(&p.remaining()[..n]);
+                    p.take(n);
+                    return Poll::Ready(Ok(()));
+                }
+                Pin::new(&mut p.inner).poll_read(cx, buf)
             }
         }
     }
@@ -234,6 +342,7 @@ impl AsyncWrite for PeerIo {
                 let _ = r.flush_out();
                 Poll::Ready(Ok(n))
             }
+            PeerIo::Prefixed(p) => Pin::new(&mut p.inner).poll_write(cx, data),
         }
     }
 
@@ -242,6 +351,7 @@ impl AsyncWrite for PeerIo {
             PeerIo::Tcp(s) => Pin::new(s).poll_flush(cx),
             PeerIo::Utp(s) => Pin::new(s).poll_flush(cx),
             PeerIo::Rc4(r) => r.poll_flush_out(cx),
+            PeerIo::Prefixed(p) => Pin::new(&mut p.inner).poll_flush(cx),
         }
     }
 
@@ -250,6 +360,7 @@ impl AsyncWrite for PeerIo {
             PeerIo::Tcp(s) => Pin::new(s).poll_shutdown(cx),
             PeerIo::Utp(s) => Pin::new(s).poll_shutdown(cx),
             PeerIo::Rc4(r) => Pin::new(&mut r.inner).poll_shutdown(cx),
+            PeerIo::Prefixed(p) => Pin::new(&mut p.inner).poll_shutdown(cx),
         }
     }
 }

@@ -461,12 +461,12 @@ fn chats_name_the_channel_the_topic_and_the_person() {
     st.direct_names.insert("new".into(), "Kari's iPhone".into());
     let m = model(&i, &st);
     assert_eq!((m.title.as_str(), m.summary.as_str()), ("Kari's iPhone", "Not connected"));
-    // The conversation just started is listed first in the sidebar.
-    let directs = m.sidebar.directs.unwrap();
-    assert_eq!(directs.title, "Direct Messages");
-    assert_eq!(directs.items.iter().map(|x| x.title.as_str()).collect::<Vec<_>>(), ["Kari's iPhone", "Kari (Studio iMac)"]);
-    assert_eq!((directs.items[1].online, directs.items[1].unread, directs.items[1].help.as_str()), (Some(true), 2, "Private conversation with Kari (Studio iMac)"));
-    assert_eq!(directs.items[1].icon, SidebarIcon::Person);
+    // The conversation just started is listed first in the sidebar (inside Chats).
+    assert_eq!(m.sidebar.chats.directs_title, "Direct Messages");
+    let directs = &m.sidebar.chats.directs;
+    assert_eq!(directs.iter().map(|x| x.title.as_str()).collect::<Vec<_>>(), ["Kari's iPhone", "Kari (Studio iMac)"]);
+    assert_eq!((directs[1].online, directs[1].unread, directs[1].help.as_str()), (Some(true), 2, "Private conversation with Kari (Studio iMac)"));
+    assert_eq!(directs[1].icon, SidebarIcon::Person);
 }
 
 #[cfg(target_os = "macos")]
@@ -511,10 +511,19 @@ fn the_sidebar_places_count_and_explain_themselves() {
     st.downloads_flag = true;
     let m = model(&inputs(s), &st);
     let p = &m.sidebar.places;
-    assert_eq!(p.iter().map(|x| (x.title.as_str(), x.badge)).collect::<Vec<_>>(), [("Downloads", 2), ("Sharing", 212), ("Folder Sync", 0)]);
-    assert_eq!(p.iter().map(|x| x.help.as_str()).collect::<Vec<_>>(), ["Torrents that are downloading or waiting", "Torrents you are seeding", "Folders kept the same on your devices"]);
+    assert_eq!(p.iter().map(|x| (x.title.as_str(), x.badge)).collect::<Vec<_>>(), [("Downloads", 2), ("Sharing", 212)]);
+    assert_eq!(p.iter().map(|x| x.help.as_str()).collect::<Vec<_>>(), ["Torrents that are downloading or waiting", "Torrents you are seeding"]);
     assert_eq!(p[0].flag.as_ref().map(|f| (f.help.as_str(), f.accessibility.as_str())), Some(("A new download started", "New download")));
-    assert_eq!(p.iter().map(|x| x.place.clone()).collect::<Vec<_>>(), [LibraryPlace::Downloads, LibraryPlace::Sharing, LibraryPlace::FolderSync]);
+    assert_eq!(p.iter().map(|x| x.place.clone()).collect::<Vec<_>>(), [LibraryPlace::Downloads, LibraryPlace::Sharing]);
+    // Folder Sync sits separately below torrents with a quiet plain count instead of a system badge.
+    let fs0 = &m.sidebar.folder_sync;
+    assert_eq!((fs0.place.clone(), fs0.title.as_str(), fs0.badge, fs0.count), (LibraryPlace::FolderSync, "Folder Sync", 0, None));
+    assert_eq!(fs0.help, "Folders kept the same on your devices");
+    let (core, _d) = mock();
+    let expected = core.sync_snapshot().folders.len() as u32;
+    assert!(expected > 0);
+    let fs = library(&core).model(NOW_MS).sidebar.folder_sync;
+    assert_eq!((fs.badge, fs.count), (0, Some(expected)));
 }
 
 #[test]
@@ -546,8 +555,57 @@ fn the_sidebar_lists_channels_with_their_unread_messages() {
     assert!(chats.channels[2].new_topic.is_none(), "read only: no new topics");
     assert_eq!(chats.add.as_ref().map(|a| a.title.as_str()), Some("New Channel…"));
     assert_eq!(chats.add.as_ref().unwrap().help, "Make a channel with your devices, the people you share with and their agents, or join one with a link");
-    assert!(model(&i, &st).sidebar.directs.is_none(), "no Direct Messages without any");
+    assert!(chats.directs.is_empty(), "no Direct Messages without any");
     assert!(chats.channels.iter().all(|c| c.item.tag.is_none() && c.topics.iter().all(|t| t.tag.is_none())), "the user's channels: no tag");
+}
+
+/// Failure: Chats starts expanded and dominates the torrent sidebar, or when collapsed drops unread counts from
+/// grouped channels / direct messages, counts muted channels, or fails to open when selecting a chat place.
+#[test]
+fn chats_starts_collapsed_with_combined_unread_count_and_opens_when_selected() {
+    let mut i = inputs(snap());
+    i.groups = vec![grp("Agents", ChatGroupIcon::Sparkles)];
+    i.channels = vec![
+        in_group(channel("Bridge", 2, 2, 3, false), "Agents"),
+        channel("Team", 3, 2, 5, false),
+        channel("Quiet", 2, 1, 9, true),
+    ];
+    i.topics = vec![vec![topic("Mac", "Bridge", 1)], vec![topic("Dinner", "Team", 2)], vec![]];
+    i.directs = vec![SyncDirect { device_id: "d1".into(), name: "Studio iMac".into(), user: "Kari".into(), online: true, unread: 4, last_message_s: None }];
+
+    // Default state: Chats is collapsed, showing total unread across unmuted channels (3 + 5) and DMs (4) = 12.
+    let mut st = state(LibraryPlace::Downloads);
+    let closed = model(&i, &st).sidebar;
+    assert!(!closed.chats.open, "Chats starts collapsed by default");
+    assert_eq!(closed.chats.unread, 12, "Bridge (3) + Team (5) + DM (4); muted Quiet (9) excluded");
+    assert!(!closed.chats.holds_selection);
+    assert_eq!(closed.chats.help, "Chats: 3 channels, 1 direct message");
+
+    // Collapsed while viewing a chat or DM: holds_selection is set so the icon shows the accent mark.
+    st.place = LibraryPlace::Direct { device_id: "d1".into() };
+    assert!(model(&i, &st).sidebar.chats.holds_selection);
+    st.place = LibraryPlace::Chat { channel_id: "Bridge".into(), topic_id: Some("Mac".into()) };
+    assert!(model(&i, &st).sidebar.chats.holds_selection);
+
+    // Expanded: combined unread drops to 0 (each row shows its own), holds_selection clears, signature changes.
+    st.chats_open = true;
+    let opened = model(&i, &st).sidebar;
+    assert!(opened.chats.open);
+    assert_eq!(opened.chats.unread, 0);
+    assert!(!opened.chats.holds_selection);
+    assert_ne!(opened.signature, closed.signature);
+
+    // Through Library: starts collapsed, set_chats_open toggles it, selecting a chat/DM auto-opens it.
+    let (core, _d) = mock();
+    let lib = library(&core);
+    assert!(!lib.model(NOW_MS).sidebar.chats.open);
+    lib.set_chats_open(true);
+    assert!(lib.model(NOW_MS).sidebar.chats.open);
+    lib.set_chats_open(false);
+    assert!(!lib.model(NOW_MS).sidebar.chats.open);
+    let c = core.chat_channels().into_iter().next().expect("mock channel");
+    lib.select_place(LibraryPlace::Chat { channel_id: c.id, topic_id: None });
+    assert!(lib.model(NOW_MS).sidebar.chats.open, "selecting a chat opens Chats so the row is visible");
 }
 
 #[test]

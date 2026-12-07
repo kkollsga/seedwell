@@ -457,36 +457,49 @@ sealed class LibraryPane
     {
         sidebarKey = SidebarKey(m.Sidebar);
         sidebar.Children.Clear();
+        // Torrents first: Downloads, Sharing, then Trackers right below them.
         foreach (var item in m.Sidebar.Places)
         {
             sidebar.Children.Add(Item(item, m.Place, 0));
         }
-        var chats = m.Sidebar.Chats;
-        sidebar.Children.Add(Section(chats.Title));
-        // The user's groups first, each with its channels under it while open; then the channels in none.
-        foreach (var g in chats.Groups)
+        if (m.Sidebar.Trackers is SidebarSection trackers)
         {
-            sidebar.Children.Add(GroupRow(g));
-            if (g.Open)
-            {
-                foreach (var c in g.Channels) DrawChannel(c, m.Place, 1);
-            }
-        }
-        foreach (var c in chats.Channels) DrawChannel(c, m.Place, 0);
-        if (chats.Add is SidebarAdd newChannel)
-        {
-            sidebar.Children.Add(AddLine(newChannel, 0, () => NewChannelDialog.Show(app, null)));
-        }
-        foreach (var s in new[] { m.Sidebar.Directs, m.Sidebar.Trackers })
-        {
-            if (s is null)
-            {
-                continue;
-            }
-            sidebar.Children.Add(Section(s.Title));
-            foreach (var item in s.Items)
+            sidebar.Children.Add(Section(trackers.Title));
+            foreach (var item in trackers.Items)
             {
                 sidebar.Children.Add(Item(item, m.Place, 0));
+            }
+        }
+        // Secondary area below torrents: subtle divider, quiet Folder Sync, and collapsible Chats (channels + DMs).
+        sidebar.Children.Add(new Microsoft.UI.Xaml.Shapes.Rectangle
+        {
+            Height = 1,
+            Fill = Theme.Res("DividerStrokeColorDefaultBrush"),
+            Margin = new Thickness(10, 12, 10, 8),
+        });
+        sidebar.Children.Add(Item(m.Sidebar.FolderSync, m.Place, 0, quiet: true));
+        var chats = m.Sidebar.Chats;
+        sidebar.Children.Add(ChatsRow(chats));
+        if (chats.Open)
+        {
+            // The user's groups first (indent 1, their channels indent 2), then ungrouped channels (indent 1),
+            // direct messages (indent 1), and + New Channel… at the parent level under Chats.
+            foreach (var g in chats.Groups)
+            {
+                sidebar.Children.Add(GroupRow(g, 1));
+                if (g.Open)
+                {
+                    foreach (var c in g.Channels) DrawChannel(c, m.Place, 2);
+                }
+            }
+            foreach (var c in chats.Channels) DrawChannel(c, m.Place, 1);
+            foreach (var d in chats.Directs)
+            {
+                sidebar.Children.Add(Item(d, m.Place, 1));
+            }
+            if (chats.Add is SidebarAdd newChannel)
+            {
+                sidebar.Children.Add(AddLine(newChannel, 1, () => NewChannelDialog.Show(app, null)));
             }
         }
     }
@@ -511,16 +524,58 @@ sealed class LibraryPane
     }
 
     /// <summary>
+    /// The collapsible Chats row in the secondary sidebar area: chevron, channel glyph, title, and combined unread
+    /// badge while closed. Quiet when Unread == 0 and !HoldsSelection; accent icon when closed while holding the
+    /// selected chat or direct message; tap toggles <c>Library.SetChatsOpen</c>.
+    /// </summary>
+    UIElement ChatsRow(SidebarChats chats)
+    {
+        var open = chats.Open;
+        var quiet = chats.Unread == 0 && !chats.HoldsSelection;
+        void Toggle() { library.SetChatsOpen(!open); Refresh(); }
+        var g = new Grid { ColumnSpacing = 10, Padding = new Thickness(0, 6, 10, 6), CornerRadius = new CornerRadius(4), Background = new SolidColorBrush(Colors.Transparent) };
+        g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        g.ColumnDefinitions.Add(new ColumnDefinition());
+        g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        var head = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 2 };
+        var b = new Button { Content = new FontIcon { Glyph = open ? "" : "", FontSize = 9 }, Width = 18, Height = 20, Padding = new Thickness(0), Background = new SolidColorBrush(Colors.Transparent), BorderThickness = new Thickness(0) };
+        b.Click += (_, _) => Toggle();
+        b.Tapped += (_, e) => e.Handled = true;
+        head.Children.Add(b);
+        var icon = new FontIcon { Glyph = Glyph(SidebarIcon.Channel), FontSize = 16 };
+        if (chats.HoldsSelection) icon.Foreground = (Brush)Application.Current.Resources["AccentTextFillColorPrimaryBrush"];
+        else if (quiet) { icon.Foreground = (Brush)Application.Current.Resources["TextFillColorSecondaryBrush"]; icon.Opacity = 0.8; }
+        head.Children.Add(icon);
+        g.Children.Add(head);
+        var name = new TextBlock { Text = chats.Title, TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center };
+        if (chats.Unread > 0) name.FontWeight = FontWeights.SemiBold;
+        else if (quiet) name.Foreground = (Brush)Application.Current.Resources["TextFillColorSecondaryBrush"];
+        Grid.SetColumn(name, 1);
+        g.Children.Add(name);
+        if (chats.Unread > 0)
+        {
+            var badge = new InfoBadge { Value = (int)chats.Unread, VerticalAlignment = VerticalAlignment.Center };
+            Grid.SetColumn(badge, 2);
+            g.Children.Add(badge);
+        }
+        ToolTipService.SetToolTip(g, chats.Help.Length > 0 ? chats.Help : null);
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(g, chats.Title);
+        g.Tag = new ChatsTag(chats.Title, open, chats.HoldsSelection, chats.Unread);
+        g.Tapped += (_, _) => Toggle();
+        return g;
+    }
+
+    /// <summary>
     /// A group of channels (SPEC 7G.7 Groups): its disclosure, its icon where a channel's is, its name, its unread count;
     /// not a place, so a click opens or closes it. Closed while it holds the channel shown, its icon is in the accent colour
     /// (the sidebar's selection mark). Its own menu on a right-click.
     /// </summary>
-    UIElement GroupRow(SidebarChatGroup group)
+    UIElement GroupRow(SidebarChatGroup group, int indent)
     {
         var id = group.Id;
         var open = group.Open;
         void Toggle() { library.SetGroupOpen(id, !open); Refresh(); }
-        var g = new Grid { ColumnSpacing = 10, Padding = new Thickness(0, 6, 10, 6), CornerRadius = new CornerRadius(4), Background = new SolidColorBrush(Colors.Transparent) };
+        var g = new Grid { ColumnSpacing = 10, Padding = new Thickness(indent * 18, 6, 10, 6), CornerRadius = new CornerRadius(4), Background = new SolidColorBrush(Colors.Transparent) };
         g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         g.ColumnDefinitions.Add(new ColumnDefinition());
         g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -601,25 +656,29 @@ sealed class LibraryPane
     /// </summary>
     internal string QaSidebarRows() => string.Join(" | ", sidebar.Children.Select(c => c switch
     {
+        Grid { Tag: ChatsTag ct } => $"[chats {ct.Title} {(ct.Open ? "open" : "closed")}{(ct.Holds ? " holds" : "")}{(ct.Unread > 0 ? $" unread {ct.Unread}" : "")}]",
         Grid { Tag: GroupTag t } => $"[group {t.Title} {(t.Open ? "open" : "closed")}{(t.Holds ? " holds" : "")} {t.Icon}]",
         Grid { Tag: int indent } g => $"{new string('.', indent)}{Microsoft.UI.Xaml.Automation.AutomationProperties.GetName(g)}",
         TextBlock t => $"#{t.Text}",
         StackPanel line => $"+{line.Children.OfType<TextBlock>().FirstOrDefault()?.Text}",
+        Microsoft.UI.Xaml.Shapes.Rectangle => "---",
         _ => c.GetType().Name,
     }));
 
+    sealed record ChatsTag(string Title, bool Open, bool Holds, uint Unread);
     sealed record GroupTag(string Title, bool Open, bool Holds, ChatGroupIcon Icon);
 
     static string SidebarKey(SidebarModel s)
     {
         static string Item(SidebarItem i) => $"{i.Title}/{i.Icon}/{i.Unread}/{i.Badge}/{i.Count}/{i.Online}/{i.Flag?.Help}/{i.Tag?.Text}/{i.Help}";
         var items = s.Places
+            .Concat(s.Trackers?.Items ?? [])
+            .Append(s.FolderSync)
             .Concat(s.Chats.Groups.SelectMany(g => g.Channels).Concat(s.Chats.Channels).SelectMany(c => c.Topics.Prepend(c.Item)))
-            .Concat(s.Directs?.Items ?? [])
-            .Concat(s.Trackers?.Items ?? []);
+            .Concat(s.Chats.Directs);
         // A group's row: what it shows, open or not, holding the selection (its channels are among the items above).
         var groups = s.Chats.Groups.Select(g => $"{g.Id}/{g.Title}/{g.Icon}/{g.Unread}/{g.Open}/{g.HoldsSelection}/{g.Help}/{string.Join(",", g.Channels.Select(c => ChannelId(c.Item.Place)))}");
-        return $"{s.Signature}#{string.Join(";", groups)}#{string.Join(";", items.Select(Item))}#{s.Chats.Add?.Title}";
+        return $"{s.Signature}#{s.Chats.Open}/{s.Chats.Unread}/{s.Chats.HoldsSelection}/{s.Chats.Help}#{string.Join(";", groups)}#{string.Join(";", items.Select(Item))}#{s.Chats.Add?.Title}";
     }
 
     static string ChannelId(LibraryPlace p) => p is LibraryPlace.Chat c ? c.ChannelId : "";
@@ -648,7 +707,7 @@ sealed class LibraryPane
     };
 
     /// <summary>A sidebar line: icon, title, its counts at the right; selected when it is the window's place.</summary>
-    UIElement Item(SidebarItem item, LibraryPlace selected, int indent, string? disclosure = null, Action? disclose = null)
+    UIElement Item(SidebarItem item, LibraryPlace selected, int indent, string? disclosure = null, Action? disclose = null, bool quiet = false)
     {
         bool on = Equals(item.Place, selected);
         var g = new Grid { ColumnSpacing = 10, Padding = new Thickness(indent * 18 + (disclosure is null ? 10 : 0), 6, 10, 6), CornerRadius = new CornerRadius(4), Tag = indent };
@@ -667,9 +726,18 @@ sealed class LibraryPane
         }
         g.Background = on ? (Brush)Application.Current.Resources["SubtleFillColorSecondaryBrush"] : new SolidColorBrush(Colors.Transparent);
         var icon = new FontIcon { Glyph = Glyph(item.Icon), FontSize = 16 };
+        if (quiet && !on)
+        {
+            icon.Foreground = (Brush)Application.Current.Resources["TextFillColorSecondaryBrush"];
+            icon.Opacity = 0.8;
+        }
         head.Children.Add(icon);
         g.Children.Add(head);
         var name = new TextBlock { Text = item.Title, TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center };
+        if (quiet && !on && item.Unread == 0)
+        {
+            name.Foreground = (Brush)Application.Current.Resources["TextFillColorSecondaryBrush"];
+        }
         // A favorite being renamed: its label is the field (the core's one edit).
         if (item.Place is LibraryPlace.Tracker renamed && app.Favorites.View.Target is FavoriteTarget.SidebarName sn && sn.TrackerId == renamed.TrackerId)
         {
@@ -761,10 +829,9 @@ sealed class LibraryPane
 
     UIElement AddLine(SidebarAdd add, int indent, Action run)
     {
-        // Under a channel (New Topic…), a + where its topics' icons are. At the top (New Channel…), the section's own line:
-        // its + in the column of the disclosure chevrons, as on the Mac; lined up with the icons it read as nested under a
-        // group (the user's report, 2026-11-08).
-        var line = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, Opacity = 0.7, Padding = new Thickness(indent == 0 ? 2 : 10 + indent * 18, 6, 10, 6) };
+        // Under a channel (New Topic…), a + where its topics' icons are. Directly under Chats (New Channel…, indent 1),
+        // aligned with the disclosure chevrons of Chats' children so it never reads as nested under a group.
+        var line = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, Opacity = 0.7, Padding = new Thickness(indent <= 1 ? indent * 18 + 2 : 10 + indent * 18, 6, 10, 6) };
         line.Children.Add(new FontIcon { Glyph = "", FontSize = 14 });
         line.Children.Add(new TextBlock { Text = add.Title });
         ToolTipService.SetToolTip(line, add.Help);

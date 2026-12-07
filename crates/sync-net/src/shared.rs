@@ -901,6 +901,12 @@ pub struct FetchWatch {
     /// The last look found the fetch held up by this device itself: its request on its way to the folder's core, or
     /// all of it here and waiting to be recorded. The time until the next look does not count toward the stall.
     pub held: bool,
+    /// Signature of the recording pass currently being excused (`Some(sig)` once `st.recording` is seen after `high`
+    /// rose), so a retry that finishes the same bytes again gets a new signature and does not pause the stall clock.
+    pub recording_sig: Option<u64>,
+    /// True once the first recording pass at the current `high` ended without placing (either `st.recording` went
+    /// false or `recording_sig` changed): further retries of the same bytes do not pause `quiet` or suppress `stalled`.
+    pub recording_ended: bool,
     /// When a caller last looked: one that comes back after longer than the cap ([`Ctx::fetch_cap`]) starts a new
     /// fetch.
     pub seen: std::time::Instant,
@@ -909,7 +915,16 @@ pub struct FetchWatch {
 impl FetchWatch {
     /// A fetch first asked for `now`, with none of its bytes here.
     pub fn new(now: std::time::Instant) -> Self {
-        FetchWatch { high: 0, since: now, restarted: "the wait began", quiet: now, held: false, seen: now }
+        FetchWatch {
+            high: 0,
+            since: now,
+            restarted: "the wait began",
+            quiet: now,
+            held: false,
+            recording_sig: None,
+            recording_ended: false,
+            seen: now,
+        }
     }
 }
 

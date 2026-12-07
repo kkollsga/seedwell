@@ -92,15 +92,23 @@ impl Torrent {
         }
     }
 
-    pub(super) fn on_pex(&mut self, addrs: Vec<(SocketAddr, bool)>) {
+    pub(super) fn on_pex(&mut self, addrs: Vec<(SocketAddr, bool, bool)>) {
         if !self.pex_allowed() {
             return;
         }
         self.sh.diag.pex_received.fetch_add(1, Ordering::Relaxed);
-        for (a, utp) in addrs {
+        for (a, utp, seed) in addrs {
             let a = crate::net::canonical(a);
             if utp {
                 self.sh.utp_peers.lock().unwrap_or_else(|e| e.into_inner()).insert(a);
+            }
+            if seed {
+                // Respect PEX SEED flag so seeding torrents do not waste dial slots on other seeds.
+                self.pool.mark_seed(a);
+                if !self.upload_only_now() && !self.addrs_in_use.contains(&a) && !self.is_banned(a) {
+                    self.pool.add(a);
+                }
+                continue;
             }
             if !self.addrs_in_use.contains(&a) && !self.is_banned(a) {
                 self.pool.add(a);

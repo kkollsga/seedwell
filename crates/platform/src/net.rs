@@ -200,9 +200,30 @@ fn interface_addresses() -> Vec<std::net::IpAddr> {
 /// `SO_REUSEADDR`, which lets `127.0.0.1:p` be bound while something listens on `0.0.0.0:p` or `[::]:p`.
 #[doc(hidden)]
 pub fn closed_tcp_port(ips: &[IpAddr]) -> u16 {
+    closed_tcp_port_of(ips, below_ephemeral()).expect("a closed port below the systems' ephemeral ranges")
+}
+
+/// **Tests:** a port to listen on later (a node's port, a live port change): TCP and UDP both bind on `ip` and on
+/// every address right now, and it is below the systems' ranges for ports they hand out (24000-31999).
+///
+/// A port taken from a bind to port 0 and let go is the one Windows hands out next: it gives ports out in order, so
+/// the next outgoing connection of any test running meanwhile gets it, and the listen that follows fails with
+/// "address in use" (the engine's live port tests, all five tries in half a second, on 0.1.26's Windows CI).
+#[doc(hidden)]
+pub fn free_listen_port(ip: IpAddr) -> u16 {
+    let any = if ip.is_ipv4() { IpAddr::from([0u8; 4]) } else { IpAddr::from([0u16; 8]) };
+    let free = |p: u16| {
+        [ip, any].iter().all(|a| {
+            std::net::TcpListener::bind((*a, p)).is_ok() && std::net::UdpSocket::bind((*a, p)).is_ok()
+        })
+    };
+    below_ephemeral().find(|p| free(*p)).expect("a free port below the systems' ephemeral ranges")
+}
+
+/// Ports 24000-31999 in an order of this process and moment, so tests running at once try different ones first.
+fn below_ephemeral() -> impl Iterator<Item = u16> {
     let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos() as u64) ^ (u64::from(std::process::id()) << 32);
-    let candidates = (0..10_000u64).map(|i| 24_000 + ((seed ^ i).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 48) as u16 % 8_000);
-    closed_tcp_port_of(ips, candidates).expect("a closed port below the systems' ephemeral ranges")
+    (0..10_000u64).map(move |i| 24_000 + ((seed ^ i).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 48) as u16 % 8_000)
 }
 
 /// The first of `candidates` that is closed on each of `ips` ([`closed_tcp_port`]).
@@ -242,6 +263,29 @@ mod tests {
         assert_eq!(closed_tcp_port_of(&lo, [taken, p].into_iter()), Some(p));
         let e = std::net::TcpStream::connect_timeout(&SocketAddr::from((Ipv4Addr::LOCALHOST, p)), std::time::Duration::from_secs(5)).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::ConnectionRefused);
+    }
+
+    /// The failure: a port picked by binding port 0 and letting go is the next one Windows gives an outgoing
+    /// connection, so a node told to listen there finds it in use (0.1.26's Windows CI, the engine's live port tests).
+    /// A port from `free_listen_port` is never handed out to the connections made meanwhile, and still binds after.
+    #[test]
+    fn a_free_listen_port_is_not_given_to_the_connections_made_after_it() {
+        let ip = IpAddr::from(Ipv4Addr::LOCALHOST);
+        let p = free_listen_port(ip);
+        assert!((24_000..32_000).contains(&p), "{p} is outside 24000-31999");
+        let l = std::net::TcpListener::bind((ip, 0)).unwrap();
+        let to = l.local_addr().unwrap();
+        let mut conns = Vec::with_capacity(200);
+        for _ in 0..200 {
+            let c = std::net::TcpStream::connect(to).unwrap();
+            // Drain the listener's accept queue (macOS somaxconn is 128) so connect #129+ is not
+            // reset with ECONNRESET when the backlog fills.
+            let _ = l.accept();
+            conns.push(c);
+        }
+        assert!(conns.iter().all(|c| c.local_addr().unwrap().port() != p), "a connection was given port {p}");
+        std::net::TcpListener::bind((ip, p)).expect("the port binds for TCP after the connections");
+        UdpSocket::bind((ip, p)).expect("the port binds for UDP after the connections");
     }
 
     #[tokio::test]

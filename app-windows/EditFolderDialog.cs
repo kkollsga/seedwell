@@ -51,6 +51,7 @@ sealed class EditFolderDialog
         };
         dialog.Opened += (_, _) =>
         {
+            QaShown = true;
             foreach (var b in RowCommands.DialogButtons(dialog))
             {
                 if (Equals(b.Content, model.ConfirmTitle)) AddFolderDialog.Help(b, model.ConfirmHelp);
@@ -62,6 +63,9 @@ sealed class EditFolderDialog
 
     /// <summary>The dialog open now (QA).</summary>
     internal static EditFolderDialog? Open { get; private set; }
+
+    /// <summary>Its popup has opened and laid out (QA).</summary>
+    internal bool QaShown { get; private set; }
 
     /// <summary>Opens folder <paramref name="id"/>'s Edit dialog. One at a time.</summary>
     internal static async void Show(App app, string id)

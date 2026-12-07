@@ -1207,15 +1207,26 @@ fn a_download_stopped_for_room_reaches_the_listener_and_becomes_a_notice() {
     // no event does (by design; the engine's `space.rs` tests wait for blocks for that reason, and a full check's load
     // once made this test wait 30 s for an event that was never to come). This one has no peer to get blocks from: held
     // at its start (its row says why, and no event came), the room comes back and it goes again once it runs.
-    let row = || core.snapshot().downloading.iter().find(|r| r.id == id).cloned();
+    // A download held at its start is queued (`snapshot.queued`), not in `snapshot.downloading`, so look in both.
+    let row = || {
+        let s = core.snapshot();
+        s.downloading.iter().chain(&s.queued).find(|r| r.id == id).cloned()
+    };
     // (Held for room: the engine's words on its row. Without a peer it also says it stalls, which is no hold.)
     let held = |r: &crate::types::TransferRow| r.waiting_note.as_deref().is_some_and(|n| n.starts_with("Not enough space"));
     let end = Instant::now() + Duration::from_secs(90);
+    let mut attempt = 0u32;
     'told: loop {
         while !row().is_some_and(|r| r.state == TransferState::Downloading && !held(&r)) {
             assert!(Instant::now() < end, "the download did not start: {:?}", row().map(|r| (r.state, r.waiting_note)));
             std::thread::sleep(Duration::from_millis(50));
         }
+        if attempt > 0 {
+            // Under heavy load (utility priority), let the actor finish startup and reach `Ready` + admission before
+            // dropping free space again, so we don't repeatedly race before admission.
+            std::thread::sleep(Duration::from_millis(u64::from(attempt.min(5)) * 400));
+        }
+        attempt += 1;
         core.backend.test_free_space(Some(seedwell_engine::space::RESERVE));
         // The engine looks every 5 s; the event comes with the stop that its row shows.
         let mut held_since = None;
@@ -1223,7 +1234,7 @@ fn a_download_stopped_for_room_reaches_the_listener_and_becomes_a_notice() {
             if !heard.0.lock().unwrap().is_empty() {
                 break 'told;
             }
-            assert!(Instant::now() < end, "the listener was not told");
+            assert!(Instant::now() < end, "the listener was not told: {:?}", row().map(|r| (r.state, r.waiting_note)));
             if row().is_some_and(|r| held(&r)) {
                 let since = *held_since.get_or_insert_with(Instant::now);
                 if since.elapsed() > Duration::from_secs(6) {

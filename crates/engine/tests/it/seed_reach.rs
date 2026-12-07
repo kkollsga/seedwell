@@ -13,9 +13,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 /// The most dials a seeding torrent has connecting at once (`torrent::events::SEED_MAX_CONNECTING`).
-const MAX_CONNECTING: usize = 8;
+const MAX_CONNECTING: usize = 16;
 /// The dials a seeding torrent makes at once for new addresses (`torrent::events::SEED_CONNECT_BOOST`).
-const BOOST: usize = 24;
+const BOOST: usize = 30;
 
 /// Loopback hosts that accept a connection, say nothing, and close it after `hold` (a leecher behind a
 /// firewall that lets the SYN through, or a client that drops us). Counts what reached them.
@@ -97,7 +97,7 @@ async fn a_seed_asks_its_tracker_for_200_peers_and_keeps_every_one() {
 /// and the rest follow at a steady pace.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_seed_dials_the_leechers_its_tracker_names_at_once() {
-    let hosts = Hosts::start(30, Duration::from_millis(500)).await;
+    let hosts = Hosts::start(36, Duration::from_millis(500)).await;
     let tracker = MockTracker::start(1800).await;
     let t = standard_torrent(300_000, Some(tracker.url()), false, 802);
     tracker.add_peers(&t.id, &hosts.ports(), false);
@@ -122,7 +122,7 @@ async fn a_seed_dials_the_leechers_its_tracker_names_at_once() {
 /// them as cached peers and dialled four, then one per 30 s; it now dials them as a live seed does, at once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cold_seed_woken_by_its_tracker_dials_the_leechers_at_once() {
-    let hosts = Hosts::start(30, Duration::from_millis(500)).await;
+    let hosts = Hosts::start(36, Duration::from_millis(500)).await;
     let tracker = MockTracker::start(1800).await;
     let t = standard_torrent(300_000, Some(tracker.url()), false, 803);
     let seeder = node(|c| {

@@ -255,6 +255,9 @@ pub struct EngineConfig {
     pub alt_by_app: bool,
     /// Upload slots shared by all torrents when the upload rate is unlimited.
     pub upload_slots_unlimited: usize,
+    /// Listen on dual-stack `[::]` (accepting both IPv6 and IPv4 peers) when `listen_addr` is
+    /// unspecified (`0.0.0.0`) and the OS supports dual-stack sockets.
+    pub ipv6: bool,
     /// Run the DHT for public torrents.
     pub dht_enabled: bool,
     /// UDP address of the DHT node.
@@ -401,10 +404,10 @@ impl Default for EngineConfig {
             listen_port: 0,
             default_save_dir: PathBuf::from("."),
             use_staging: false,
-            max_connections: 400,
-            max_connections_per_torrent: 80,
+            max_connections: 500,
+            max_connections_per_torrent: 100,
             warm_connections_per_torrent: 8,
-            max_half_open: 32,
+            max_half_open: 64,
             max_active_downloads: 3,
             down_limit: None,
             up_limit: None,
@@ -415,6 +418,7 @@ impl Default for EngineConfig {
             alt_scheduled_on: false,
             alt_by_app: false,
             upload_slots_unlimited: 40,
+            ipv6: true,
             dht_enabled: true,
             dht_bind: SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0),
             dht_bootstrap: Vec::new(),
@@ -423,7 +427,7 @@ impl Default for EngineConfig {
             encryption: EncryptionPolicy::Prefer,
             utp: true,
             outgoing_tcp: true,
-            utp_probe_timeout: Duration::from_secs(5),
+            utp_probe_timeout: Duration::from_secs(3),
             trackers_enabled: true,
             numwant: seedwell_tracker::DEFAULT_NUMWANT,
             tiers: TierTimings::default(),
@@ -434,7 +438,7 @@ impl Default for EngineConfig {
             max_hash_failures_per_peer: 3,
             max_metadata_size: 16 << 20,
             client_version: env!("CARGO_PKG_VERSION").to_owned(),
-            connect_timeout: Duration::from_secs(10),
+            connect_timeout: Duration::from_secs(6),
             handshake_timeout: Duration::from_secs(10),
             test_startup_delay: Duration::ZERO,
             persist_debounce: Duration::from_secs(2),

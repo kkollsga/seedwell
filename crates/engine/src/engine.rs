@@ -281,9 +281,23 @@ pub(crate) struct Bound {
 pub(crate) async fn bind_ports(cfg: &EngineConfig, wanted: u16, strict: bool) -> Result<Bound, EngineError> {
     let mut want = wanted;
     let mut last = String::new();
+    // Dual-stack `[::]` (IPV6_V6ONLY = false) accepts both IPv4 and IPv6 peers on one port so
+    // trackers that see our IPv6 address (RFC 6724) announce a port peers can actually reach.
+    // Loopback / explicit IPv4 bind addresses stay IPv4.
+    let mut bind_ip = if cfg.listen_addr.is_unspecified() && cfg.ipv6 && seedwell_platform::net::dual_stack_available() {
+        std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
+    } else {
+        std::net::IpAddr::V4(cfg.listen_addr)
+    };
     for attempt in 0..8 {
-        let listener = match TcpListener::bind((cfg.listen_addr, want)).await {
+        let tcp_addr = SocketAddr::new(bind_ip, want);
+        let listener = match seedwell_platform::net::listen_tcp(tcp_addr) {
             Ok(l) => l,
+            Err(e) if bind_ip.is_ipv6() && want == 0 && e.kind() != std::io::ErrorKind::AddrInUse => {
+                bind_ip = std::net::IpAddr::V4(cfg.listen_addr);
+                last = e.to_string();
+                continue;
+            }
             Err(e) => {
                 last = e.to_string();
                 if want == 0 || strict {
@@ -303,12 +317,19 @@ pub(crate) async fn bind_ports(cfg: &EngineConfig, wanted: u16, strict: bool) ->
             return Ok(Bound { listener, port, utp: None, fallback });
         }
         let (ftx, frx) = mpsc::channel(256);
-        let bind = SocketAddr::new(cfg.listen_addr.into(), port);
+        let bind = SocketAddr::new(bind_ip, port);
         // A seeder of hundreds of torrents has one connection per torrent from the same remote
         // IP (the library default of 32 per IP would refuse them); the engine's own budget
         // still caps the total.
         let ucfg = seedwell_utp::Config { max_per_ip: 256, ..seedwell_utp::Config::default() };
-        match seedwell_utp::UtpSocket::bind_with_foreign(bind, ucfg, ftx).await {
+        let udp_res = match seedwell_platform::net::bind_udp(bind) {
+            Ok(udp) => match udp.writable().await {
+                Ok(()) => seedwell_utp::UtpSocket::from_udp(udp, ucfg, Some(ftx)),
+                Err(e) => Err(e),
+            },
+            Err(e) => Err(e),
+        };
+        match udp_res {
             Ok(sock) => return Ok(Bound { listener, port, utp: Some((sock, frx)), fallback }),
             // The OS chose the TCP port and somebody has the same UDP port: choose again.
             Err(_) if want == 0 && attempt < 7 => continue,
@@ -366,7 +387,9 @@ fn admit(sh: &Arc<Shared>, stream: PeerIo, addr: SocketAddr) {
     let addr = crate::net::canonical(addr);
     // Somebody reached us: the network works (and, during an outage, worth a probe).
     sh.net.alive();
-    let Some(permit) = sh.budget.try_connection() else {
+    // Incoming peers (especially leechers reaching a seeder) get small transient headroom above
+    // `max_connections` so `Session::on_incoming` can evict an idle peer instead of refusing them.
+    let Some(permit) = sh.budget.try_incoming_connection(16) else {
         sh.diag.refuse(Refusal::Busy);
         return;
     };
@@ -1399,3 +1422,40 @@ fn _assert_send_sync() {
 
 #[allow(dead_code)]
 fn _unused(_: SocketAddrV4) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Failure: on a dual-stack host, `bind_ports` binds IPv4-only (`0.0.0.0`), so when an HTTP
+    /// tracker records our IPv6 address (RFC 6724) every incoming IPv6 peer gets ECONNREFUSED.
+    #[tokio::test]
+    async fn bind_ports_accepts_ipv4_and_ipv6_on_dual_stack_hosts() {
+        if !seedwell_platform::net::dual_stack_available() {
+            return;
+        }
+        let cfg = EngineConfig::default();
+        let bound = bind_ports(&cfg, 0, false).await.expect("bind_ports");
+        assert!(bound.listener.local_addr().unwrap().is_ipv6(), "expected dual-stack [::] TCP listener");
+        let port = bound.port;
+        // IPv4 peer connects to 127.0.0.1:port.
+        let (c4, a4) = tokio::join!(
+            tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)),
+            bound.listener.accept()
+        );
+        c4.expect("IPv4 TCP connect");
+        let (_, addr4) = a4.expect("IPv4 TCP accept");
+        assert!(crate::net::canonical(addr4).is_ipv4());
+        // IPv6 peer connects to [::1]:port.
+        let (c6, a6) = tokio::join!(
+            tokio::net::TcpStream::connect((std::net::Ipv6Addr::LOCALHOST, port)),
+            bound.listener.accept()
+        );
+        c6.expect("IPv6 TCP connect");
+        let (_, addr6) = a6.expect("IPv6 TCP accept");
+        assert!(crate::net::canonical(addr6).is_ipv6());
+        // uTP socket is dual-stack too.
+        let (utp, _frx) = bound.utp.expect("uTP bound");
+        assert!(utp.local_addr().is_ipv6(), "expected dual-stack [::] uTP socket");
+    }
+}

@@ -23,7 +23,7 @@ sealed class FileTree
     readonly FilesStore store;
     readonly Library library;
     readonly Action clearRows;
-    readonly Dictionary<string, TextBox> filters = [];
+    readonly Dictionary<string, (TextBox Box, Panel? Host)> filters = [];
 
     public FileTree(App app, FilesStore store, Library library, Action clearRows)
     {
@@ -36,7 +36,13 @@ sealed class FileTree
     static Brush Res(string key) => Theme.Res(key);
 
     /// <summary>A list closed: its filter field goes with it (a list opened again makes a new one).</summary>
-    internal void Forget(string id) => filters.Remove(id);
+    internal void Forget(string id)
+    {
+        if (filters.Remove(id, out var entry))
+        {
+            entry.Host?.Children.Remove(entry.Box);
+        }
+    }
 
     /// <summary>The whole block of one torrent's open list.</summary>
     internal FrameworkElement Draw(FileListView v)
@@ -78,20 +84,24 @@ sealed class FileTree
         if (h.Filter is FileFilterField f)
         {
             // The field lives across redraws (one per torrent), so typing keeps the caret.
-            if (!filters.TryGetValue(id, out var box))
+            if (!filters.TryGetValue(id, out var entry))
             {
-                box = new TextBox { FontSize = Theme.Caption, Width = 150, MinHeight = 26, Padding = new Thickness(8, 3, 8, 3) };
+                var created = new TextBox { FontSize = Theme.Caption, Width = 150, MinHeight = 26, Padding = new Thickness(8, 3, 8, 3) };
                 // Tag: the text the core has, so a redraw's own change is not sent back.
-                box.TextChanged += (_, _) => { if (box.Tag as string != box.Text) { box.Tag = box.Text; store.SetFilter(id, box.Text); } };
-                filters[id] = box;
+                created.TextChanged += (_, _) => { if (created.Tag as string != created.Text) { created.Tag = created.Text; store.SetFilter(id, created.Text); } };
+                entry = (created, null);
             }
-            // Out of the header it was in (its visual parent: the logical one can be gone already).
+            var box = entry.Box;
+            // Out of the header it was in (detach from the last panel explicitly: before layout runs, Parent and
+            // VisualTreeHelper.GetParent can both still be null while the previous StackPanel still holds it).
+            entry.Host?.Children.Remove(box);
             (box.Parent as Panel ?? VisualTreeHelper.GetParent(box) as Panel)?.Children.Remove(box);
             box.Tag = f.Text;
             if (box.Text != f.Text) box.Text = f.Text;
             box.PlaceholderText = f.Placeholder;
             Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(box, f.Placeholder);
             right.Children.Add(box);
+            filters[id] = (box, right);
             if (f.Text.Length > 0)
             {
                 var clear = Small("", f.ClearHelp);
@@ -100,6 +110,7 @@ sealed class FileTree
                 right.Children.Add(clear);
             }
         }
+        if (h.ShowSkipped is FileListButton skipped) right.Children.Add(Link(skipped, () => store.ToggleShowSkipped(id)));
         if (h.ShowAll is FileListButton all) right.Children.Add(Link(all, () => store.SetShowAll(!store.ShowAll)));
         right.Children.Add(Link(h.SelectAll, () => store.SelectAll(id, true)));
         right.Children.Add(Link(h.SelectNone, () => store.SelectAll(id, false)));

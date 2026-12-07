@@ -12,7 +12,7 @@ use seedwell_http::{BoxFuture, DownloadRequest, DownloadTask, Downloader, Downlo
 use super::{Job, Session, SessionMsg};
 use crate::api::*;
 use crate::persist::{DirectRecord, DirectState};
-use crate::ratelimit::{Dir, RateLimiter};
+use crate::ratelimit::{Dir, RateLimiter, Reserve};
 use crate::util::{hex, unix_secs};
 
 /// Most direct downloads in the table (running, queued and finished together).
@@ -28,12 +28,15 @@ pub(crate) struct DownGate(pub Arc<RateLimiter>);
 impl RateGate for DownGate {
     fn acquire(&self, bytes: usize) -> BoxFuture<'_, ()> {
         Box::pin(async move {
-            if !self.0.is_limited(Dir::Down) {
-                return;
-            }
-            let wait = self.0.charge(Dir::Down, Priority::Normal, bytes as u64, Instant::now());
-            if !wait.is_zero() {
-                tokio::time::sleep(wait).await;
+            let mut left = bytes;
+            while left > 0 {
+                if !self.0.is_limited(Dir::Down) {
+                    return;
+                }
+                match self.0.reserve(Dir::Down, Priority::Normal, left, Instant::now()) {
+                    Reserve::Grant(n) => left = left.saturating_sub(n),
+                    Reserve::Wait(w) => tokio::time::sleep(w).await,
+                }
             }
         })
     }

@@ -568,6 +568,9 @@ async fn back_while_a_holds_its_writes(a: &Device, c: crate::utp::Stopped, id: &
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_own_post_waits_behind_a_few_frames_of_a_backlog() {
     let (a, b, c, id) = three_with_c_away().await;
+    // Set before C reconnects (`test_write_pause` applies to sessions started after it): space frames past
+    // Windows' 15.6 ms clock tick so `arrival` (sorted by received_ms, then random id) reflects true wire order.
+    a.h.test_write_pause(Duration::from_millis(20));
     let c = back_while_a_holds_its_writes(&a, c, &id).await;
     // 40 frames of 10 messages wait to go to C, then A posts.
     let (n, per) = (400u64, 10usize);

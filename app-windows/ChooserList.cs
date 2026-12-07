@@ -134,12 +134,27 @@ static class ChooserList
             };
             filters[(surface, id)] = box;
         }
-        // Another surface (or Escape) changed it: the core's text, without sending it back.
-        if (box.Text != f.Text)
+        // Another surface (or Escape) changed it: the core's text, without sending it back. Compared against Tag (what
+        // this box last sent or took from the core), not Text: a periodic redraw (StartingWindow's 1 s tick) can land
+        // between a keystroke changing Text and WinUI's queued TextChanged firing, and must not overwrite the unsent
+        // keystroke with the core's older text.
+        if (box.Tag as string != f.Text)
         {
             box.Tag = f.Text;
             box.Text = f.Text;
             box.SelectionStart = f.Text.Length;
+        }
+        else if (box.Text != f.Text)
+        {
+            // A keystroke landed before its TextChanged ran and this redraw detaches and reattaches the box: if WinUI
+            // drops the queued TextChanged across reparenting, deliver the edit on the next turn (idempotent via Tag).
+            var b = box;
+            b.DispatcherQueue?.TryEnqueue(() =>
+            {
+                if (b.Tag as string == b.Text) return;
+                b.Tag = b.Text;
+                store.Edit(id, c => c.SetFilter(b.Text));
+            });
         }
         // Out of where it was drawn before, then in a holder of its own. Finding the old parent from the box did not
         // always find it (a held row's list drawn again after its slot let it go): adding it then threw "already the
@@ -172,7 +187,7 @@ static class ChooserList
     /// takes the focus, then each character goes in as a keystroke puts it (at the caret, the caret after it; its
     /// TextChanged sends it to the core). After the core has it and the surfaces redrew: who has the focus, and the caret.
     /// </summary>
-    internal static async Task<string> QaKeys(string surface, string id, string text, ChoiceStore store)
+    internal static async Task<string> QaKeys(string surface, string id, string text, ChoiceStore store, Action? tick = null)
     {
         if (!filters.TryGetValue((surface, id), out var box) || box.XamlRoot is null) return $"{surface}: no filter field";
         box.Focus(FocusState.Keyboard);
@@ -184,6 +199,9 @@ static class ChooserList
             var want = box.Text.Insert(at, ch.ToString());
             box.Text = want;
             box.Select(at + 1, 0);
+            // Guard (0.1.26 CI chooserlist): a periodic redraw landing between a keystroke and WinUI's queued
+            // TextChanged must neither lose the character nor drop focus or caret.
+            tick?.Invoke();
             for (var i = 0; i < 100 && store.Page(id)?.Filter?.Text != want; i++) await Task.Delay(20);
             // The redraws the change brought (each surface's Changed handler), done.
             await Task.Delay(150);

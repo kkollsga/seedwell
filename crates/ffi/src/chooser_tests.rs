@@ -915,3 +915,47 @@ fn a_category_change_never_holds_up_a_look() {
     assert!(c.page(false, 0, 0).filter.is_some_and(|f| f.text == "page-1"), "the filter stays");
     assert!(worst < rebuild / 4, "a look waited {worst:?} of a rebuild of {rebuild:?}");
 }
+
+/// Exclude filters in multi-file torrent search (`james -bond`): matches items with `james` and
+/// without `bond`. Adding `-bond` narrows the previous `james` results without rescanning all files,
+/// while lengthening an exclude term (`-bo` -> `-bon`) rescans because fewer items are excluded.
+#[test]
+fn chooser_filter_supports_exclude_terms_and_sound_narrowing() {
+    let mut i = info("t1");
+    i.files = vec![
+        path("Pack/James Bond - Casino Royale.mkv", 100),
+        path("Pack/James Cameron - Aliens.mkv", 100),
+        path("Pack/James Bonus Clip.mkv", 100),
+        path("Pack/Other Film.mkv", 100),
+    ];
+    i.groups[0].items[0].files = vec![0, 1, 2];
+    i.groups[1].items[0].files = vec![3];
+    i.file_count = 4;
+    let c = chooser(&i);
+    let file_titles = |c: &Chooser| all_rows(c).into_iter().filter(|r| !r.foldable).map(|r| r.title).collect::<Vec<_>>();
+
+    c.set_filter("james".into());
+    assert_eq!(
+        file_titles(&c),
+        ["James Bond - Casino Royale.mkv", "James Bonus Clip.mkv", "James Cameron - Aliens.mkv"]
+    );
+    assert_eq!(c.lock().filter.searched, 4);
+
+    // Adding an exclude term narrows: only the 3 previous matches are checked.
+    c.set_filter("james -bond".into());
+    assert_eq!(file_titles(&c), ["James Bonus Clip.mkv", "James Cameron - Aliens.mkv"]);
+    assert_eq!(c.lock().filter.searched, 3, "adding -bond narrows the previous matches");
+
+    // Typing a shorter exclude (`-bo`) excludes both Bond and Bonus.
+    c.set_filter("james -bo".into());
+    assert_eq!(file_titles(&c), ["James Cameron - Aliens.mkv"]);
+
+    // Lengthening `-bo` -> `-bond` widens results (Bonus matches again), so it must rescan.
+    c.set_filter("james -bond".into());
+    assert_eq!(file_titles(&c), ["James Bonus Clip.mkv", "James Cameron - Aliens.mkv"]);
+    assert_eq!(c.lock().filter.searched, 4, "lengthening an exclude widens results and rescans");
+
+    // Exclude-only query: everything except James.
+    c.set_filter("-james".into());
+    assert_eq!(file_titles(&c), ["Other Film.mkv"]);
+}

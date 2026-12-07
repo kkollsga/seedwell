@@ -31,9 +31,12 @@ impl Session {
         let g = |f: fn(&crate::torrent::LiveStats) -> u64| live.map_or(0, f);
         let down = g(|l| l.down_rate.load(Ordering::Relaxed));
         let up = g(|l| l.up_rate.load(Ordering::Relaxed));
-        // Time left is what the wanted files still need (skipped files do not count).
+        // Time left is what the wanted pieces still need over the wire (boundary pieces included,
+        // partial blocks subtracted; skipped files do not count).
         let (session_done, session_size) = c.session();
-        let wanted_left = c.wanted_len.saturating_sub(c.wanted_done());
+        let wanted_left = live
+            .filter(|l| l.ready.load(Ordering::Acquire))
+            .map_or_else(|| c.wanted_len.saturating_sub(c.wanted_done()), |l| l.wanted_remaining.load(Ordering::Relaxed));
         let eta = (state == TorrentState::Downloading && down > 0).then(|| wanted_left / down);
         TorrentRow {
             id: c.id,

@@ -196,18 +196,18 @@ fn a_backup_value_is_used_only_when_it_is_there_and_passes_the_checks() {
     let dir = TempDir::new("salvage-partial");
     let store = DocStore::<Config>::new(dir.path());
     // A hand-written good file as the last good one: it has no torrent_after_add.
-    fs::write(dir.path().join("config.toml.bak"), "[network]\nmax_connections = 100\nmax_connections_per_torrent = 80\n").unwrap();
-    // 80 per torrent does not fit under this file's 60 in all: the default 50 does.
-    fs::write(store.path(), "[folders]\ntorrent_after_add = \"keep\"\n[network]\nmax_connections = 60\nmax_connections_per_torrent = \"many\"\n").unwrap();
+    fs::write(dir.path().join("config.toml.bak"), "[network]\nmax_connections = 200\nmax_connections_per_torrent = 150\n").unwrap();
+    // 150 per torrent does not fit under this file's 120 in all: the default 100 does.
+    fs::write(store.path(), "[folders]\ntorrent_after_add = \"keep\"\n[network]\nmax_connections = 120\nmax_connections_per_torrent = \"many\"\n").unwrap();
     let l = store.load();
     assert_eq!(l.source, LoadSource::Repaired);
     assert_eq!(l.value.folders.torrent_after_add, AfterAdd::Leave);
-    assert_eq!((l.value.network.max_connections, l.value.network.max_connections_per_torrent), (60, 50));
+    assert_eq!((l.value.network.max_connections, l.value.network.max_connections_per_torrent), (120, 100));
     let w: Vec<String> = l.warnings.iter().map(ToString::to_string).collect();
     assert_eq!(w.len(), 2, "{w:?}");
     assert!(w.iter().any(|m| m.starts_with("folders.torrent_after_add: \"keep\"") && m.ends_with("which leaves your files alone, is used until it is fixed")), "{w:?}");
     assert!(
-        w.iter().any(|m| m.starts_with("network.max_connections_per_torrent: \"many\" is not a valid value (") && m.ends_with("; the default 50 is used until it is fixed")),
+        w.iter().any(|m| m.starts_with("network.max_connections_per_torrent: \"many\" is not a valid value (") && m.ends_with("; the default 100 is used until it is fixed")),
         "{w:?}"
     );
 }
