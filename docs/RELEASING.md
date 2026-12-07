@@ -39,7 +39,7 @@ the PowerShell scripts parsed). `.github/workflows/release.yml` runs when a `vX.
 Publishing the draft stays manual.
 
 ```sh
-# on master: bump [workspace.package] version in Cargo.toml, commit, then publish the tree (see below) and tag it
+# on master: bump [workspace.package] version in Cargo.toml, update Cargo.lock (`cargo metadata --offline >/dev/null && cargo metadata --offline --locked >/dev/null`), commit, then publish the tree (see below) and tag it
 c=$(git commit-tree 'master^{tree}' -p public -m "Seedwell 0.2.0")
 git ls-tree -r --name-only "$c" | wc -l                 # same count as `git ls-files | wc -l`; see AGENTS.md
 git push origin "${c}:refs/heads/main" && git update-ref refs/heads/public "$c"
