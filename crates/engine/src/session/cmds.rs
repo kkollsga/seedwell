@@ -616,8 +616,8 @@ impl Session {
             live: stats.clone(),
         };
         let _ = cfg;
-        tokio::spawn(torrent::run(init));
-        e.live = Some(Box::new(Live { tx, stats, epoch, stopping: false, after: After::Nothing, ready: false, admitted: false, held: false }));
+        let task = tokio::spawn(torrent::run(init));
+        e.live = Some(Box::new(Live { tx, stats, epoch, stopping: false, after: After::Nothing, ready: false, admitted: false, held: false, task: Some(task) }));
         self.sh.diag.promotions.fetch_add(0, std::sync::atomic::Ordering::Relaxed);
         self.stat_baseline(id);
         self.ensure_counters_job();
@@ -1525,7 +1525,7 @@ mod tests {
         let mut cold = ColdTorrent::test_download(id);
         cold.set(F_QUEUED, held);
         let (tx, _rx) = crate::chan::channel(8);
-        let live = Live { tx, stats: Arc::new(LiveStats::new(Tier::Hot)), epoch: 1, stopping: true, after, ready: true, admitted: false, held };
+        let live = Live { tx, stats: Arc::new(LiveStats::new(Tier::Hot)), epoch: 1, stopping: true, after, ready: true, admitted: false, held, task: None };
         s.table.insert(id, super::super::Entry { cold, live: Some(Box::new(live)) });
         // It does not fit: held for room (at its start, or while it was downloading).
         s.space_held.insert(id, Shortfall { need: 1 << 20, room: Room { free: 0, others: 0 } });

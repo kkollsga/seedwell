@@ -683,3 +683,67 @@ async fn a_service_started_again_while_a_fetch_was_finishing_opens_the_folder() 
     a.h.shutdown().await;
     b.shutdown().await;
 }
+
+/// The failure: an on-demand in-place folder has no watcher on its place, so when a peer tries to stream an unhashed
+/// file whose stamp changed after the startup scan (e.g. Windows Cloud Files converting a file overwritten while the
+/// app was stopped, or another write), `serve_stream` returned `Changed` without waking a rescan. The peer then waited
+/// for a new version that would not arrive until the next hourly scan.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_on_demand_in_place_file_whose_stamp_changed_before_streaming_rescans_and_syncs() {
+    let a = device("Alpha").await;
+    let (fa, fb, state) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let src = fa.path().join("Docs");
+    let place = fb.path().join("Docs");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("one.txt"), b"overwritten twice").unwrap();
+    let id: FolderId = a.h.add_folder(src.clone()).await.unwrap().id.parse().unwrap();
+    until(30, "A has scanned", || a.h.snapshot().folders.iter().any(|f| f.id == id.to_string() && f.state == seedwell_sync_net::status::FolderState::UpToDate)).await;
+
+    let state_dir = state.path().to_path_buf();
+    let start_b = |dials: Option<u32>| {
+        let dir = state_dir.clone();
+        async move {
+            let secrets = Arc::new(FileSecrets::new(dir.join("secrets")));
+            let mut opts = Options::new(dir, "Seedwell test".into(), secrets);
+            opts.default_device_name = "Beta".into();
+            opts.bind = IpAddr::V4(Ipv4Addr::LOCALHOST);
+            opts.lan_discovery = false;
+            opts.dials = dials;
+            SyncHandle::start(opts).await.unwrap()
+        }
+    };
+
+    let b = start_b(None).await;
+    let link = a.h.create_invite(&id, Role::ReadWrite, 1, 1).unwrap().link;
+    b.join_folder_on_demand(&link, place.clone()).await.unwrap();
+    b.od_set_in_place(&id, true).await.unwrap();
+    b.add_address(&id, addr(&a)).unwrap();
+    until(30, "B lists one.txt", || b.od_item_at(&id, "one.txt").ok().flatten().is_some()).await;
+    let fetched = b.od_fetch(&id, "one.txt", Duration::from_secs(30)).await.unwrap();
+    std::fs::create_dir_all(&place).unwrap();
+    std::fs::copy(&fetched.path, place.join("one.txt")).unwrap();
+    let cv = b.od_item_at(&id, "one.txt").unwrap().unwrap().content_version;
+    b.od_hydrated(&id, "one.txt", &cv).await.unwrap();
+    b.shutdown().await;
+
+    // Overwritten while B was stopped; start B without dialing A yet so B's startup scan records the unhashed version.
+    std::fs::write(place.join("one.txt"), b"overwritten away").unwrap();
+    let b = start_b(Some(0)).await;
+    until(30, "B startup scan recorded the offline edit", || {
+        b.od_item_at(&id, "one.txt").ok().flatten().is_some_and(|i| i.size == 16)
+    })
+    .await;
+
+    // Before A streams it, the file's stamp changes on disk (as Cloud Files metadata/conversion or a follow-up edit does).
+    std::fs::write(place.join("one.txt"), b"overwritten away!").unwrap();
+    b.test_dials_left(None);
+    b.add_address(&id, addr(&a)).unwrap();
+
+    // A's first stream attempt sees Changed; serve_stream must wake B's rescan so A receives the updated file promptly.
+    until(20, "A receives the updated file after rescan", || {
+        std::fs::read(src.join("one.txt")).ok().as_deref() == Some(b"overwritten away!")
+    })
+    .await;
+    a.h.shutdown().await;
+    b.shutdown().await;
+}

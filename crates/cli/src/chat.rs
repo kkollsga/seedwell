@@ -1142,14 +1142,18 @@ impl Away {
 
     /// A run ended with `e`, which [`lost`] takes for Seedwell being away. The line to say about waiting, when the wait
     /// is new; `Err` (`e`, saying how long) once folder sync has not been running for [`SYNC_DOWN_WAIT`].
-    pub(crate) fn after(&mut self, mut e: CliError) -> Result<Option<&'static str>, CliError> {
+    pub(crate) fn after(&mut self, e: CliError) -> Result<Option<&'static str>, CliError> {
+        self.after_at(e, std::time::Instant::now())
+    }
+
+    pub(crate) fn after_at(&mut self, mut e: CliError, now: std::time::Instant) -> Result<Option<&'static str>, CliError> {
         if self.answered.replace(false) {
             self.since = None;
         }
         let sync = e.api_code == Some(ErrorCode::Unsupported) && e.message == seedwell_control::proto::SYNC_NOT_RUNNING;
         if sync {
-            let since = *self.since.get_or_insert_with(std::time::Instant::now);
-            if since.elapsed() >= self.limit {
+            let since = *self.since.get_or_insert(now);
+            if now.saturating_duration_since(since) >= self.limit {
                 e.message = format!("{} (Seedwell has answered so for {} s; it starts folder sync again when it starts again)", e.message, self.limit.as_secs());
                 return Err(e);
             }
@@ -1782,20 +1786,21 @@ mod tests {
     fn folder_sync_down_is_waited_through_for_a_while_counted_from_its_first_answer() {
         let down = || CliError { code: 1, message: seedwell_control::proto::SYNC_NOT_RUNNING.into(), api_code: Some(ErrorCode::Unsupported), data: None };
         let gone = || CliError::plain(5, "Seedwell is not running");
+        let t0 = std::time::Instant::now();
         let mut a = Away { since: None, said: None, limit: Duration::from_millis(200), answered: std::cell::Cell::new(false) };
-        assert!(a.after(down()).unwrap().is_some_and(|l| l.contains("folder sync is not running yet")));
-        assert_eq!(a.after(down()).unwrap(), None, "said once");
-        std::thread::sleep(Duration::from_millis(120));
+        assert!(a.after_at(down(), t0).unwrap().is_some_and(|l| l.contains("folder sync is not running yet")));
+        assert_eq!(a.after_at(down(), t0).unwrap(), None, "said once");
         // Folder sync answered in between: counted anew.
+        let t1 = t0 + Duration::from_millis(120);
         a.answered();
-        assert_eq!(a.after(down()).unwrap(), None);
-        std::thread::sleep(Duration::from_millis(120));
-        assert!(a.after(down()).is_ok(), "120 ms since the answer, not 240");
+        assert_eq!(a.after_at(down(), t1).unwrap(), None);
+        let t2 = t1 + Duration::from_millis(120);
+        assert!(a.after_at(down(), t2).is_ok(), "120 ms since the answer, not 240");
         // A lost connection is the app away, not folder sync down: counted anew too.
-        assert!(a.after(gone()).unwrap().is_some_and(|l| l.contains("connection")));
-        assert!(a.after(down()).unwrap().is_some());
-        std::thread::sleep(Duration::from_millis(250));
-        let e = a.after(down()).unwrap_err();
+        assert!(a.after_at(gone(), t2).unwrap().is_some_and(|l| l.contains("connection")));
+        assert!(a.after_at(down(), t2).unwrap().is_some());
+        let t3 = t2 + Duration::from_millis(250);
+        let e = a.after_at(down(), t3).unwrap_err();
         assert!(e.message.starts_with(seedwell_control::proto::SYNC_NOT_RUNNING) && e.code != 6, "{e:?}");
     }
 

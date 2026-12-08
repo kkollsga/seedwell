@@ -172,6 +172,27 @@ async fn direct_downloads_survive_a_restart_and_resume_with_a_range() {
     assert!(resumed >= 1, "the second run asked for a range, not the whole file: {hits:?}");
 }
 
+/// The failure: `Engine::shutdown` aborted its listener/watcher/proxy tasks without awaiting them and did not await
+/// the tracker driver task after `TrackerCmd::Shutdown`, leaving background tasks holding `Arc<StateStore>` past
+/// return. On Windows, an immediate restart hit redb's exclusive database lock ("Database already open").
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn engine_shutdown_releases_the_state_store_before_returning() {
+    let (state, dl) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut cfg = test_config(dl.path());
+    cfg.trackers_enabled = true;
+    let (store, _) = StateStore::open(state.path()).unwrap();
+    let engine = Engine::start(cfg, store.clone()).await.unwrap();
+    engine.shutdown(Duration::from_secs(3)).await;
+    assert_eq!(
+        std::sync::Arc::strong_count(&store),
+        1,
+        "a background task still holds StateStore after Engine::shutdown returned"
+    );
+    drop(store);
+    // An immediate reopen on the same state folder must succeed without waiting.
+    let (_reopened, _) = StateStore::open(state.path()).expect("reopen StateStore immediately after shutdown");
+}
+
 /// The app's own pause (on battery) of a direct download is stored as running and ends with the
 /// run or with `resume_by_app`; the user's pause of it makes it the user's, kept across a restart.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

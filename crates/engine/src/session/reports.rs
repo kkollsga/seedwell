@@ -297,16 +297,20 @@ impl Session {
         self.shutting_down = true;
         if let Some(t) = self.proxy_task.take() {
             t.abort();
+            let _ = t.await;
         }
         self.boot.clear();
         if let Some(l) = self.listener.take() {
             l.abort();
+            let _ = l.await;
         }
         if let Some(l) = self.utp_listener.take() {
             l.abort();
+            let _ = l.await;
         }
         if let Some(w) = self.watcher.take() {
             w.abort();
+            let _ = w.await;
         }
         self.shutdown_directs();
         // Players get a clean end of their responses before anything else goes away.
@@ -323,8 +327,12 @@ impl Session {
         });
         // 1. Stop the actors; they disconnect peers and hand back resume data.
         let mut waits = Vec::new();
+        let mut actor_tasks = Vec::new();
         for (id, e) in self.table.iter_mut() {
             if let Some(l) = e.live.as_mut() {
+                if let Some(t) = l.task.take() {
+                    actor_tasks.push(t);
+                }
                 if l.stopping {
                     continue;
                 }
@@ -347,6 +355,13 @@ impl Session {
                 }
             }
         }
+        for mut task in actor_tasks {
+            let left = until.saturating_duration_since(Instant::now()).max(Duration::from_millis(50));
+            if tokio::time::timeout(left, &mut task).await.is_err() {
+                task.abort();
+                let _ = task.await;
+            }
+        }
         // 2. Seed-time accounting and final statistics.
         let ids: Vec<TorrentId> = self.table.keys().copied().collect();
         for id in &ids {
@@ -359,7 +374,7 @@ impl Session {
         self.flush_persist();
         self.writer.flush();
         // 3. Tracker: `stopped` for every open session, bounded by the deadline.
-        let report = match &self.tracker {
+        let report = match self.tracker.take() {
             Some(t) => {
                 let (rtx, rrx) = oneshot::channel();
                 t.send(TrackerCmd::Shutdown { deadline, reply: rtx });
@@ -368,6 +383,14 @@ impl Session {
             }
             None => ShutdownReport::default(),
         };
+        // Await the tracker driver task so it drops `Arc<Shared>` and its `TimingStore` (`Arc<StateStore>`)
+        // before `Engine::shutdown` returns (otherwise an immediate restart on Windows hits redb's file lock).
+        if let Some(mut t) = self.tracker_task.take()
+            && tokio::time::timeout(Duration::from_secs(1), &mut t).await.is_err()
+        {
+            t.abort();
+            let _ = t.await;
+        }
         // 3b. Port mappings are gone and the DHT state is in: both ran alongside everything above,
         // so these joins are normally instant (the gateway's own bound is 3 s, the DHT's 1 s).
         if let Some(t) = pm_task {

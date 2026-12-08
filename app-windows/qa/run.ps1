@@ -4643,9 +4643,18 @@ $checks.ondemandwrites = {
     $bytes = [Text.Encoding]::ASCII.GetBytes('in place 40')
     $inplace.Write($bytes, 0, $bytes.Length); $inplace.Dispose()
     $pb = Start-App $b -QaControl
+    WaitForSync $b
     foreach ($was in @{ f = 'one.txt'; t = 'overwritten away' }, @{ f = 'p40.txt'; t = 'in place 40' }) {
       try { WaitFor { (ReadText "$docs\$($was.f)") -eq $was.t } 30000 "'$($was.t)' on A" | Out-Null }
-      catch { Fail "the save made while the app was not running was lost: $($was.f) on B has '$([IO.File]::ReadAllText("$bd\$($was.f)"))', on A '$(Get-Content -Raw "$docs\$($was.f)")'" }
+      catch {
+        $bPlace = Qa $b @('ondemand', 'placeholder', "$bd\$($was.f)")
+        $bOd = Qa $b @('ondemand')
+        $bSync = (& $Cli --socket $sb sync status 2>&1) -join '; '
+        $aSync = (& $Cli --socket $sa sync status 2>&1) -join '; '
+        $bLog = (Log $b | Where-Object { $_ -like '*on-demand*' } | Select-Object -Last 10) -join ' / '
+        $aLog = (Log $a | Where-Object { $_ -like '*sync*' -or $_ -like '*on-demand*' } | Select-Object -Last 10) -join ' / '
+        Fail "the save made while the app was not running was lost: $($was.f) on B has '$([IO.File]::ReadAllText("$bd\$($was.f)"))' ($bPlace), on A '$(Get-Content -Raw "$docs\$($was.f)")'. B ondemand: $bOd. B sync: $bSync. A sync: $aSync. B log: $bLog. A log: $aLog"
+      }
     }
     WaitFor { (Qa $b @('ondemand', 'placeholder', $one)) -match 'placeholder True' } 20000 'one.txt a placeholder again after the restart' | Out-Null
 

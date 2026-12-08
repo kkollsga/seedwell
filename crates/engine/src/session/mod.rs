@@ -314,6 +314,8 @@ pub(crate) struct Live {
     /// Stopped because it did not fit when it was ready to start (`space_after_plan`): the download waits for room,
     /// queued, from the moment that stop begins (`space_waits`).
     pub held: bool,
+    /// The actor's task handle, awaited at shutdown so its `Arc<Shared>` is dropped before `Engine::shutdown` returns.
+    pub task: Option<tokio::task::JoinHandle<()>>,
 }
 
 pub(crate) struct Entry {
@@ -377,6 +379,8 @@ pub(crate) struct Session {
     pub edge_busy: HashMap<TorrentId, bool>,
     pub hosts: Vec<Box<str>>,
     pub tracker: Option<TrackerHandle>,
+    /// The tracker driver's task, awaited at shutdown so its `Arc<Shared>` and `TimingStore` are dropped before `Engine::shutdown` returns.
+    pub tracker_task: Option<tokio::task::JoinHandle<()>>,
     pub dht: Option<seedwell_dht::DhtHandle>,
     pub writer: Writer,
     /// Resume records handed to the writer, by the number of their batch, until the writer is done with it: a torrent
@@ -448,9 +452,13 @@ impl Session {
     pub(crate) fn new(
         sh: Arc<Shared>,
         rx: mpsc::Receiver<SessionMsg>,
-        tracker: Option<TrackerHandle>,
+        tracker: Option<(TrackerHandle, tokio::task::JoinHandle<()>)>,
         dht: Option<seedwell_dht::DhtHandle>,
     ) -> Self {
+        let (tracker, tracker_task) = match tracker {
+            Some((h, t)) => (Some(h), Some(t)),
+            None => (None, None),
+        };
         Self {
             writer: Writer::start(sh.store.clone()),
             submitted_resume: HashMap::new(),
@@ -476,6 +484,7 @@ impl Session {
             activity_tick: None,
             hosts: vec!["".into()],
             tracker,
+            tracker_task,
             dht,
             dirty: Dirty::default(),
             removing: HashSet::new(),

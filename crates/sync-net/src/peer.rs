@@ -1690,7 +1690,11 @@ pub(crate) fn serve_stream(f: &FolderShared, ctx: &Ctx, from: seedwell_sync_prot
                     all.insert(key.clone(), crate::shared::StreamSlot { stream: stream.clone(), used: std::time::Instant::now() });
                     stream
                 }
-                Err(StreamError::Changed) => return fail(ResponseCode::Changed),
+                Err(StreamError::Changed) => {
+                    // An on-demand folder has no watcher on its place: wake a rescan so the new stamp/version is recorded and announced.
+                    f.rescan.notify_one();
+                    return fail(ResponseCode::Changed);
+                }
                 Err(StreamError::Gone) => return fail(ResponseCode::NoSuchFile),
                 Err(_) => return fail(ResponseCode::Generic),
             }
@@ -1732,6 +1736,7 @@ pub(crate) fn serve_stream(f: &FolderShared, ctx: &Ctx, from: seedwell_sync_prot
         Err(StreamError::OutOfOrder) => fail(ResponseCode::Busy),
         Err(StreamError::Changed) => {
             drop_read();
+            f.rescan.notify_one();
             fail(ResponseCode::Changed)
         }
         Err(StreamError::Gone) => fail(ResponseCode::NoSuchFile),

@@ -467,7 +467,12 @@ async fn three_with_c_away() -> (Device, Device, crate::utp::Stopped, FolderId) 
     let id: FolderId = a.h.chat_new("Family", false).await.unwrap().id.parse().unwrap();
     join(&b.h, &a.h, &id, Role::ReadWrite, addr(&a)).await;
     join(&c.h, &a.h, &id, Role::ReadWrite, addr(&a)).await;
+    // Prevent A from racing to dial C back (via Bo's PEX when C restarts), which can replace C's
+    // incoming session on the tie-breaker and spuriously bump A's session counter.
+    a.h.test_dials_left(Some(0));
+    let c_id = c.h.device_id();
     let c = c.stop().await;
+    until(20, "A sees C gone", || !a.h.test_chat_linked(&c_id, &id)).await;
     (a, b, c, id)
 }
 

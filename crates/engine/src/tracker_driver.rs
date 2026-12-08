@@ -266,7 +266,7 @@ pub(crate) fn spawn(
     timing: Box<dyn TimingStore + Send>,
     key: u32,
     hold_until: Option<Millis>,
-) -> TrackerHandle {
+) -> (TrackerHandle, tokio::task::JoinHandle<()>) {
     let cfg = sh.cfg();
     let (numwant, version) = (cfg.numwant, cfg.client_version.clone());
     let wakeups = sh.diag.clone();
@@ -298,8 +298,8 @@ pub(crate) fn spawn(
     };
     let handle = TrackerHandle { tx };
     d.sh.net.set_tracker(handle.clone());
-    tokio::spawn(run(d, rx, version, wakeups));
-    handle
+    let task = tokio::spawn(run(d, rx, version, wakeups));
+    (handle, task)
 }
 
 /// The announce parameters for an encryption policy: prefer = `supportcrypto=1`, require adds
