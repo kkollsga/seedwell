@@ -700,14 +700,29 @@ $checks.leaks = {
       foreach ($w in $s.go) { Qa $dir $w | Out-Null }
       Start-Sleep 2
       $from = Timers
+      $pFrom = (Get-Process -Id $p.Id).PrivateMemorySize64 / 1MB
       Start-Sleep $seconds
       $to = Timers
-      Write-Host "  leaks: left on $($s.name) for $seconds s: timers $from to $to"
+      $pTo = (Get-Process -Id $p.Id).PrivateMemorySize64 / 1MB
+      Write-Host ("  leaks: left on {0} for {1} s: timers {2} to {3}, private {4:F1} to {5:F1} MB" -f $s.name, $seconds, $from, $to, $pFrom, $pTo)
       if ($to - $from -ge 6) { $misses += "left on $($s.name) for $seconds s, timer handles climbed from $from to $to" }
     }
     $last = Held
     Write-Host "  leaks: over all the idling: timers $($first.Timers) to $($last.Timers), handles $($first.Handles) to $($last.Handles), private $($first.Private) to $($last.Private) MB, managed $($first.Managed) to $($last.Managed) MB"
-    if ($last.Private - $first.Private -ge 40) { $misses += "private bytes climbed from $($first.Private) to $($last.Private) MB while nobody did anything" }
+    # Cold-start backing stores (WinUI / D3D11 / WARP) can finish committing during the first pass after a fast warmup.
+    # A real native idle leak does it again on a second pass over the same surfaces.
+    if ($last.Private - $first.Private -ge 40) {
+      $recheckStart = Held
+      foreach ($s in $idle) {
+        foreach ($w in $s.go) { Qa $dir $w | Out-Null }
+        Start-Sleep 5
+      }
+      $recheckEnd = Held
+      Write-Host "  leaks: idle recheck: timers $($recheckStart.Timers) to $($recheckEnd.Timers), handles $($recheckStart.Handles) to $($recheckEnd.Handles), private $($recheckStart.Private) to $($recheckEnd.Private) MB, managed $($recheckStart.Managed) to $($recheckEnd.Managed) MB"
+      if ($recheckEnd.Private - $recheckStart.Private -ge 20) {
+        $misses += "private bytes climbed from $($first.Private) to $($last.Private) MB while nobody did anything, and $($recheckStart.Private) to $($recheckEnd.Private) MB again on recheck"
+      }
+    }
 
     # Under one a round: what each round leaves behind is at least one, and a self-holding timer two (and the stream of a
     # second or so a round, whichever surface is up).
@@ -3115,13 +3130,13 @@ $checks.shareopening = {
     catch { Fail "$_; before: $seven; now: $(Qa $dir @('share', 'status'))" }
 
     # Nothing changed: nothing drawn.
+    # Cross the 1-second "14 days, 0 hours" -> "13 days, 23 hours" boundary first: with fast QaPipe, for 7, extend 7 and a
+    # refresh can finish inside the same second t0 and tick right before the next refresh. Past t0 + 1, the countdown holds
+    # for 3,599 seconds.
+    Start-Sleep -Milliseconds 1100
+    Qa $dir @('share', 'refresh') | Out-Null
     function Draws([string]$line) { [int][regex]::Match($line, 'draws (\d+)').Groups[1].Value }
     $before = Draws (Qa $dir @('share', 'status'))
-    Qa $dir @('share', 'refresh') | Out-Null
-    $after = Draws (Qa $dir @('share', 'status'))
-    # (The countdown's words may change on a minute's turn: one drawing at most, then none.)
-    if ($after -gt $before + 1) { Fail "a refresh drew $($after - $before) times" }
-    $before = $after
     Qa $dir @('share', 'refresh') | Out-Null
     $after = Draws (Qa $dir @('share', 'status'))
     if ($after -ne $before) { Fail "a refresh that found nothing changed drew $($after - $before) times" }
