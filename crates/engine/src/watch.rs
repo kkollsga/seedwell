@@ -60,6 +60,10 @@ struct Pending {
 struct FolderState {
     /// Files that arrived at or before this moment are backlog, not news (`None`: everything is news).
     since: Option<SystemTime>,
+    /// Exact wall clock when this watcher started (used once on the first scan to clamp a
+    /// whole-second rounded baseline that still lies in the future, while recording pre-existing
+    /// files in `seen` so backlog files are never auto-added).
+    started_at: Option<SystemTime>,
     dir_mtime: Option<SystemTime>,
     /// The last listing was made so soon after the folder's mtime that a later change may carry the
     /// same mtime: list again next tick.
@@ -155,6 +159,33 @@ fn is_idle(dir: &Path, st: &mut FolderState) -> bool {
 
 /// One tick for one folder. Blocking (file-system calls); returns the files that settled.
 fn scan(dir: &Path, st: &mut FolderState, now: Instant) -> Vec<Ready> {
+    if let Some(started_at) = st.started_at.take()
+        && st.since.is_some_and(|s| s > started_at)
+    {
+        // `Host::start` / hot-reload rounds `since` up to the next whole second (`unix_secs() + 1`)
+        // so pre-existing files stay backlog across restarts. Without clamping here, any new
+        // `.torrent` dropped within that sub-second window before `since` would be misclassified as
+        // backlog and ignored forever. Record pre-existing files in `seen` and clamp `since` to
+        // `started_at - BASELINE_SLACK` so files arriving right after start are picked up at once.
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for entry in rd.flatten() {
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else { continue };
+                if !is_torrent_name(name) {
+                    continue;
+                }
+                let Ok(md) = entry.metadata() else { continue };
+                if !md.is_file() {
+                    continue;
+                }
+                let path = entry.path();
+                if arrived_at(&path, &md) <= started_at {
+                    st.seen.insert(path, stamp_of(&md));
+                }
+            }
+        }
+        st.since = started_at.checked_sub(BASELINE_SLACK);
+    }
     let Ok(dm) = std::fs::metadata(dir) else {
         // Folder missing or volume unplugged: nothing to do until it is back.
         st.dir_mtime = None;
@@ -242,9 +273,12 @@ fn scan(dir: &Path, st: &mut FolderState, now: Instant) -> Vec<Ready> {
 
 /// Start the watcher task for `folders`.
 pub(crate) fn spawn(h: EngineHandle, folders: Vec<WatchConfig>) -> JoinHandle<()> {
+    let started_at = SystemTime::now();
     tokio::spawn(async move {
-        let mut states: Vec<FolderState> =
-            folders.iter().map(|f| FolderState { since: f.since, ..FolderState::default() }).collect();
+        let mut states: Vec<FolderState> = folders
+            .iter()
+            .map(|f| FolderState { since: f.since, started_at: Some(started_at), ..FolderState::default() })
+            .collect();
         let mut tick = tokio::time::interval(TICK);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -427,5 +461,42 @@ mod tests {
         scan(d.path(), &mut st, t0);
         scan(d.path(), &mut st, t0);
         assert_eq!(st.ticks_since_list, 1);
+    }
+
+    /// The failure (CI `notices` timeout): `Host::start()` persists `since = unix_secs() + 1`
+    /// (up to 1 s in the future). A new `.torrent` dropped right after start — before that next
+    /// whole-second boundary — had `arrived_at + BASELINE_SLACK <= since` and was silently ignored
+    /// forever as backlog. Pre-existing files must stay backlog while any file added right after
+    /// start is picked up immediately.
+    #[test]
+    fn a_file_added_within_the_first_second_after_a_rounded_baseline_is_picked_up() {
+        let d = tempfile::tempdir().unwrap();
+        let old = d.path().join("debian.torrent");
+        std::fs::write(&old, b"d4:infod4:name1:aee").unwrap();
+        std::thread::sleep(Duration::from_millis(25));
+
+        let started = SystemTime::now();
+        // Simulate `baseline_now()` rounding up to a future whole second (+1 s).
+        let rounded_future = started + Duration::from_secs(1);
+        let mut st = FolderState {
+            since: Some(rounded_future),
+            started_at: Some(started),
+            ..FolderState::default()
+        };
+        let t0 = Instant::now();
+        assert!(scan(d.path(), &mut st, t0).is_empty(), "pre-existing file is backlog");
+        assert!(st.pending.is_empty(), "pre-existing file must not enter pending");
+
+        // Drop a new `.torrent` immediately — still well before `rounded_future`.
+        std::thread::sleep(Duration::from_millis(25));
+        let fresh = d.path().join("ubuntu.torrent");
+        std::fs::write(&fresh, b"d4:infod4:name1:bee").unwrap();
+        assert!(SystemTime::now() < rounded_future, "test precondition: still inside the rounded future second");
+
+        assert!(scan(d.path(), &mut st, t0 + Duration::from_secs(2)).is_empty());
+        assert!(st.pending.keys().any(|p| p.ends_with("ubuntu.torrent")), "fresh file must not be treated as backlog");
+        let ready = scan(d.path(), &mut st, t0 + Duration::from_secs(4));
+        assert_eq!(ready.len(), 1);
+        assert!(ready[0].path.ends_with("ubuntu.torrent"));
     }
 }
