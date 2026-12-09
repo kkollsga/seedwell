@@ -1071,6 +1071,10 @@ pub struct FileInfo {
     pub padding: bool,
     /// Payload bytes served from this file since the torrent went live (0 for a resting torrent).
     pub uploaded: u64,
+    /// True when this file is already at its final saved path (either staging is not active or this
+    /// file has already finished and moved out of `incomplete/`). False while it still lives in
+    /// `incomplete/` or is still being moved.
+    pub at_final: bool,
 }
 
 /// An announce URL that may hold a passkey: `Debug` hides it, only [`SecretUrl::reveal`] returns it.

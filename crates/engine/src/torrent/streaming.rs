@@ -32,13 +32,16 @@ impl Torrent {
         let Some(m) = self.meta.as_ref() else {
             return Err(if self.meta_fetch.is_some() { OpenError::NoMetadata } else { OpenError::NotReady });
         };
-        if self.ctx.disk.get().is_none() {
+        let Some(d) = self.ctx.disk.get() else {
             return Err(OpenError::NotReady);
-        }
+        };
         if file >= m.layout.file_count() || m.layout.file_is_padding(file) || m.layout.file_len(file) == 0 {
             return Err(OpenError::BadFile(format!("the torrent has no streamable file {file}")));
         }
-        if m.picker.is_none() {
+        // Only treat the file as complete (local-file playback) once it is both 100% verified and
+        // already at its final location; while still moving from `incomplete/` to final, stream it
+        // seamlessly through storage so playback never breaks.
+        if m.picker.is_none() && (!m.staged || d.handle.is_placed(file)) {
             return Err(OpenError::Complete);
         }
         let name = match m.layout.file_path(file) {

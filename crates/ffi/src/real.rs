@@ -2004,7 +2004,7 @@ mod files_done_tests {
     use super::*;
 
     fn f(len: u64, done: u64, p: eng::FilePriority) -> eng::FileInfo {
-        eng::FileInfo { path: "x".into(), length: len, done, priority: p, padding: false, uploaded: 0 }
+        eng::FileInfo { path: "x".into(), length: len, done, priority: p, padding: false, uploaded: 0, at_final: true }
     }
 
     #[test]

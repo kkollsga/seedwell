@@ -178,7 +178,7 @@ impl Session {
         for p in plans {
             out.push(p.to_save.join(&p.name));
             if p.from_stage_dir.is_some() {
-                out.push(p.to_stage_root.as_ref().map_or_else(|| p.to_save.join(".incomplete"), |r| r.join(crate::util::hex(id))));
+                out.push(p.to_stage_root.as_ref().map_or_else(|| p.to_save.join(".incomplete"), |r| crate::util::stage_dir(r, id)));
             }
             out.extend(p.reserved.iter().cloned());
         }
@@ -221,8 +221,8 @@ impl Session {
         if c.want == Want::Error && c.has2(G_MISSING) {
             return Err("its files are missing".into());
         }
-        // Between "all wanted data is in" and "the files reached their place" the data is in motion.
-        if c.has(F_STAGED) && c.finished() {
+        // Between "all wanted data is in" and "the wanted files reached their place" the data is in motion.
+        if c.unmoved() && c.finished() {
             return Err(FINISHING.into());
         }
         Ok(())
@@ -237,6 +237,7 @@ impl Session {
             opts: self.opts_of(c),
             placed: c.placed(),
             staged: c.has(F_STAGED),
+            wanted_placed: c.has2(G_WANTED_PLACED),
             save_path: self.save_path(c),
             stage_dir: self.staging_for(c),
             pinned: c.has2(G_PINNED),
@@ -587,6 +588,32 @@ impl Session {
             return;
         }
         self.mark_record(id);
+        // If a partial torrent with staged edge files moved its placed final files, update its
+        // partial-move journal to the new layout's placement digest so restarts trust them without rehashing.
+        if plan.kind == crate::api::MoveKind::Finished
+            && let Some(stage) = &plan.from_stage_dir
+            && stage.is_dir()
+        {
+            let n = plan.layout_new.file_count();
+            let placed_files: Vec<bool> = (0..n)
+                .map(|i| {
+                    if plan.layout_new.file_is_padding(i) {
+                        return false;
+                    }
+                    if plan.dst.get(i).and_then(Option::as_ref).is_some() {
+                        return true;
+                    }
+                    let p = match plan.layout_new.file_path(i) {
+                        seedwell_storage::PathRef::Relative(rel) => plan.to_save.join(rel),
+                        seedwell_storage::PathRef::Absolute(abs) => PathBuf::from(abs),
+                    };
+                    std::fs::symlink_metadata(&p)
+                        .is_ok_and(|m| m.is_file() && m.len() == plan.layout_new.file_len(i))
+                })
+                .collect();
+            let part = stage.join(format!("{}.p.journal", crate::util::hex(&id)));
+            let _ = seedwell_storage::write_placed_journal(&part, n, plan.layout_new.placement_digest(), &placed_files);
+        }
         // From here on the record points at the new place: the move can only go forward. The
         // running actor is told; if it cannot switch (or is gone) it is restarted from the record,
         // and only then does the exec task go on to delete the old files.
@@ -891,16 +918,40 @@ async fn exec(c: ExecCtx) -> ExecEnd {
         };
         let own_live = own.is_some();
         let handle = own.unwrap_or_else(|| {
-            sh.disk.add_torrent(
+            let hybrid = plan.kind == MoveKind::Finished && plan.from_stage_dir.as_ref().is_some_and(|d| d.is_dir());
+            let h = sh.disk.add_torrent(
                 plan.layout_old.clone(),
                 TorrentConfig {
                     root: plan.from_save.clone(),
                     staging: plan.from_stage_dir.clone(),
                     mode: Mode::Seed,
-                    location: if plan.kind == MoveKind::Incomplete { Location::Staging } else { Location::Final },
+                    location: if plan.kind == MoveKind::Incomplete || hybrid { Location::Staging } else { Location::Final },
                     preallocate: false,
                 },
-            )
+            );
+            if hybrid {
+                // A partial torrent has placed wanted files at `from_save` and edge/unplaced files
+                // in `from_stage_dir`: tell storage which files live at `from_save` so boundary
+                // pieces hash cleanly from both locations without `MissingData`.
+                let n = plan.layout_old.file_count();
+                let placed: Vec<bool> = (0..n)
+                    .map(|i| {
+                        if plan.layout_old.file_is_padding(i) {
+                            return false;
+                        }
+                        if plan.dst.get(i).and_then(Option::as_ref).is_some() {
+                            return true;
+                        }
+                        let p = match plan.layout_old.file_path(i) {
+                            seedwell_storage::PathRef::Relative(rel) => plan.from_save.join(rel),
+                            seedwell_storage::PathRef::Absolute(abs) => PathBuf::from(abs),
+                        };
+                        std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_file())
+                    })
+                    .collect();
+                h.set_placed(placed);
+            }
+            h
         });
         // A running torrent that is not complete may still write (a skipped file ticked in the
         // middle of the move): hold its writes from before the first rename until the switch is
@@ -1004,12 +1055,25 @@ async fn exec(c: ExecCtx) -> ExecEnd {
         if faulted(MOVE_STEP_BEFORE_COMMIT) {
             return ExecEnd::Crashed;
         }
-        // An abandoned finalize journal of the old staging folder is not needed any more.
+        // Move the partial-move journal (recording files already placed at Final) to the new
+        // staging folder, and discard any abandoned full-finalize journal in the old one.
         if plan.kind == MoveKind::Incomplete
             && let Some(old) = &plan.from_stage_dir {
                 let hex = crate::util::hex(&id);
                 let _ = std::fs::remove_file(old.join(format!("{hex}.journal")));
-                let _ = std::fs::remove_file(old.join(format!("{hex}.p.journal")));
+                let old_part = old.join(format!("{hex}.p.journal"));
+                if old_part.is_file() {
+                    let new_stage = plan
+                        .to_stage_root
+                        .as_ref()
+                        .map_or_else(|| plan.to_save.join(".incomplete"), |r| crate::util::stage_dir(r, &id));
+                    let new_part = new_stage.join(format!("{hex}.p.journal"));
+                    if new_part != old_part {
+                        let _ = std::fs::create_dir_all(&new_stage);
+                        let _ = std::fs::copy(&old_part, &new_part);
+                    }
+                    let _ = std::fs::remove_file(&old_part);
+                }
             }
         if let Ok(p) = h.relocate_commit(journal, Some(plan.stop_at.clone())) {
             // An error here leaves old files behind; the new place is in force and the journal
@@ -1071,15 +1135,11 @@ impl Session {
         for i in 0..mi.file_count() {
             let Some(Some(cur)) = pl.files.get(i).cloned() else { continue };
             let proper = organize::proper_edge(&cur);
+            // Never create new `.seedwell-partial` folders in the final location: partial/edge
+            // files live under `incomplete/.<torrent>/`. Only un-hide legacy `.seedwell-partial`
+            // entries when they are no longer skipped edge files.
             let hide = prios[i] == 0 && edge[i];
-            if hide {
-                // Only a file that was never written moves out of the library's sight.
-                if cur == proper && !exists(&cur) {
-                    pl.files[i] = Some(organize::hidden_edge(&proper));
-                    absent.push(cur);
-                    changed = true;
-                }
-            } else if cur != proper {
+            if !hide && cur != proper {
                 if exists(&cur) {
                     let target = if exists(&proper) {
                         PathBuf::from(seedwell_classify::unique_path(&proper.to_string_lossy(), |c| exists(std::path::Path::new(c))))

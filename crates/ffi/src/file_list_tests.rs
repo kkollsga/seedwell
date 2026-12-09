@@ -661,4 +661,85 @@ fn filter_supports_percent_and_size_numeric_ranges() {
     assert_eq!(names(&l).len(), 5, "incomplete >5m is ignored until unit completes");
     l.set_filter("t".into(), ">10%<2".into());
     assert_eq!(names(&l), ["Pack", "dr_no.mkv", "dr_no_sample.mkv", "tomorrow_never_dies.mkv"]);
+
+    // `+`-prefixed numeric OR branch (`<5% +>90%`) ORs the two ranges instead of ANDing them.
+    l.set_filter("t".into(), "<5% +>90%".into());
+    assert_eq!(names(&l), ["Pack", "tiny.nfo", "tomorrow_never_dies.mkv"]);
+}
+
+/// Failure: clicking a folder's collapse chevron or pressing Left Arrow did nothing while a file filter
+/// was active because filtered rendering forced every folder open and ignored user collapse toggles.
+#[test]
+fn folders_can_be_collapsed_and_expanded_while_filter_is_active() {
+    let files = vec![
+        file(0, "James Bond/Dr No (1962).mkv", 1_000, 0, Normal),
+        file(1, "James Bond/Moonraker (1979).mkv", 1_000, 0, Normal),
+        file(2, "James Bond/Tomorrow Never Dies (1997).mkv", 1_000, 0, Normal),
+    ];
+    let l = FileLists::new(FileListPlace::Window);
+    l.expand("t".into());
+    l.loaded("t".into(), Some(files), 0);
+
+    // Filter to two films: parent folder starts expanded.
+    l.set_filter("t".into(), "no +moonraker".into());
+    assert_eq!(names(&l), ["James Bond", "Dr No (1962).mkv", "Moonraker (1979).mkv"]);
+    let folder = node(&l, "James Bond");
+    assert!(l.view("t".into(), false).unwrap().rows[0].file.is_open);
+
+    // Clicking the folder chevron collapses it while keeping the filter active.
+    l.toggle_folder("t".into(), folder);
+    assert_eq!(names(&l), ["James Bond"]);
+    assert!(!l.view("t".into(), false).unwrap().rows[0].file.is_open);
+
+    // Clicking again re-expands it to the filtered matches.
+    l.toggle_folder("t".into(), folder);
+    assert_eq!(names(&l), ["James Bond", "Dr No (1962).mkv", "Moonraker (1979).mkv"]);
+    assert!(l.view("t".into(), false).unwrap().rows[0].file.is_open);
+
+    // Left Arrow collapses the selected folder while filtered; Right Arrow re-expands it.
+    l.click("t".into(), folder, false, false);
+    assert!(l.left().handled);
+    assert_eq!(names(&l), ["James Bond"]);
+    assert!(l.right());
+    assert_eq!(names(&l), ["James Bond", "Dr No (1962).mkv", "Moonraker (1979).mkv"]);
+
+    // Collapsing while filtered does not corrupt the pre-filter open state once the filter is cleared.
+    l.toggle_folder("t".into(), folder);
+    assert_eq!(names(&l), ["James Bond"]);
+    l.set_filter("t".into(), String::new());
+    assert_eq!(
+        names(&l),
+        ["James Bond", "Dr No (1962).mkv", "Moonraker (1979).mkv", "Tomorrow Never Dies (1997).mkv"]
+    );
+}
+
+/// Failure: `no +moonraker +"tomorrow never dies"` failed to match all 3 movies when typed with macOS
+/// smart quotes (`“`/`”`), spaces after `+`, dot/underscore scene names, or unquoted multi-word OR branches.
+#[test]
+fn plus_or_matches_three_movies_with_smart_quotes_spaces_and_scene_names() {
+    let files = vec![
+        file(0, "James.Bond/01.Dr.No.1962.1080p.mkv", 1_000, 0, Normal),
+        file(1, "James.Bond/03.Goldfinger.1964.1080p.mkv", 1_000, 0, Normal),
+        file(2, "James.Bond/11.Moonraker.1979.1080p.mkv", 1_000, 0, Normal),
+        file(3, "James.Bond/18.Tomorrow.Never.Dies.1997.1080p.mkv", 1_000, 0, Normal),
+    ];
+    let l = FileLists::new(FileListPlace::Window);
+    l.expand("t".into());
+    l.loaded("t".into(), Some(files), 0);
+
+    let expected = [
+        "James.Bond",
+        "01.Dr.No.1962.1080p.mkv",
+        "11.Moonraker.1979.1080p.mkv",
+        "18.Tomorrow.Never.Dies.1997.1080p.mkv",
+    ];
+    for query in [
+        "no +moonraker +\"tomorrow never dies\"",
+        "no +moonraker +\u{201C}tomorrow never dies\u{201D}",
+        "no + moonraker + \"tomorrow never dies\"",
+        "dr no +moonraker +tomorrow never dies",
+    ] {
+        l.set_filter("t".into(), query.into());
+        assert_eq!(names(&l), expected, "query: {query}");
+    }
 }

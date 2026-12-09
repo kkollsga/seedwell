@@ -68,10 +68,15 @@ async fn a_category_can_stage_in_its_own_incomplete_folder() {
     n.h.add_torrent_file(t1.bytes.clone(), AddOptions { category: Some(Category::Software), peers: vec![s1.addr()], ..Default::default() }).await.unwrap();
     n.h.add_torrent_file(t2.bytes.clone(), AddOptions { category: Some(Category::Other), peers: vec![s2.addr()], ..Default::default() }).await.unwrap();
     wait_for("both stage", 30, || async {
-        (soft_inc.join(hex_of(&t1.id)).exists() && inc.join(hex_of(&t2.id)).exists()).then_some(())
+        (soft_inc.join(seedwell_engine::util::stage_dir_name(&t1.id)).exists()
+            && inc.join(seedwell_engine::util::stage_dir_name(&t2.id)).exists())
+        .then_some(())
     })
     .await;
-    assert!(!inc.join(hex_of(&t1.id)).exists() && !soft_inc.join(hex_of(&t2.id)).exists());
+    assert!(
+        !inc.join(seedwell_engine::util::stage_dir_name(&t1.id)).exists()
+            && !soft_inc.join(seedwell_engine::util::stage_dir_name(&t2.id)).exists()
+    );
     wait_done_h(&n.h, &t1.id, 60).await;
     wait_done_h(&n.h, &t2.id, 60).await;
     wait_for("finalized", 30, || async { lib.join("Default/app-one/sub/two.bin").exists().then_some(()) }).await;
@@ -101,7 +106,7 @@ async fn a_running_download_keeps_its_staging_folder_when_the_setting_changes() 
     wait_done_h(&n.h, &t.id, 60).await;
     wait_for("finalized", 30, || async { dl.join("keepstage/sub/two.bin").exists().then_some(()) }).await;
     t.verify(&dl, &[]);
-    assert!(!new_inc.join(hex_of(&t.id)).exists(), "the new folder was never used for it");
+    assert!(!new_inc.join(seedwell_engine::util::stage_dir_name(&t.id)).exists(), "the new folder was never used for it");
 }
 
 /// A plain folder keeps the torrent's own layout below it; a rule's folder beats the category's,

@@ -97,8 +97,9 @@ static class RowCommands
                     var title = it.Title;
                     item.Click += async (_, _) =>
                     {
-                        // Remove and Remove and Delete Files ask first, in the core's words. An async void handler must not
-                        // let an exception out (it would end the app): one that stops the question also stops the removal.
+                        // Remove and Remove and Delete Files ask first, in the core's words (plain Remove on errored
+                        // transfers skips confirmation). An async void handler must not let an exception out (it would
+                        // end the app): one that stops the question also stops the removal.
                         if (remove is not null && command is RowCommand.Remove or RowCommand.RemoveAndDeleteFiles)
                         {
                             remove(rows, command is RowCommand.RemoveAndDeleteFiles);
@@ -106,8 +107,10 @@ static class RowCommands
                         }
                         try
                         {
+                            var deleteFiles = command is RowCommand.RemoveAndDeleteFiles;
                             if (command is RowCommand.Remove or RowCommand.RemoveAndDeleteFiles
-                                && !await ConfirmRemove(root, rows, command is RowCommand.RemoveAndDeleteFiles))
+                                && SeedwellFfiMethods.RemovalNeedsConfirmation(rows, deleteFiles)
+                                && !await ConfirmRemove(root, rows, deleteFiles))
                             {
                                 return;
                             }

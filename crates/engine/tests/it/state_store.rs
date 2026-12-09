@@ -46,6 +46,7 @@ fn rec(t: &TestTorrent, dir: &std::path::Path) -> TorrentRecord {
         goal_user: false,
         added_complete: false,
         staged: false,
+        wanted_placed: false,
         complete: false,
         placed: Placed::No,
         last_activity: 0,

@@ -75,6 +75,7 @@ fn record(t: &TestTorrent, dir: &std::path::Path, announce: Option<String>) -> T
         goal_user: false,
         added_complete: false,
         staged: false,
+        wanted_placed: false,
         complete: false,
         placed: seedwell_engine::persist::Placed::No,
         last_activity: 0,

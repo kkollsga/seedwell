@@ -33,6 +33,9 @@ pub(crate) const G_UNVERIFIED: u16 = 32;
 pub(crate) const G_CAT_USER: u16 = 64;
 /// Files live at recorded per-file paths (`Store::load_placement`).
 pub(crate) const G_PLACED: u16 = 128;
+/// All currently wanted files have been placed at their final location while `F_STAGED` stays set
+/// so skipped or later-enabled files continue staging in `incomplete/`.
+pub(crate) const G_WANTED_PLACED: u16 = 256;
 /// The trackers are failing (the cause of `error_since`, or one of its causes).
 pub(crate) const G_TRACKER_ERR: u16 = 4096;
 /// The role last handed to the tracker driver was Seeding / SeedingDormant (both clear = Downloading).
@@ -229,6 +232,11 @@ impl ColdTorrent {
         self.complete() || self.has(F_WANTED_DONE)
     }
 
+    /// True when the torrent has staged wanted files that have not yet reached their final place.
+    pub(crate) fn unmoved(&self) -> bool {
+        self.has(F_STAGED) && !self.has2(G_WANTED_PLACED)
+    }
+
     /// Needs a download slot: has metadata, not finished with the wanted files.
     pub(crate) fn wants_slot(&self) -> bool {
         self.want == Want::Active
@@ -394,6 +402,7 @@ impl ColdTorrent {
             goal_user: self.has2(G_GOAL_USER),
             added_complete: self.has(F_ADDED_COMPLETE),
             staged: self.has(F_STAGED),
+            wanted_placed: self.has2(G_WANTED_PLACED),
             complete: self.complete(),
             placed: self.placed(),
             last_activity: u64::from(self.last_activity),

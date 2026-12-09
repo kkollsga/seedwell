@@ -512,12 +512,17 @@ pub(crate) fn build(c: &CardInputs) -> InfoCardModel {
         Some(i) => [Some(general(c, i)), Some(peers(c, i)), trackers(c, i), Some(goal(c, i))].into_iter().flatten().collect(),
         None => Vec::new(),
     };
+    let (remove_title, remove_help) = if crate::removal::has_error(row) {
+        ("Remove", "Remove this torrent from Seedwell; keeps the files")
+    } else {
+        ("Remove…", "Remove this torrent from Seedwell; asks under its row first, and keeps the files")
+    };
     let buttons = vec![
         button(REVEAL, concat!("Show the downloaded files in ", file_manager!()), InfoCommand::Reveal),
         InfoButton {
             destructive: true,
             closes_card: true,
-            ..button("Remove…", "Remove this torrent from Seedwell; asks under its row first, and keeps the files", InfoCommand::Remove)
+            ..button(remove_title, remove_help, InfoCommand::Remove)
         },
     ];
     let signature = sections

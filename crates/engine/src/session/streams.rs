@@ -122,7 +122,7 @@ impl Session {
                 selected = true;
             }
         let e = self.table.get(&id).ok_or(EngineError::NotFound)?;
-        if e.cold.complete() {
+        if e.cold.complete() && !e.cold.has(super::cold::F_STAGED) {
             return Ok(Prepared::Complete { selected });
         }
         // Streaming is an explicit user action: it resumes a paused torrent and jumps the queue.

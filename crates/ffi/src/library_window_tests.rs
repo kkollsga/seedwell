@@ -265,6 +265,39 @@ fn the_buttons_cancel_and_remove() {
     assert!(!m.list.unwrap().groups.iter().flat_map(|g| &g.rows).any(|r| r.id == first.id), "removed");
 }
 
+/// Failure: clicking Remove or pressing Delete on an errored torrent opened a confirmation strip instead of
+/// removing immediately, or Remove and Delete Files skipped confirmation on an errored torrent.
+#[test]
+fn errored_torrent_removes_immediately_without_confirmation_unless_deleting_files() {
+    let (core, _d) = mock();
+    let lib = library(&core);
+    lib.set_open(true);
+    lib.select_place(LibraryPlace::Sharing);
+    let m = lib.model(NOW_MS);
+    let dead = m
+        .list
+        .as_ref()
+        .unwrap()
+        .groups
+        .iter()
+        .flat_map(|g| &g.rows)
+        .find(|r| r.transfer.seed_group == Some(SeedGroup::Dead) || r.transfer.seed_group == Some(SeedGroup::Error))
+        .expect("mock has a dead or errored sharing torrent")
+        .transfer
+        .clone();
+
+    // Remove and Delete Files still asks for confirmation.
+    lib.ask_removal(vec![dead.clone()], true);
+    assert!(lib.model(NOW_MS).removal.is_some(), "Delete Files must still confirm");
+    lib.cancel_removal();
+
+    // Plain Remove acts immediately with no confirmation strip.
+    lib.ask_removal(vec![dead.clone()], false);
+    let m = lib.model(NOW_MS);
+    assert!(m.removal.is_none(), "no confirmation strip for errored torrent");
+    assert!(!m.list.unwrap().groups.iter().flat_map(|g| &g.rows).any(|r| r.id == dead.id), "errored torrent removed immediately");
+}
+
 // MARK: Keys
 
 #[test]

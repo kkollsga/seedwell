@@ -38,6 +38,7 @@ impl Torrent {
             self.handle(m).await;
         }
         self.connect_more(now);
+        self.queue_completed_wanted_files();
         self.maybe_finalize();
     }
 
@@ -72,12 +73,16 @@ impl Torrent {
     ) -> Result<(), String> {
         let (Some(d), Some(m)) = (self.ctx.disk.get(), self.meta.as_mut()) else { return Err("storage is not attached".into()) };
         let ops = !renames.is_empty() || !absent.is_empty();
-        if ops && self.finalizing {
-            // The finished files are being moved out of staging with the old layout's paths.
+        if self.finalizing || self.moving_file.is_some() {
+            // Finished files are being moved out of staging with the old layout's paths.
             return Err(super::SWITCH_BUSY.into());
         }
         let stage = staging.clone().filter(|_| m.staged);
-        d.handle.set_paths(save_path.clone(), stage);
+        if m.staged {
+            d.handle.set_paths_preserving_placed(save_path.clone(), stage);
+        } else {
+            d.handle.set_paths(save_path.clone(), stage);
+        }
         if ops {
             let call = self.cfg.edge_hook.clone().map(|h| move || (h.0)());
             let r = d.handle.switch_layout_renaming(
@@ -466,6 +471,22 @@ impl Torrent {
         }
         self.counters.set_left(pk.left_bytes());
         let done = pk.wanted_done();
+        let newly_done_files: Vec<u32> = if m.staged && !self.finalizing {
+            let have = pk.have();
+            let disk = self.ctx.disk.get();
+            m.layout
+                .files_of_piece(piece)
+                .filter(|&i| {
+                    !m.layout.file_is_padding(i)
+                        && m.file_prio.get(i).copied().unwrap_or(2) > 0
+                        && !disk.is_some_and(|d| d.handle.is_placed(i))
+                        && m.layout.pieces_of_file(i).all(|p| have.has(p))
+                })
+                .map(|i| i as u32)
+                .collect()
+        } else {
+            Vec::new()
+        };
         self.contrib.remove(&piece);
         self.resume_dirty = true;
         self.last_demand = Instant::now();
@@ -484,8 +505,15 @@ impl Torrent {
         }
         self.publish_stats();
         if done && !self.finished_reported {
+            for f in newly_done_files {
+                self.enqueue_file_move(f);
+            }
             self.on_wanted_done();
         } else {
+            for f in newly_done_files {
+                self.enqueue_file_move(f);
+            }
+            self.pump_file_moves();
             self.refresh_all_interest();
         }
     }
@@ -572,84 +600,239 @@ impl Torrent {
     }
 
     /// Everything wanted is on disk (all pieces, or every wanted file when some are skipped) and
-    /// the data still sits in `.incomplete`: move it to its place.
+    /// the data still sits in `incomplete/.<torrent>/`: move finished wanted files to their place.
     pub(super) fn maybe_finalize(&mut self) {
         let staged = self.meta.as_ref().is_some_and(|m| m.staged);
         if !staged || self.finalizing {
             return;
         }
-        if self.complete() || self.live.wanted_done.load(Ordering::Relaxed) {
+        if self.complete() {
+            if self.moving_file.is_some() {
+                // Let the single in-flight per-file move finish first; `on_file_moved` will call
+                // `begin_finalize`.
+                self.pending_file_moves.clear();
+                return;
+            }
+            self.pending_file_moves.clear();
             self.begin_finalize();
+        } else if self.live.wanted_done.load(Ordering::Relaxed) {
+            self.deferred_file_moves.clear();
+            self.pending_move_fault = None;
+            self.queue_completed_wanted_files();
+            self.pump_file_moves();
+            self.maybe_finish_partial_finalize();
         }
     }
 
-    /// A storage handle whose layout leaves out the skipped files that were never written, so
-    /// the move does not trip over files that do not exist (SPEC 7A.1: junk starts unchecked).
-    /// Skipped files that do exist (the edge of a piece reached into them) are moved with the rest.
-    fn partial_finalize_handle(&self) -> Option<seedwell_storage::TorrentHandle> {
-        use std::path::{Path, PathBuf};
-        use seedwell_storage::{FilePath, FileSpec, Layout, Location, PathRef, TorrentConfig};
-        let (m, d) = (self.meta.as_ref()?, self.ctx.disk.get()?);
-        let mut files = Vec::with_capacity(m.layout.file_count());
+    fn enqueue_file_move(&mut self, file: u32) {
+        if self.moving_file == Some(file)
+            || self.pending_file_moves.contains(&file)
+            || self.deferred_file_moves.contains(&file)
+        {
+            return;
+        }
+        self.pending_file_moves.push_back(file);
+    }
+
+    /// Queue every wanted file whose pieces are all verified (including 0-byte wanted files) that
+    /// is still in staging.
+    pub(super) fn queue_completed_wanted_files(&mut self) {
+        let Some(m) = &self.meta else { return };
+        if !m.staged || self.finalizing || self.complete() {
+            return;
+        }
+        let Some(d) = self.ctx.disk.get() else { return };
+        let have = m.picker.as_ref().map(|p| p.have());
+        let wanted_done = self.live.wanted_done.load(Ordering::Relaxed);
+        let mut to_queue = Vec::new();
         for i in 0..m.layout.file_count() {
-            let skipped = m.file_prio.get(i).copied().unwrap_or(2) == 0;
-            let present = skipped
-                && d.handle.file_path(i as u32, Location::Staging).map(|p| p.exists()).unwrap_or(false);
-            let path = match m.layout.file_path(i) {
-                PathRef::Relative(s) => FilePath::Relative(
-                    Path::new(s).components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect(),
-                ),
-                PathRef::Absolute(s) => FilePath::Absolute(PathBuf::from(s)),
+            if m.layout.file_is_padding(i) || m.file_prio.get(i).copied().unwrap_or(2) == 0 {
+                continue;
+            }
+            if d.handle.is_placed(i) {
+                continue;
+            }
+            let len = m.layout.file_len(i);
+            let ready = if len == 0 {
+                wanted_done
+            } else {
+                have.is_some_and(|h| m.layout.pieces_of_file(i).all(|p| h.has(p)))
             };
-            files.push(FileSpec {
-                path,
-                length: m.layout.file_len(i),
-                is_padding: m.layout.file_is_padding(i) || (skipped && !present),
-            });
+            if ready {
+                to_queue.push(i as u32);
+            }
         }
-        let layout = Layout::new(m.piece_len, m.total_len, m.piece_count, files).ok()?;
-        Some(self.sh.disk.add_torrent(
-            Arc::new(layout),
-            TorrentConfig {
-                root: self.save_path.clone(),
-                staging: self.staging.clone().or_else(|| Some(self.save_path.join(".incomplete"))),
-                mode: Mode::Download,
-                location: Location::Staging,
-                preallocate: false,
-            },
-        ))
+        for f in to_queue {
+            self.enqueue_file_move(f);
+        }
+        self.pump_file_moves();
     }
 
-    /// Move the finished files out of `.incomplete` without blocking the actor.
+    /// True when every non-padding wanted file is already at `Location::Final`.
+    fn all_wanted_placed(&self) -> bool {
+        let Some(m) = &self.meta else { return false };
+        if !m.staged {
+            return true;
+        }
+        let Some(d) = self.ctx.disk.get() else { return false };
+        (0..m.layout.file_count()).all(|i| {
+            m.layout.file_is_padding(i)
+                || m.file_prio.get(i).copied().unwrap_or(2) == 0
+                || d.handle.is_placed(i)
+        })
+    }
+
+    /// Start moving the next queued completed wanted file from `incomplete/.<torrent>/` to its
+    /// final path. Runs without pausing uploads, writes to other files, or active streams.
+    pub(super) fn pump_file_moves(&mut self) {
+        if self.shutting_down || self.finalizing || self.moving_file.is_some() || self.disk_blocked {
+            return;
+        }
+        let Some(d) = self.ctx.disk.get() else { return };
+        let Some(m) = &self.meta else { return };
+        if !m.staged {
+            self.pending_file_moves.clear();
+            return;
+        }
+        // When all wanted pieces are finished and multiple wanted files remain to move, pass the
+        // full batch to the maintenance task so combined room is checked off the actor thread
+        // before creating or copying any file.
+        let batch_check: Vec<u32> = if self.live.wanted_done.load(Ordering::Relaxed) && self.pending_file_moves.len() > 1 {
+            self.pending_file_moves
+                .iter()
+                .copied()
+                .filter(|&f| {
+                    let idx = f as usize;
+                    idx < m.layout.file_count()
+                        && !m.layout.file_is_padding(idx)
+                        && m.file_prio.get(idx).copied().unwrap_or(2) > 0
+                        && !d.handle.is_placed(idx)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        while let Some(file) = self.pending_file_moves.pop_front() {
+            let idx = file as usize;
+            if idx >= m.layout.file_count()
+                || m.layout.file_is_padding(idx)
+                || m.file_prio.get(idx).copied().unwrap_or(2) == 0
+                || d.handle.is_placed(idx)
+            {
+                continue;
+            }
+            let handle = d.handle.clone();
+            let (_, part) = self.move_journals();
+            let opts = seedwell_storage::FinalizeOptions {
+                force_copy: self.cfg.force_copy_moves,
+                reserve_bytes: crate::space::RESERVE,
+                free_space: self.cfg.smart_add.free_space_override,
+                ..Default::default()
+            };
+            let tx = self.tx.clone();
+            let save = self.save_path.clone();
+            self.moving_file = Some(file);
+            tokio::spawn(async move {
+                let r = async {
+                    if batch_check.len() > 1 {
+                        handle.check_move_room(batch_check, opts.clone())?.await?;
+                    }
+                    handle.move_file_to_final(file, part, opts)?.await
+                }
+                .await
+                .map_err(|e| finalize_fault(&save, e));
+                let _ = tx.send(TorrentMsg::FileMoved { file, result: r }).await;
+            });
+            return;
+        }
+    }
+
+    pub(super) fn on_file_moved(&mut self, file: u32, r: Result<bool, (crate::peer::FaultKind, String)>) {
+        self.moving_file = None;
+        if self.shutting_down {
+            self.pending_file_moves.clear();
+            return;
+        }
+        match r {
+            Ok(_) => {
+                self.deferred_file_moves.remove(&file);
+                if self.complete() && self.meta.as_ref().is_some_and(|m| m.staged) && !self.finalizing {
+                    self.pending_file_moves.clear();
+                    self.begin_finalize();
+                    return;
+                }
+                self.pump_file_moves();
+                self.maybe_finish_partial_finalize();
+            }
+            Err(_) if !self.live.wanted_done.load(Ordering::Relaxed) => {
+                // While the download is still running in `incomplete/`, do not halt it because one
+                // file's destination refused a move (full/read-only/away): keep moving other files
+                // that can move and retry this file once all wanted pieces are safely downloaded.
+                self.deferred_file_moves.insert(file);
+                self.pump_file_moves();
+            }
+            Err((kind, message)) => {
+                self.pending_move_fault.get_or_insert((kind, message));
+                self.pump_file_moves();
+                if self.moving_file.is_none()
+                    && let Some((k, msg)) = self.pending_move_fault.take()
+                {
+                    if k == crate::peer::FaultKind::Blocked {
+                        self.on_disk_blocked(msg);
+                    } else {
+                        self.report(TorrentReport::Fault { kind: k, message: msg });
+                    }
+                }
+            }
+        }
+    }
+
+    fn maybe_finish_partial_finalize(&mut self) {
+        if self.finalizing
+            || self.moving_file.is_some()
+            || !self.pending_file_moves.is_empty()
+            || self.complete()
+            || self.partial_finalized_reported
+            || !self.live.wanted_done.load(Ordering::Relaxed)
+            || !self.meta.as_ref().is_some_and(|m| m.staged)
+        {
+            return;
+        }
+        if let Some((k, msg)) = self.pending_move_fault.take() {
+            if k == crate::peer::FaultKind::Blocked {
+                self.on_disk_blocked(msg);
+            } else {
+                self.report(TorrentReport::Fault { kind: k, message: msg });
+            }
+            return;
+        }
+        if !self.all_wanted_placed() {
+            return;
+        }
+        // If no partial/edge data files remain in staging, remove our journals and prune the
+        // staging folder (only pruning a shared `<save>/.incomplete` if no sibling torrent's
+        // journals remain there).
+        let staging = self.staging.clone().unwrap_or_else(|| self.save_path.join(".incomplete"));
+        let shared_default = staging == self.save_path.join(".incomplete");
+        if staging.is_dir() && !staging_has_data_files(&staging) {
+            let (full, part) = self.move_journals();
+            let _ = std::fs::remove_file(&part);
+            let _ = std::fs::remove_file(&full);
+            if !shared_default || !staging_has_any_journal(&staging) {
+                seedwell_storage::prune_empty_staging(&staging);
+            }
+        }
+        self.partial_finalized_reported = true;
+        self.report(TorrentReport::Finalized { keep_staged: true });
+    }
+
+    /// Move all remaining files of a 100%-complete torrent out of `.incomplete` without blocking the actor.
     pub(super) fn begin_finalize(&mut self) {
         let Some(d) = self.ctx.disk.get() else { return };
         self.ctx.hold_uploads.store(true, Ordering::Relaxed);
         self.finalizing = true;
-        let partial = !self.complete();
-        let handle = if partial {
-            match self.partial_finalize_handle() {
-                Some(h) => h,
-                None => {
-                    self.finalizing = false;
-                    self.ctx.hold_uploads.store(false, Ordering::Relaxed);
-                    self.report(TorrentReport::Fault { kind: crate::peer::FaultKind::Other, message: "cannot plan the move of the finished files".into() });
-                    return;
-                }
-            }
-        } else {
-            d.handle.clone()
-        };
+        let handle = d.handle.clone();
         let (full, part) = self.move_journals();
-        // A partial move's journal is kept from run to run, whatever is skipped now: it says which files a move put at
-        // their final place, and the next start trusts those without a recheck (a run that stops before it moves
-        // anything, such as one waiting for room, must not throw that away). Its header names the final paths, not
-        // what is skipped; one written for other final paths is started anew by the move.
-        let journal = if partial { part } else { full };
-        // Skipped files can still be ticked while the finished ones move: their first writes would
-        // land in the staging tree the move is emptying. Hold the torrent's writes from before the
-        // first rename until `on_finalized` has switched the location (the held blocks are asked
-        // for again by the peer tasks).
-        let hold = partial.then(|| d.handle.clone());
         let tx = self.tx.clone();
         let save = self.save_path.clone();
         // A move that copies (another volume) leaves the same room free as a download (the space rule): one that does
@@ -658,51 +841,13 @@ impl Torrent {
             force_copy: self.cfg.force_copy_moves,
             reserve_bytes: crate::space::RESERVE,
             free_space: self.cfg.smart_add.free_space_override,
-            // A partial move runs on a handle of its own: the torrent's reads the files it placed at their final place
-            // (a move cut off partway keeps serving them, in either mode).
-            on_placed: partial.then(|| {
-                let main = d.handle.clone();
-                Arc::new(move |i| main.mark_placed(i)) as seedwell_storage::PlacedHook
-            }),
+            extra_journal: Some(part),
             ..Default::default()
         };
         tokio::spawn(async move {
-            let r = async {
-                if let Some(h) = &hold {
-                    h.quiesce_writes()?.await?;
-                }
-                handle.finalize(journal, opts)?.await.map(|_| ())
-            }
-            .await
-            .map_err(|e| {
-                let message = match &e {
-                    seedwell_storage::StorageError::InsufficientSpace { needed, available } => format!(
-                        "Not enough space to move the finished files: {} needed, {} available",
-                        crate::util::human_bytes(*needed),
-                        crate::util::human_bytes(*available)
-                    ),
-                    // The folder the files go to is not there (its drive away, or the folder deleted): which, and the
-                    // way out (it holds nothing of the torrent's yet, so it may be made again).
-                    e @ (seedwell_storage::StorageError::MissingRoot | seedwell_storage::StorageError::UnreachableRoot { .. }) => {
-                        let line = if save.is_dir() {
-                            "a folder the finished files go to is not available: connect its drive, or create the folder again"
-                                .to_string()
-                        } else {
-                            crate::util::folder_away("save", &save, true)
-                        };
-                        match e {
-                            seedwell_storage::StorageError::UnreachableRoot { source } => format!("{line} ({source})"),
-                            _ => line,
-                        }
-                    }
-                    e => format!("moving the finished files failed: {e}"),
-                };
-                (crate::peer::fault_kind(&e), message)
-            });
-            if r.is_err()
-                && let Some(h) = &hold {
-                    h.resume_writes();
-                }
+            let r = async { handle.finalize(full, opts)?.await.map(|_| ()) }
+                .await
+                .map_err(|e| finalize_fault(&save, e));
             let _ = tx.send(TorrentMsg::Finalized(r)).await;
         });
     }
@@ -718,7 +863,6 @@ impl Torrent {
                 if let Some(d) = self.ctx.disk.get() {
                     d.handle.set_location(seedwell_storage::Location::Final);
                     d.handle.resume_writes();
-                    // A torrent with skipped files may still download the rest later.
                     if complete {
                         d.handle.set_mode(Mode::Seed);
                     }
@@ -728,7 +872,7 @@ impl Torrent {
                 }
                 self.finalizing = false;
                 self.ctx.hold_uploads.store(false, Ordering::Relaxed);
-                self.report(TorrentReport::Finalized);
+                self.report(TorrentReport::Finalized { keep_staged: false });
                 if complete {
                     self.spawn_fingerprints();
                 }
@@ -794,13 +938,46 @@ impl Torrent {
         let was_done = self.live.wanted_done.swap(done, Ordering::Relaxed);
         if !done {
             self.finished_reported = false;
+            self.partial_finalized_reported = false;
             self.downloading = self.download_allowed;
+            if let Some(d) = self.ctx.disk.get() {
+                // Recreate the staging directory on demand if it was pruned while all previously
+                // wanted files were complete at Final, and restore `.p.journal` so already-placed
+                // files remain trusted on restart without a recheck.
+                let _ = d.handle.ensure_root();
+                if let Some(m) = &self.meta
+                    && m.staged
+                {
+                    let placed = d.handle.placed();
+                    if placed.iter().any(|&p| p) {
+                        let (_, part) = self.move_journals();
+                        if !part.exists() {
+                            let _ = seedwell_storage::write_placed_journal(
+                                &part,
+                                m.layout.file_count(),
+                                m.layout.placement_digest(),
+                                &placed,
+                            );
+                        }
+                    }
+                }
+            }
             if was_done {
                 // The wanted set grew after it was finished: a download again (SPEC 8.3).
                 self.report(TorrentReport::Unfinished);
             }
         } else if !self.finished_reported {
             self.on_wanted_done();
+        } else if !self.all_wanted_placed() {
+            // A newly selected file may already have all its pieces verified (e.g. a small file
+            // sharing a boundary piece with an already-finished neighbor): move it to final now.
+            self.partial_finalized_reported = false;
+            self.queue_completed_wanted_files();
+            self.maybe_finish_partial_finalize();
+        }
+        // Drop any deselected files waiting in the per-file move queue.
+        if let Some(m) = &self.meta {
+            self.pending_file_moves.retain(|&f| m.file_prio.get(f as usize).copied().unwrap_or(2) > 0);
         }
         self.advertise_upload_only();
         self.refresh_all_interest();
@@ -858,6 +1035,7 @@ impl Torrent {
                     }
                     seedwell_storage::PathRef::Absolute(p) => p.to_string_lossy().into_owned(),
                 };
+                let at_final = !m.staged || self.ctx.disk.get().is_some_and(|d| d.handle.is_placed(i));
                 files.push(FileInfo {
                     path,
                     length: len,
@@ -865,6 +1043,7 @@ impl Torrent {
                     priority: FilePriority::from_u8(m.file_prio.get(i).copied().unwrap_or(2)),
                     padding: m.layout.file_is_padding(i),
                     uploaded: served.as_ref().and_then(|v| v.get(i)).copied().unwrap_or(0),
+                    at_final,
                 });
             }
         }
@@ -906,4 +1085,67 @@ impl Torrent {
             .collect();
         DetailParts { files, peers, piece_count, piece_length: piece_len, comment }
     }
+}
+
+fn finalize_fault(save: &std::path::Path, e: seedwell_storage::StorageError) -> (crate::peer::FaultKind, String) {
+    let message = match &e {
+        seedwell_storage::StorageError::InsufficientSpace { needed, available } => format!(
+            "Not enough space to move the finished files: {} needed, {} available",
+            crate::util::human_bytes(*needed),
+            crate::util::human_bytes(*available)
+        ),
+        // The folder the files go to is not there (its drive away, or the folder deleted): which, and the
+        // way out (it holds nothing of the torrent's yet, so it may be made again).
+        e @ (seedwell_storage::StorageError::MissingRoot | seedwell_storage::StorageError::UnreachableRoot { .. }) => {
+            let line = if save.is_dir() {
+                "a folder the finished files go to is not available: connect its drive, or create the folder again"
+                    .to_string()
+            } else {
+                crate::util::folder_away("save", save, true)
+            };
+            match e {
+                seedwell_storage::StorageError::UnreachableRoot { source } => format!("{line} ({source})"),
+                _ => line,
+            }
+        }
+        e => format!("moving the finished files failed: {e}"),
+    };
+    (crate::peer::fault_kind(&e), message)
+}
+
+/// True when `dir` directly contains any `.journal` file (used to avoid pruning a shared
+/// `<save>/.incomplete` directory while another torrent's journal is present).
+pub(crate) fn staging_has_any_journal(dir: &std::path::Path) -> bool {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    rd.flatten().any(|e| {
+        e.file_type().is_ok_and(|ft| ft.is_file())
+            && e.file_name().to_string_lossy().ends_with(".journal")
+    })
+}
+
+/// True when `dir` contains any non-journal, non-litter file (recursively). Used to decide whether
+/// a partial torrent's `incomplete/.<torrent>/` folder still holds edge/partial data or can be
+/// pruned completely.
+pub(crate) fn staging_has_data_files(dir: &std::path::Path) -> bool {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for e in rd.flatten() {
+        let Ok(ft) = e.file_type() else { continue };
+        let name = e.file_name();
+        let s = name.to_string_lossy();
+        if ft.is_dir() {
+            if staging_has_data_files(&e.path()) {
+                return true;
+            }
+        } else if ft.is_file() {
+            if s.ends_with(".journal") || s == ".DS_Store" || s.starts_with("._") || s.eq_ignore_ascii_case("Thumbs.db") || s.eq_ignore_ascii_case("desktop.ini") {
+                continue;
+            }
+            return true;
+        }
+    }
+    false
 }

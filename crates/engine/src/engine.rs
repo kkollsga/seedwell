@@ -1174,7 +1174,7 @@ impl EngineHandle {
             container: seedwell_stream::mime::container_of(&name).into(),
             is_mp4_family: seedwell_stream::mime::is_mp4_family(&name),
             file_name: name,
-            complete: f.done >= f.length,
+            complete: f.done >= f.length && f.at_final,
             selected: false,
         };
         if info.complete {

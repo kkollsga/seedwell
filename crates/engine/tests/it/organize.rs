@@ -119,24 +119,31 @@ async fn run_case(t: &TestTorrent, absent: &[usize], expect_category: Category) 
     // `Finished` comes after the files left `.incomplete`.
     wait_event(&mut ev, 60, |e| matches!(e, EngineEvent::Finished { id } if *id == t.id)).await;
     // Everything wanted is at <finished>/<torrent name>/<path in the torrent>, byte-exact.
+    // Skipped/partial files never land in the finished location (any shared edge slice stays
+    // strictly inside `incomplete/.<torrent>/`).
     for (i, (_, bytes)) in t.files.iter().enumerate() {
         let own = t.file_path(&l.dl, i);
         if absent.contains(&i) {
-            // Skipped junk is never downloaded; at most the edge of a piece reaches into it (files
-            // are sparse, so look at the content that is really there).
-            if let Ok(got) = std::fs::read(&own) {
-                let same = got.iter().zip(bytes).filter(|(a, b)| a == b).count();
-                assert!(same < bytes.len() / 2, "junk {} was downloaded", own.display());
-            }
+            assert!(!own.exists(), "skipped/partial file {} must never appear in the finished location", own.display());
         } else {
             assert_file(&own, bytes);
         }
     }
-    // Nothing but the torrent's own top entry is in the finished location, and nothing half-finished
-    // is left behind in the staging folder.
+    // Nothing but the torrent's own top entry is in the finished location. When no skipped files
+    // exist, the staging folder is completely empty; when skipped edge files remain, staging holds
+    // only the torrent's hidden `.<hash>` subfolder and none of the finished wanted files.
     let top: Vec<_> = std::fs::read_dir(&l.dl).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
     assert_eq!(top, std::slice::from_ref(&t.name), "flat: only the torrent's own folder or file");
-    assert!(dir_is_empty_or_gone(&l.inc), "staging not clean: {:?}", std::fs::read_dir(&l.inc).map(|d| d.flatten().map(|e| e.path()).collect::<Vec<_>>()));
+    if absent.is_empty() {
+        assert!(dir_is_empty_or_gone(&l.inc), "staging not clean: {:?}", std::fs::read_dir(&l.inc).map(|d| d.flatten().map(|e| e.path()).collect::<Vec<_>>()));
+    } else {
+        let stage = l.inc.join(seedwell_engine::util::stage_dir_name(&t.id));
+        for i in 0..t.files.len() {
+            if !absent.contains(&i) {
+                assert!(!t.file_path(&stage, i).exists(), "finished wanted file {i} must have left staging");
+            }
+        }
+    }
     let row = n.row(&t.id).await.unwrap();
     assert_eq!(row.category, Some(expect_category));
     assert!(!row.organized, "nothing is placed file by file any more");

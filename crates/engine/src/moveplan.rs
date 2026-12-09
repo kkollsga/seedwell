@@ -39,8 +39,11 @@ pub(crate) struct MoveSrc {
     /// The options that reproduce the user's choices (category, rule, ...).
     pub opts: AddOptions,
     pub placed: Placed,
-    /// The data still lives in the staging folder.
+    /// The data still lives in the staging folder (or keeps staging for skipped files).
     pub staged: bool,
+    /// All currently wanted files have already been placed at their final location while `staged`
+    /// stays set for skipped/future files.
+    pub wanted_placed: bool,
     pub save_path: PathBuf,
     /// The torrent's staging folder (`<root>/<info-hash>` or `<save>/.incomplete`) when staged.
     pub stage_dir: Option<PathBuf>,
@@ -155,14 +158,16 @@ pub(crate) fn plan_move(sh: &Shared, src: &MoveSrc, target: &MoveTarget) -> Resu
 
     // ... and where it should be.
     let hex = crate::util::hex(&src.id);
+    let dot_hex = crate::util::stage_dir_name(&src.id);
+    let is_stage_leaf = |name: &std::ffi::OsStr| *name == *dot_hex || *name == *hex;
     let layout_files = |save: &Path| -> Vec<Option<PathBuf>> {
         mi.files().map(|f| (!f.is_padding()).then(|| organize::source_path(save, &mi, f.path))).collect()
     };
-    // The staging root of a torrent that is staged now (`<root>/<info-hash>`).
+    // The staging root of a torrent that is staged now (`<root>/.<info-hash>` or legacy `<root>/<info-hash>`).
     let cur_stage_root: Option<PathBuf> = src
         .stage_dir
         .as_ref()
-        .filter(|d| d.file_name().is_some_and(|n| *n == *hex))
+        .filter(|d| d.file_name().is_some_and(is_stage_leaf))
         .and_then(|d| d.parent().map(Path::to_path_buf));
     let (new_save, new_stage_root, mut new_placed, mut per_file, lib_root, pin): (
         PathBuf,
@@ -214,7 +219,7 @@ pub(crate) fn plan_move(sh: &Shared, src: &MoveSrc, target: &MoveTarget) -> Resu
                         base
                     } else if let Some(f) = cur_folder {
                         base.join(f.name())
-                    } else if src.staged {
+                    } else if src.staged && !src.wanted_placed {
                         // A download in progress finishes into Active/ like a new one.
                         base.join(StatusFolder::Active.name())
                     } else {
@@ -223,7 +228,15 @@ pub(crate) fn plan_move(sh: &Shared, src: &MoveSrc, target: &MoveTarget) -> Resu
                             None => base,
                         }
                     };
-                    (save, plan.stage_root)
+                    // A finished partial torrent whose edge files still live in `from_stage_dir`
+                    // keeps its current staging root during a `Finished` move so edge files are
+                    // never orphaned while the final files move.
+                    let st = if src.wanted_placed && src.stage_dir.as_ref().is_some_and(|d| d.is_dir()) {
+                        cur_stage_root.clone()
+                    } else {
+                        plan.stage_root
+                    };
+                    (save, st)
                 }
             };
             let pf = layout_files(&save);
@@ -296,16 +309,17 @@ pub(crate) fn plan_move(sh: &Shared, src: &MoveSrc, target: &MoveTarget) -> Resu
     // The new layout, built exactly as a fresh start would build it.
     let layout_new = Arc::new(build_layout(&mi, to_placement.as_ref())?);
     let to_stage_dir = src.staged.then(|| match &new_stage_root {
-        Some(r) => r.join(&hex),
+        Some(r) => crate::util::stage_dir(r, &src.id),
         None => new_save.join(".incomplete"),
     });
 
     // What has to be relocated.
-    let (kind, dst): (MoveKind, Vec<Option<PathBuf>>) = if !src.staged {
+    let has_placed_at_final = src.staged && cur_final.iter().any(|p| p.as_ref().is_some_and(|p| exists(p)));
+    let (kind, dst): (MoveKind, Vec<Option<PathBuf>>) = if !src.staged || src.wanted_placed {
         let dst: Vec<Option<PathBuf>> = (0..n)
             .map(|i| {
                 let (cur, new) = (cur_final.get(i).and_then(Option::as_ref)?, per_file.get(i).and_then(Option::as_ref)?);
-                (cur != new).then(|| new.clone())
+                (cur != new && exists(cur)).then(|| new.clone())
             })
             .collect();
         (MoveKind::Finished, dst)
@@ -321,6 +335,16 @@ pub(crate) fn plan_move(sh: &Shared, src: &MoveSrc, target: &MoveTarget) -> Resu
             })
             .collect();
         (MoveKind::Incomplete, dst)
+    } else if has_placed_at_final && new_save != src.save_path {
+        // Some finished files have already moved out of staging into `src.save_path`; move those
+        // placed files to `new_save` while the rest keep downloading in `incomplete/.<hash>/`.
+        let dst: Vec<Option<PathBuf>> = (0..n)
+            .map(|i| {
+                let (cur, new) = (cur_final.get(i).and_then(Option::as_ref)?, per_file.get(i).and_then(Option::as_ref)?);
+                (cur != new && exists(cur)).then(|| new.clone())
+            })
+            .collect();
+        (MoveKind::Finished, dst)
     } else {
         (MoveKind::Retarget, Vec::new())
     };
@@ -341,7 +365,7 @@ pub(crate) fn plan_move(sh: &Shared, src: &MoveSrc, target: &MoveTarget) -> Resu
         .map(|(i, _)| mi.file(i).map_or(0, |f| f.length))
         .sum();
     // Same volume or not: judged on the first moved file (a move is one pair of folders).
-    let probe_src: Option<PathBuf> = if src.staged {
+    let probe_src: Option<PathBuf> = if kind == MoveKind::Incomplete {
         src.stage_dir.clone()
     } else {
         dst.iter().enumerate().find(|(_, d)| d.is_some()).and_then(|(i, _)| cur_final[i].clone())
@@ -355,9 +379,9 @@ pub(crate) fn plan_move(sh: &Shared, src: &MoveSrc, target: &MoveTarget) -> Resu
         }
         _ => (false, 0),
     };
-    let stop_at = if src.staged {
+    let stop_at = if kind == MoveKind::Incomplete {
         match (&src.stage_dir, src.stage_dir.as_ref().and_then(|d| d.file_name())) {
-            (Some(d), Some(name)) if *name == *hex => d.parent().map(Path::to_path_buf).unwrap_or_else(|| src.save_path.clone()),
+            (Some(d), Some(name)) if is_stage_leaf(name) => d.parent().map(Path::to_path_buf).unwrap_or_else(|| src.save_path.clone()),
             (Some(d), _) => d.clone(),
             _ => src.save_path.clone(),
         }

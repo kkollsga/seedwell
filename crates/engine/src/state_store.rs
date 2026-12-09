@@ -70,6 +70,9 @@ struct Extra {
     pending_start: bool,
     /// The user stopped that countdown (byte 33, bit 1).
     pending_stopped: bool,
+    /// All currently wanted files are placed at their final location while staging stays active
+    /// for skipped/future files (byte 33, bit 2).
+    wanted_placed: bool,
 }
 
 const EXTRA_LEN: usize = 36;
@@ -201,7 +204,7 @@ impl StateStore {
                 let mut id = [0u8; 20];
                 id.copy_from_slice(&c[..20]);
                 let u = |i: usize| u32::from_le_bytes([c[i], c[i + 1], c[i + 2], c[i + 3]]);
-                m.insert(id, Extra { queue_pos: u(20), last_activity: u(24), error_since: u(28), error_tracker: c[32] & 1 != 0, pending_start: c[33] & 1 != 0, pending_stopped: c[33] & 2 != 0 });
+                m.insert(id, Extra { queue_pos: u(20), last_activity: u(24), error_since: u(28), error_tracker: c[32] & 1 != 0, pending_start: c[33] & 1 != 0, pending_stopped: c[33] & 2 != 0, wanted_placed: c[33] & 4 != 0 });
             }
         }
         m
@@ -231,7 +234,7 @@ impl StateStore {
                 out.extend_from_slice(&x.last_activity.to_le_bytes());
                 out.extend_from_slice(&x.error_since.to_le_bytes());
                 out.push(u8::from(x.error_tracker));
-                out.push(u8::from(x.pending_start) | u8::from(x.pending_stopped) << 1);
+                out.push(u8::from(x.pending_start) | (u8::from(x.pending_stopped) << 1) | (u8::from(x.wanted_placed) << 2));
                 out.extend_from_slice(&[0, 0]);
             }
             // Losing this file only loses the order of the queue and the activity history.
@@ -468,6 +471,7 @@ impl StateStore {
             goal_user: rec.goal.is_some(),
             added_complete: f.has(E_ADDED_COMPLETE),
             staged: f.has(E_STAGED),
+            wanted_placed: f.has(E_STAGED) && extra.get(&id).is_some_and(|x| x.wanted_placed),
             complete,
             placed,
             last_activity: extra.get(&id).map_or(0, |x| u64::from(x.last_activity)),
@@ -919,6 +923,7 @@ impl Store for StateStore {
                     error_tracker: r.error_tracker,
                     pending_start: r.pending_start && r.awaiting_choice,
                     pending_stopped: r.pending_stopped && r.pending_start && r.awaiting_choice,
+                    wanted_placed: r.staged && r.wanted_placed,
                 };
                 (r.id, x)
             })

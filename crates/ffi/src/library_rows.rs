@@ -574,10 +574,10 @@ fn controls(r: &TransferRow, style: RowStyle) -> Vec<RowControl> {
                 v.push(ask_again(r));
             }
             v.push(RowControl {
-                title: Some("Remove…".into()),
+                title: Some("Remove".into()),
                 ..control(
                     RowControlKind::Remove,
-                    format!("Remove this torrent from {APP_NAME}; asks under its row first, and keeps the files"),
+                    format!("Remove this torrent from {APP_NAME}; keeps the files"),
                     Some(RowCommand::Remove),
                 )
             });
@@ -1121,7 +1121,7 @@ pub(crate) mod tests {
         assert_eq!(row.status, [TextRun { text: "Public · ".into(), tone: TextTone::Secondary }, TextRun { text: "Gone".into(), tone: TextTone::Problem }]);
         assert_eq!(kinds(&row), [RowControlKind::DeadBadge, RowControlKind::AskAgain, RowControlKind::Remove]);
         let remove = &row.controls[2];
-        assert_eq!((remove.title.as_deref(), remove.help.as_str()), (Some("Remove…"), "Remove this torrent from Seedwell; asks under its row first, and keeps the files"));
+        assert_eq!((remove.title.as_deref(), remove.help.as_str()), (Some("Remove"), "Remove this torrent from Seedwell; keeps the files"));
         assert_eq!(remove.command, Some(RowCommand::Remove));
         assert_eq!(row.controls[0].help, "Gone");
     }

@@ -20,6 +20,21 @@ pub fn hex(bytes: &[u8]) -> String {
     seedwell_metainfo::hex_encode(bytes)
 }
 
+/// Folder name of one torrent's staging subfolder inside a shared incomplete directory (`"."` +
+/// info-hash hex).
+pub fn stage_dir_name(id: &[u8]) -> String {
+    format!(".{}", hex(id))
+}
+
+/// Staging folder of torrent `id` inside a shared incomplete root `root`: `<root>/.<hex>`, falling
+/// back to the pre-dot layout `<root>/<hex>` if an in-flight download from an older build already
+/// lives there.
+pub fn stage_dir(root: &std::path::Path, id: &[u8]) -> std::path::PathBuf {
+    let dot = root.join(stage_dir_name(id));
+    let legacy = root.join(hex(id));
+    if !dot.is_dir() && legacy.is_dir() { legacy } else { dot }
+}
+
 /// xorshift64* generator. Not cryptographic: it only shuffles peers and breaks ties.
 // size: 8 bytes
 #[derive(Clone, Debug)]

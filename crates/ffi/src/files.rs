@@ -281,16 +281,49 @@ impl NumericFilter {
     }
 }
 
+/// Whether `c` is a straight or typographic double quote (macOS Smart Quotes turns `"` into `“`/`”`).
+fn is_quote(c: char) -> bool {
+    matches!(c, '"' | '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{201F}')
+}
+
+/// Collapses runs of whitespace, `.`, and `_` to a single ASCII space so quoted phrases like
+/// `"tomorrow never dies"` or `"dr no"` also match dot/underscore torrent names such as
+/// `Tomorrow.Never.Dies.1997.mkv` and `Dr. No.mkv`.
+fn collapse_separators(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_space = false;
+    for c in s.chars() {
+        if c.is_whitespace() || c == '.' || c == '_' {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(c);
+            prev_space = false;
+        }
+    }
+    out
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum FilterTerm {
-    Text(String),
+    Text { raw: String, collapsed: Option<String> },
     Numeric(Vec<NumericFilter>),
 }
 
 impl FilterTerm {
+    fn text(folded: String) -> Self {
+        let collapsed = folded.contains(' ').then(|| collapse_separators(&folded));
+        FilterTerm::Text { raw: folded, collapsed }
+    }
+
     fn matches(&self, folded: &str, length: u64, percent: f64) -> bool {
         match self {
-            FilterTerm::Text(t) => folded.contains(t.as_str()),
+            FilterTerm::Text { raw, collapsed } => {
+                folded.contains(raw.as_str())
+                    || collapsed.as_deref().is_some_and(|c| collapse_separators(folded).contains(c))
+            }
             FilterTerm::Numeric(fs) => fs.iter().all(|f| f.matches(length, percent)),
         }
     }
@@ -404,29 +437,34 @@ fn parse_numeric_chain(raw: &str) -> NumericParse {
 }
 
 /// Parsed file-filter query (used by both the chooser and the expanded file list): whitespace-separated
-/// terms, folded via [`search_fold`]. Quotes (`"..."`) keep spaces inside a single term (an unclosed
-/// quote runs to the end so live typing matches as you type).
+/// terms, folded via [`search_fold`]. Straight (`"..."`) or curly (`“...”`) quotes keep spaces inside
+/// a single term (an unclosed quote runs to the end so live typing matches as you type).
 ///
-/// - Plain terms are ANDed together (`dr no` matches paths containing both `dr` and `no`).
-/// - A term prefixed with `+` is ORed (`dr no +"tomorrow never dies"` matches `(dr AND no) OR
-///   "tomorrow never dies"`).
-/// - A term prefixed with `-` excludes matching paths (`-"dr no"` excludes paths containing `dr no`).
+/// - Plain terms in a branch are ANDed together (`dr no` matches paths containing both `dr` and `no`).
+/// - `+` starts a new OR branch (`no +moonraker +"tomorrow never dies"` matches `no` OR `moonraker` OR
+///   `"tomorrow never dies"`; works with or without a space after `+`, and multi-word terms after `+`
+///   stay in that branch).
+/// - A term prefixed with `-` excludes matching paths globally (`-"dr no"` excludes paths containing `dr no`).
 /// - Unquoted `<`/`>` numeric terms filter by download percentage (`<5%`, `>50%`, `>10%<20%`) or
 ///   file size (`>5mb`, `<500kb`, `>1.5gb`, `>5mb<50mb`), using the decimal KB/MB/GB scale shown in
-///   the size column.
+///   the size column. When combined with text-only `+` OR branches (`dr +"tomorrow" >5mb`), unprefixed
+///   numeric filters apply to every branch; `+<5%` / `+>90%` keeps numeric filters in their own OR branches.
 /// - Bare `-`, `+`, `""`, `-"`, `+"`, and incomplete numeric prefixes (`>`, `>5m`) are ignored while typing.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct SearchQuery {
-    includes: Vec<FilterTerm>,
-    ors: Vec<FilterTerm>,
+    /// Positive OR branches; each non-empty branch is ANDed internally, and branches are ORed together.
+    branches: Vec<Vec<FilterTerm>>,
+    /// Unprefixed numeric filters applied across all branches when text-only OR branches are used.
+    global_numeric: Vec<NumericFilter>,
+    /// Global `-` exclude terms.
     excludes: Vec<FilterTerm>,
 }
 
 impl SearchQuery {
     pub(crate) fn parse(text: &str) -> Self {
-        let mut includes = Vec::new();
-        let mut ors = Vec::new();
+        let mut branches: Vec<Vec<FilterTerm>> = vec![Vec::new()];
         let mut excludes = Vec::new();
+        let mut has_or_numeric = false;
         let mut chars = text.chars().peekable();
         while let Some(&c) = chars.peek() {
             if c.is_whitespace() {
@@ -440,17 +478,20 @@ impl SearchQuery {
                 }
                 _ => None,
             };
+            if kind == Some('+') && !branches.last().is_some_and(Vec::is_empty) {
+                branches.push(Vec::new());
+            }
             let mut raw = String::new();
             let mut quoted = false;
             while let Some(&ch) = chars.peek() {
                 if ch.is_whitespace() {
                     break;
                 }
-                if ch == '"' {
+                if is_quote(ch) {
                     quoted = true;
                     chars.next();
                     for q in chars.by_ref() {
-                        if q == '"' {
+                        if is_quote(q) {
                             break;
                         }
                         raw.push(q);
@@ -466,30 +507,55 @@ impl SearchQuery {
                     NumericParse::Incomplete => None,
                     NumericParse::NotNumeric => {
                         let f = search_fold(&raw);
-                        (!f.is_empty()).then_some(FilterTerm::Text(f))
+                        (!f.is_empty()).then(|| FilterTerm::text(f))
                     }
                 }
             } else {
                 let f = search_fold(&raw);
-                (!f.is_empty()).then_some(FilterTerm::Text(f))
+                (!f.is_empty()).then(|| FilterTerm::text(f))
             };
             let Some(term) = term else { continue };
             match kind {
                 Some('-') => excludes.push(term),
-                Some('+') => ors.push(term),
-                _ => includes.push(term),
+                Some('+') => {
+                    if term.is_numeric() {
+                        has_or_numeric = true;
+                    }
+                    branches.last_mut().expect("at least one branch").push(term);
+                }
+                _ => branches.last_mut().expect("at least one branch").push(term),
             }
         }
-        Self { includes, ors, excludes }
+        branches.retain(|b| !b.is_empty());
+        let has_or_numeric = has_or_numeric || branches.iter().skip(1).any(|b| b.iter().all(FilterTerm::is_numeric));
+
+        // When `+` OR branches have no `+`-prefixed numeric filter (e.g. `dr +"tomorrow" >5mb`), lift
+        // unprefixed numeric filters into `global_numeric` so they constrain every OR branch equally.
+        let mut global_numeric = Vec::new();
+        if branches.len() > 1 && !has_or_numeric {
+            for branch in &mut branches {
+                let mut kept = Vec::with_capacity(branch.len());
+                for term in branch.drain(..) {
+                    match term {
+                        FilterTerm::Numeric(fs) => global_numeric.extend(fs),
+                        other => kept.push(other),
+                    }
+                }
+                *branch = kept;
+            }
+            branches.retain(|b| !b.is_empty());
+        }
+
+        Self { branches, global_numeric, excludes }
     }
 
     pub(crate) fn is_active(&self) -> bool {
-        !self.includes.is_empty() || !self.ors.is_empty() || !self.excludes.is_empty()
+        !self.branches.is_empty() || !self.global_numeric.is_empty() || !self.excludes.is_empty()
     }
 
     fn has_numeric(&self) -> bool {
-        self.includes.iter().any(FilterTerm::is_numeric)
-            || self.ors.iter().any(FilterTerm::is_numeric)
+        !self.global_numeric.is_empty()
+            || self.branches.iter().any(|b| b.iter().any(FilterTerm::is_numeric))
             || self.excludes.iter().any(FilterTerm::is_numeric)
     }
 
@@ -498,45 +564,30 @@ impl SearchQuery {
         if self.excludes.iter().any(|t| t.matches(folded, length, percent)) {
             return false;
         }
-        // When `+` OR terms are text-only (e.g. `dr no +"tomorrow never dies" >500mb`), any unprefixed
-        // numeric filters constrain both branches so size/percent filters apply to every OR match too.
-        let text_only_ors = !self.ors.is_empty() && self.ors.iter().all(|t| !t.is_numeric());
-        if text_only_ors && self.includes.iter().any(FilterTerm::is_numeric) {
-            if !self.includes.iter().filter(|t| t.is_numeric()).all(|t| t.matches(folded, length, percent)) {
-                return false;
-            }
-            let text_inc: Vec<&FilterTerm> = self.includes.iter().filter(|t| !t.is_numeric()).collect();
-            return if text_inc.is_empty() {
-                self.ors.iter().any(|t| t.matches(folded, length, percent))
-            } else {
-                text_inc.iter().all(|t| t.matches(folded, length, percent))
-                    || self.ors.iter().any(|t| t.matches(folded, length, percent))
-            };
+        if !self.global_numeric.iter().all(|f| f.matches(length, percent)) {
+            return false;
         }
-        match (self.includes.is_empty(), self.ors.is_empty()) {
-            (true, true) => true,
-            (false, true) => self.includes.iter().all(|t| t.matches(folded, length, percent)),
-            (true, false) => self.ors.iter().any(|t| t.matches(folded, length, percent)),
-            (false, false) => {
-                self.includes.iter().all(|t| t.matches(folded, length, percent))
-                    || self.ors.iter().any(|t| t.matches(folded, length, percent))
-            }
+        if self.branches.is_empty() {
+            return true;
         }
+        self.branches.iter().any(|branch| branch.iter().all(|t| t.matches(folded, length, percent)))
     }
 
     /// True when every file matching `self` is guaranteed to have matched `prev`, so the chooser
     /// can search only within `prev`'s matches. Disabled when either query uses `+` OR or numeric filters.
     pub(crate) fn narrows(&self, prev: &Self) -> bool {
-        if !prev.is_active() || !self.ors.is_empty() || !prev.ors.is_empty() || self.has_numeric() || prev.has_numeric() {
+        if !prev.is_active() || self.branches.len() > 1 || prev.branches.len() > 1 || self.has_numeric() || prev.has_numeric() {
             return false;
         }
         fn text_of(t: &FilterTerm) -> Option<&str> {
             match t {
-                FilterTerm::Text(s) => Some(s.as_str()),
+                FilterTerm::Text { raw, .. } => Some(raw.as_str()),
                 FilterTerm::Numeric(_) => None,
             }
         }
-        prev.includes.iter().filter_map(text_of).all(|p| self.includes.iter().filter_map(text_of).any(|n| n.contains(p)))
+        let prev_inc = prev.branches.first().map(Vec::as_slice).unwrap_or(&[]);
+        let self_inc = self.branches.first().map(Vec::as_slice).unwrap_or(&[]);
+        prev_inc.iter().filter_map(text_of).all(|p| self_inc.iter().filter_map(text_of).any(|n| n.contains(p)))
             && prev.excludes.iter().filter_map(text_of).all(|p| self.excludes.iter().filter_map(text_of).any(|n| p.contains(n)))
     }
 }
@@ -981,6 +1032,17 @@ impl Tree {
 
     /// Visible rows: `selected_only` hides skipped files and folders that hold only skipped files.
     pub(crate) fn rows_in(&self, expanded: &HashSet<usize>, filter: &str, selected_only: bool) -> Vec<FileRow> {
+        self.rows_in_filtered(expanded, &HashSet::new(), filter, selected_only)
+    }
+
+    /// Visible rows, respecting folders the user manually collapsed (`filter_closed`) while a filter is active.
+    pub(crate) fn rows_in_filtered(
+        &self,
+        expanded: &HashSet<usize>,
+        filter_closed: &HashSet<usize>,
+        filter: &str,
+        selected_only: bool,
+    ) -> Vec<FileRow> {
         let query = SearchQuery::parse(filter);
         let mut out = Vec::new();
         let keep = |id: usize| !selected_only || self.nodes[id].wanted_count > 0;
@@ -995,7 +1057,8 @@ impl Tree {
             }
             return out;
         }
-        // A filter shows the files whose path satisfies the query, with the folders above them open.
+        // A filter shows the files whose path satisfies the query, with the folders above them open
+        // unless the user collapsed a folder while filtering (`filter_closed`).
         // Folder check and priority reflect ONLY the visible matching files below that folder.
         let mut hit = vec![false; self.nodes.len()];
         let mut vis_total = vec![0u32; self.nodes.len()];
@@ -1024,7 +1087,8 @@ impl Tree {
         }
         let mut stack: Vec<(usize, u32)> = self.top().iter().rev().filter(|&&i| hit[i]).map(|&i| (i, 0)).collect();
         while let Some((id, depth)) = stack.pop() {
-            let mut r = self.row(id, depth, self.nodes[id].is_folder());
+            let open = self.nodes[id].is_folder() && !filter_closed.contains(&id);
+            let mut r = self.row(id, depth, open);
             if r.is_folder {
                 r.check = if vis_wanted[id] == 0 {
                     FileCheck::Off
@@ -1043,7 +1107,9 @@ impl Tree {
                 r.priority_label = priority_label(r.priority);
             }
             out.push(r);
-            stack.extend(self.nodes[id].children.iter().rev().filter(|&&c| hit[c]).map(|&c| (c, depth + 1)));
+            if open {
+                stack.extend(self.nodes[id].children.iter().rev().filter(|&&c| hit[c]).map(|&c| (c, depth + 1)));
+            }
         }
         out
     }

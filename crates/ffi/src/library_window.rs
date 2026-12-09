@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 
 use crate::host::{has, HostWindow};
 use crate::library::{Inputs, Library, LibraryPlace, LibraryState, LibraryViewModel};
-use crate::removal::{removal_question, RemovalQuestion};
+use crate::removal::{needs_confirmation, removal_question, RemovalQuestion};
 use crate::types::{Snapshot, TransferRow};
 
 // MARK: The records
@@ -431,7 +431,7 @@ impl LibraryState {
         let one = |st: &Self| (st.selection.len() == 1).then(|| st.selection.iter().next().cloned()).flatten();
         let outcome = match (scope, key) {
             // Delete asks to remove the selected transfers, ⇧Delete to remove them and trash their files; not while the
-            // question is open or file rows are selected.
+            // question is open or file rows are selected. Plain Delete on errored transfers removes immediately.
             (KeyScope::Window, LibraryKey::Delete) => {
                 if self.removal.is_some() || !only_shift || context.file_rows > 0 {
                     return (KeyOutcome::IGNORED, None);
@@ -439,6 +439,10 @@ impl LibraryState {
                 let rows = rows(self);
                 if rows.is_empty() {
                     return (KeyOutcome::IGNORED, None);
+                }
+                if !needs_confirmation(&rows, mods.shift) {
+                    self.selection.clear();
+                    return (KeyOutcome::HANDLED, Some(removal_question(rows, false)));
                 }
                 self.removal = Some(removal_question(rows, mods.shift));
                 KeyOutcome::HANDLED
@@ -610,9 +614,20 @@ impl Library {
     }
 
     /// Remove… (`delete_files`: and Delete Files…) on these transfers: the question waits under the row, or in the title
-    /// bar for several. A new question replaces the one open.
+    /// bar for several. Plain Remove on errored transfers removes immediately with no confirmation.
     pub fn ask_removal(&self, rows: Vec<TransferRow>, delete_files: bool) {
         if rows.is_empty() {
+            return;
+        }
+        if !needs_confirmation(&rows, delete_files) {
+            let ids: Vec<String> = rows.into_iter().map(|r| r.id).collect();
+            self.with_state(|st| {
+                st.removal = None;
+                for id in &ids {
+                    st.selection.remove(id);
+                }
+            });
+            self.backend().remove(&ids, false);
             return;
         }
         self.with_state(|st| st.removal = Some(removal_question(rows, delete_files)));

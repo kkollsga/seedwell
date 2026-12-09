@@ -785,9 +785,9 @@ pub(crate) struct TorrentShared {
     /// (a same-volume relocation renames files a moment before the layout switch).
     pub(crate) relocating: AtomicBool,
     /// Held shared while a file is opened (path resolution and `open` as one step) and
-    /// exclusive while a file is renamed together with the layout switch that names its new
-    /// path. So no open can see the old path after the rename, nor the new path before it.
-    path_gate: RwLock<()>,
+    /// exclusive while a file is renamed together with the layout switch or per-file move that
+    /// names its new path. So no open can see the old path after the rename, nor the new path before it.
+    pub(crate) path_gate: RwLock<()>,
 }
 
 impl Drop for TorrentShared {
@@ -937,6 +937,13 @@ impl TorrentShared {
             }
         });
         self.disk.fds.invalidate(fdcache::key(self.id, i));
+    }
+
+    /// True when file `i` currently resolves to [`Location::Final`] (either the whole torrent is
+    /// finalized or this file has already been moved out of staging).
+    pub(crate) fn is_placed(&self, i: usize) -> bool {
+        self.location() == Location::Final
+            || rd(&self.paths).placed.get(i).copied().unwrap_or(false)
     }
 
     pub(crate) fn set_placed_files(&self, placed: Vec<bool>) {
@@ -1219,6 +1226,19 @@ impl TorrentHandle {
         rd(&self.0.paths).placed.to_vec()
     }
 
+    /// True when file `i` currently lives at [`Location::Final`] (either the torrent is finalized
+    /// or file `i` was already moved out of staging).
+    pub fn is_placed(&self, i: usize) -> bool {
+        self.0.is_placed(i)
+    }
+
+    /// Absolute path of file `i` where storage currently reads/writes it (staging while incomplete,
+    /// final once placed).
+    pub fn current_file_path(&self, i: u32) -> Result<PathBuf> {
+        let layout = self.0.layout()?;
+        Ok(self.0.current_path(&layout, i).0)
+    }
+
     /// Marks file `i` as placed at its final place ([`TorrentHandle::set_placed`]): what a move run on another handle
     /// of the same torrent placed.
     pub fn mark_placed(&self, i: u32) {
@@ -1235,7 +1255,20 @@ impl TorrentHandle {
 
     /// Re-points the torrent at a new save root/staging root ("Locate…", volume remounted elsewhere).
     pub fn set_paths(&self, root: PathBuf, staging: Option<PathBuf>) {
+        let _gate = wr(&self.0.path_gate);
         *wr(&self.0.paths) = Arc::new(Paths { root, staging, placed: Box::default() });
+        self.0.disk.fds.invalidate_torrent(self.0.id);
+        self.0.relocating.store(false, Ordering::Release);
+    }
+
+    /// Re-points the torrent at a new save root/staging root while preserving `placed` atomically
+    /// under `path_gate` (used by `SwitchLocation` so concurrent reads never see a wiped `placed`).
+    pub fn set_paths_preserving_placed(&self, root: PathBuf, staging: Option<PathBuf>) {
+        let _gate = wr(&self.0.path_gate);
+        let mut g = wr(&self.0.paths);
+        let placed = g.placed.clone();
+        *g = Arc::new(Paths { root, staging, placed });
+        drop(g);
         self.0.disk.fds.invalidate_torrent(self.0.id);
         self.0.relocating.store(false, Ordering::Release);
     }

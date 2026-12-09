@@ -290,13 +290,18 @@ impl Context<'_> {
             Some(p) => self.start(&player, Target::File(&p)),
             None => not_there(&file.name),
         };
-        if finished(&file) {
-            return open_local();
+        // Only open the local file directly if it has already reached its final saved location;
+        // if it just finished and is still moving out of `incomplete/`, fall through to the HTTP
+        // stream so playback starts immediately and continues without break across the move.
+        if finished(&file)
+            && let Some(p) = local_path(row, &file)
+        {
+            return self.start(&player, Target::File(&p));
         }
         match (self.stream)(&row.id, file.index) {
             // It finished while we were asking: open the file itself.
             Ok(info) if info.complete => open_local(),
-            Ok(info) if info.url.is_empty() => note(COULD_NOT_START),
+            Ok(info) if info.url.is_empty() => if finished(&file) { not_there(&file.name) } else { note(COULD_NOT_START) },
             Ok(info) => self.start(&player, Target::Url(&info.url)),
             Err(e) => note(stream_note(&e)),
         }
@@ -631,6 +636,32 @@ mod tests {
         assert_eq!(run(&r, vec![file(0, "a.mkv", 1, 0, "")], other, vec![arm(VLC)], None, None), note(COULD_NOT_START));
         // Finished, but not where it was saved.
         assert_eq!(run(&r, vec![file(0, "a.mkv", 5, 5, "")], stream("", false), vec![arm(VLC)], None, None), note("“a.mkv” isn't at its saved location."));
+    }
+
+    /// The failure: a video whose pieces just finished (`done == length`) is still moving from
+    /// `incomplete/` to its final saved folder; `play()` previously checked only `finished(&file)`
+    /// and showed `"isn't at its saved location"` instead of falling back to the HTTP stream.
+    #[test]
+    fn play_streams_when_finished_file_is_still_moving_out_of_incomplete() {
+        let r = row(TransferKind::Torrent, TransferState::Downloading, "/nowhere/Pack", "");
+        let got = run(
+            &r,
+            vec![file(0, "Dr No.mkv", 500, 500, "/nowhere/Pack/Dr No.mkv")],
+            stream("http://127.0.0.1:4242/tok/Dr%20No.mkv", false),
+            vec![arm(VLC)],
+            Some(0),
+            None,
+        );
+        assert_eq!(
+            got,
+            PlayStart::Launch {
+                launch: PlayLaunch::OpenUrl {
+                    app: "/Applications/VLC.app".into(),
+                    url: "http://127.0.0.1:4242/tok/Dr%20No.mkv".into(),
+                },
+                player: "VLC".into(),
+            }
+        );
     }
 
     #[test]

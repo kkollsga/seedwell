@@ -153,7 +153,7 @@ pub(crate) enum Cmd {
     SetPriority(Vec<TorrentId>, Priority),
     /// The last field: some of what is chosen is at its destination already (`space::chosen_on_disk`).
     SetFilePriorities(TorrentId, Vec<FilePriority>, bool, oneshot::Sender<Result<(), EngineError>>),
-    /// Delete every skipped (`FilePriority::Skip`) file of `id` from disk (shrinking shared-piece edge files into `.seedwell-partial`).
+    /// Delete every skipped (`FilePriority::Skip`) file of `id` from disk (keeping any shared-piece boundary slices strictly inside `incomplete/.<torrent>/`).
     ClearSkippedFiles(TorrentId, oneshot::Sender<Result<u32, EngineError>>),
     SetSeedGoal(Vec<TorrentId>, SeedGoal),
     ClearSeedGoal(Vec<TorrentId>),
@@ -824,8 +824,8 @@ impl Session {
                 continue;
             }
             any_goal = true;
-            // Files still in `.incomplete`: the `Finalized` report runs this check again.
-            if c.has(F_STAGED) {
+            // Wanted files still in `.incomplete`: the `Finalized` report runs this check again.
+            if c.unmoved() {
                 continue;
             }
             let g = &c.seed_goal;
@@ -891,7 +891,7 @@ impl Session {
                 }
                 continue;
             };
-            if c.has(F_STAGED) {
+            if c.unmoved() {
                 continue;
             }
             let window = u32::try_from(u64::from(hours) * hour).unwrap_or(u32::MAX);

@@ -106,8 +106,11 @@ pub struct TorrentRecord {
     pub goal_user: bool,
     /// The torrent was complete when first added (never send `completed`).
     pub added_complete: bool,
-    /// Wrote its data below `.incomplete` that still has to be finalized.
+    /// Wrote its data below `.incomplete` (still staged, or keeps staging for skipped files).
     pub staged: bool,
+    /// All currently wanted files have already been placed at their final location while `staged`
+    /// remains set for skipped/future files.
+    pub wanted_placed: bool,
     /// Every piece was verified when this was written.
     pub complete: bool,
     /// Placement state (see [`Placement`]).
@@ -711,6 +714,7 @@ mod tests {
             goal_user: false,
             added_complete: false,
             staged: false,
+            wanted_placed: false,
             complete: false,
             placed: Placed::No,
             last_activity: 0,

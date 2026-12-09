@@ -637,7 +637,7 @@ async fn a_changed_incomplete_location_moves_the_partial_files() {
     let mut ev = n.h.subscribe();
     n.h.add_torrent_file(t.bytes.clone(), AddOptions { peers: vec![seeder.addr()], ..Default::default() }).await.unwrap();
     wait_for("half downloaded", 30, || async { n.row(&t.id).await.filter(|r| r.done_bytes > 800_000 && r.done_bytes < 2_000_000).map(|_| ()) }).await;
-    let first_stage = l.inc.join(hex_of(&t.id));
+    let first_stage = l.inc.join(seedwell_engine::util::stage_dir_name(&t.id));
     assert!(first_stage.exists(), "partial files live in the incomplete location");
     let new_inc = l.other.join(".incomplete");
     let ni = new_inc.clone();
@@ -650,7 +650,7 @@ async fn a_changed_incomplete_location_moves_the_partial_files() {
     n.h.move_torrents(&[t.id]).await.unwrap();
     let e = wait_move_end(&mut ev, t.id, 30).await;
     assert!(matches!(e, EngineEvent::MoveFinished { .. }), "{e:?}");
-    assert!(new_inc.join(hex_of(&t.id)).exists(), "{:?}", tree(&l.other));
+    assert!(new_inc.join(seedwell_engine::util::stage_dir_name(&t.id)).exists(), "{:?}", tree(&l.other));
     assert!(!first_stage.exists(), "the old staging folder is gone: {:?}", tree(&l.inc));
     // The download carries on from where it was and ends with the right bytes in the final place.
     wait_done_h(&n.h, &t.id, 120).await;
@@ -658,7 +658,7 @@ async fn a_changed_incomplete_location_moves_the_partial_files() {
     t.verify(&l.dl, &[]);
     // The staging folder is pruned just after the finished files appear; wait for it rather
     // than race it (a leak still fails here).
-    let staged = new_inc.join(hex_of(&t.id));
+    let staged = new_inc.join(seedwell_engine::util::stage_dir_name(&t.id));
     wait_for("staging folder pruned", 15, || async { (!staged.exists()).then_some(()) }).await;
 }
 
@@ -808,7 +808,7 @@ async fn the_places_of_an_unfinished_download_include_its_staging_folder() {
     n.h.add_torrent_file(t.bytes.clone(), AddOptions::default()).await.unwrap();
     let places = n.h.torrent_places().await.unwrap();
     let p = places.iter().find(|p| p.name == "placesstaged").expect("the torrent has places");
-    assert!(p.paths.contains(&l.inc.join(seedwell_engine::util::hex(&t.id))), "its staging folder: {p:?}");
+    assert!(p.paths.contains(&l.inc.join(seedwell_engine::util::stage_dir_name(&t.id))), "its staging folder: {p:?}");
     assert!(!p.moving_somewhere, "{p:?}");
 }
 

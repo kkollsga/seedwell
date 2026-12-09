@@ -171,6 +171,65 @@ pub fn preallocate(file: &File, len: u64) -> io::Result<()> {
     file.set_len(len)
 }
 
+/// Marks `file` as sparse on file systems that require an explicit opt-in (NTFS on Windows), so
+/// writing a small boundary slice at a high offset does not allocate gigabytes of zeros. Best
+/// effort: file systems without sparse support (FAT/exFAT) simply ignore it.
+pub fn set_sparse(file: &File) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::System::IO::DeviceIoControl;
+        use windows_sys::Win32::System::Ioctl::FSCTL_SET_SPARSE;
+        let mut returned: u32 = 0;
+        // SAFETY: `file` owns a valid open file handle; `FSCTL_SET_SPARSE` takes no input or output
+        // buffer when setting the sparse attribute, and `returned` is a valid out pointer.
+        unsafe {
+            DeviceIoControl(
+                file.as_raw_handle() as HANDLE,
+                FSCTL_SET_SPARSE,
+                std::ptr::null(),
+                0,
+                std::ptr::null_mut(),
+                0,
+                &mut returned,
+                std::ptr::null_mut(),
+            );
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = file;
+    }
+}
+
+/// Bytes physically allocated on disk for `path` (counting sparse holes as 0 when the file system
+/// reports allocated blocks/compressed size, falling back to logical length).
+pub fn allocated_bytes(path: &Path) -> io::Result<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::symlink_metadata(path)?;
+        Ok(m.blocks().saturating_mul(512))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{GetCompressedFileSizeW, INVALID_FILE_SIZE};
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let mut high: u32 = 0;
+        // SAFETY: `wide` is a NUL-terminated UTF-16 path and `high` is a valid out pointer.
+        let low = unsafe { GetCompressedFileSizeW(wide.as_ptr(), &mut high) };
+        if low == INVALID_FILE_SIZE {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() != Some(0) {
+                return std::fs::symlink_metadata(path).map(|m| m.len());
+            }
+        }
+        Ok((u64::from(high) << 32) | u64::from(low))
+    }
+}
+
 /// Renames `from` to `to`, failing with `AlreadyExists` instead of replacing `to`.
 ///
 /// macOS: `renamex_np(RENAME_EXCL)`, atomic. Filesystems without support (some exFAT/FAT/SMB

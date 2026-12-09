@@ -35,17 +35,20 @@ impl Session {
             TorrentReport::Fault { kind, message } => self.on_fault(id, kind, message),
             TorrentReport::DiskBlocked { message } => self.on_disk_blocked(id, message),
             TorrentReport::Demote => {
-                self.sh.diag.demotions.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                self.stop_live(id, After::Nothing);
-                self.request_trim();
+                if !self.streaming.contains(&id) {
+                    self.sh.diag.demotions.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    self.stop_live(id, After::Nothing);
+                    self.request_trim();
+                }
             }
             TorrentReport::WantPeers => {
                 self.dht_lookup(id, false);
             }
             TorrentReport::Banned => {}
-            TorrentReport::Finalized => {
+            TorrentReport::Finalized { keep_staged } => {
                 if let Some(e) = self.table.get_mut(&id) {
-                    e.cold.set(F_STAGED, false);
+                    e.cold.set(F_STAGED, keep_staged);
+                    e.cold.set2(G_WANTED_PLACED, keep_staged);
                     if e.cold.has(F_WANTED_DONE) {
                         self.sh.emit(EngineEvent::Finished { id });
                     }
@@ -77,6 +80,7 @@ impl Session {
         let was_finished = c.finished_at != 0;
         c.set(F_WANTED_DONE, info.wanted_done);
         c.set(F_STAGED, info.staged);
+        c.set2(G_WANTED_PLACED, info.staged && info.wanted_placed);
         c.set2(G_UNVERIFIED, false);
         if first && info.complete && c.counters.down_total() == 0 {
             c.set(F_ADDED_COMPLETE, true);
@@ -171,9 +175,9 @@ impl Session {
                 ..StatDelta::default()
             });
         }
-        // With staging the files are not in their final place until `Finalized`; announce
-        // "finished" only then so a notification never points at a missing file.
-        let waiting_for_move = self.table.get(&id).is_some_and(|e| e.cold.has(F_STAGED));
+        // With staging the wanted files are not all in their final place until `Finalized`;
+        // announce "finished" only then so a notification never points at a missing file.
+        let waiting_for_move = self.table.get(&id).is_some_and(|e| e.cold.unmoved());
         if !waiting_for_move {
             self.sh.emit(EngineEvent::Finished { id });
         }
@@ -199,6 +203,7 @@ impl Session {
         // counters already describe the new selection (the actor, or the session for a Cold torrent).
         c.session_base = c.counters.wanted_done().min(c.wanted_len);
         c.set(F_WANTED_DONE, false);
+        c.set2(G_WANTED_PLACED, false);
         c.finished_at = 0;
         c.set2(G_REOPENED, true);
         // The seeding stretch ends here; the seconds so far stay counted (hit-and-run floor).

@@ -642,6 +642,7 @@ public partial class App : Application
             case "click" when Torrent() is string t && Node(t) is uint n:
                 if (pane.ListShown is LibraryList l) l.Files.Click(t, n); else done = "no list; ";
                 break;
+            case "fold" when Torrent() is string t && Node(t) is uint n: Files.ToggleFolder(t, n); break;
             case "check" when Torrent() is string t && Node(t) is uint n: Files.ToggleCheck(t, n); break;
             case "priority" when Torrent() is string t && Node(t) is uint n && Enum.TryParse<FilePriority>(arg(4), out var p): Files.SetPriority(t, n, p); break;
             case "all" when Torrent() is string t: Files.SelectAll(t, arg(3) == "on"); break;

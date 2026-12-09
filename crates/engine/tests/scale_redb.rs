@@ -81,6 +81,7 @@ fn populate(state: &std::path::Path, n: usize) {
                 goal_user: false,
                 added_complete: false,
                 staged: false,
+                wanted_placed: false,
                 complete: true,
                 placed: Placed::No,
                 last_activity: 0,

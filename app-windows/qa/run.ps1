@@ -630,7 +630,7 @@ $checks.keys = {
 }
 
 $checks.removal = {
-  $dir = New-State
+  $dir = New-State 'control'
   $p = Start-App $dir -QaControl -extra @($fixture.debian)
   try {
     WaitFor { List $dir | Where-Object { $_ -match 'Debian' } } 10000 'the torrent' | Out-Null
@@ -645,7 +645,36 @@ $checks.removal = {
     Qa $dir @('remove', 'debian') | Out-Null
     Qa $dir @('confirm') | Out-Null
     WaitFor { -not (List $dir | Where-Object { $_ -match 'Debian' }) } 10000 'the torrent to be removed' | Out-Null
-  } finally { Stop-App $dir $p; Remove-Item -Recurse -Force $dir }
+
+    # Errored transfer (HTTP 404 direct download): Remove and Delete Files still asks, while plain Remove skips confirmation.
+    $http = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+    $http.Start()
+    try {
+      $port = $http.LocalEndpoint.Port
+      $accept = $http.AcceptTcpClientAsync()
+      & $Cli --socket "$dir\state\control.sock" add "http://127.0.0.1:$port/qa-err.bin" 2>&1 | Out-Null
+      & $Cli --socket "$dir\state\control.sock" start 'qa-err' 2>&1 | Out-Null
+      for ($req = 0; $req -lt 2; $req++) {
+        if (-not $accept.Wait($(if ($req -eq 0) { 5000 } else { 1000 }))) { break }
+        $c = $accept.Result
+        try {
+          $s = $c.GetStream(); $s.ReadTimeout = 2000
+          $buf = New-Object byte[] 1024; try { $null = $s.Read($buf, 0, $buf.Length) } catch { }
+          $resp = [Text.Encoding]::ASCII.GetBytes("HTTP/1.1 404 Not Found`r`nContent-Length: 0`r`nConnection: close`r`n`r`n")
+          $s.Write($resp, 0, $resp.Length)
+        } finally { $c.Close() }
+        if ($req -eq 0) { $accept = $http.AcceptTcpClientAsync() }
+      }
+      WaitFor { $t = QaTransfer $dir 'qa-err*'; $t -and $t.state -eq 'error' } 15000 'qa-err.bin direct download to enter error state' | Out-Null
+    } finally { $http.Stop() }
+    WaitFor { (Qa $dir @('rowclick', 'qa-err')) -notmatch 'no such row' } 10000 'qa-err.bin row in Downloads' | Out-Null
+    $askDel = Qa $dir @('remove', 'qa-err', 'files')
+    if ($askDel -notmatch 'removal [^:\s]+: ') { Fail "Remove and Delete Files on errored transfer skipped confirmation: $askDel" }
+    Qa $dir @('cancel') | Out-Null
+    $plain = Qa $dir @('remove', 'qa-err')
+    if ($plain -notmatch 'removal none') { Fail "plain Remove on errored transfer still asked for confirmation: $plain" }
+    WaitFor { -not (List $dir | Where-Object { $_ -match 'qa-err' }) } 10000 'errored qa-err.bin removed immediately' | Out-Null
+  } finally { if ($p) { Stop-App $dir $p }; Remove-Item -Recurse -Force $dir }
   @("$Out\removal.png")
 }
 
@@ -3554,8 +3583,8 @@ $checks.files = {
     # Escape in a non-empty filter TextBox clears it.
     $esc = Qa $dir @('files', 'filter-escape', 'QA-Files')
     if ($esc -notmatch 'cleared;' -or $esc -notmatch 'filter ""') { Fail "Escape did not clear non-empty filter field: $esc" }
-    # Extended filter syntax (+ OR, - exclude) and scoped folder toggle while filtered.
-    $orFilter = Qa $dir @('files', 'filter', 'QA-Files', '+"file-04" +"file-06"')
+    # Extended filter syntax (+ OR with space after +, - exclude), filtered folder collapse/expand, and scoped folder toggle.
+    $orFilter = Qa $dir @('files', 'filter', 'QA-Files', '+ "file-04" + "file-06"')
     if ($orFilter -notmatch 'file-04\.txt' -or $orFilter -notmatch 'file-06\.txt' -or $orFilter -match 'file-07\.txt') { Fail "extended OR filter failed: $orFilter" }
     $scoped = Qa $dir @('files', 'filter', 'QA-Files', 'part-1')
     if ($scoped -notmatch 'part-1\.txt:On' -or $scoped -match 'part-2\.txt') { Fail "filter for part-1 did not isolate part-1: $scoped" }
@@ -3563,6 +3592,11 @@ $checks.files = {
     Qa $dir @('files', 'filter', 'QA-Files', 'part') | Out-Null
     $afterScoped = WaitFor { $s = Qa $dir @('files'); if ($s -match 'part-1\.txt:Off' -and $s -match 'pending False') { $s } } 5000 'scoped folder toggle to flush'
     if ($afterScoped -notmatch 'part-2\.txt:On') { Fail "scoped filtered folder toggle leaked onto non-matching part-2.txt: $afterScoped" }
+    # Collapsing and re-expanding a folder while a filter is active works.
+    $folded = Qa $dir @('files', 'fold', 'QA-Files', 'sub')
+    if ($folded -notmatch 'sub:' -or $folded -match 'part-1\.txt' -or $folded -match 'part-2\.txt') { Fail "collapsing folder while filtered did not hide its children: $folded" }
+    $unfolded = Qa $dir @('files', 'fold', 'QA-Files', 'sub')
+    if ($unfolded -notmatch 'part-1\.txt:Off' -or $unfolded -notmatch 'part-2\.txt:On') { Fail "re-expanding folder while filtered did not restore its children: $unfolded" }
     # Restore part-1.txt and clear filter so later assertions stay identical.
     Qa $dir @('files', 'check', 'QA-Files', 'part-1.txt') | Out-Null
     WaitFor { $s = Qa $dir @('files'); if ($s -match 'part-1\.txt:On' -and $s -match 'pending False') { $s } } 5000 'part-1.txt restored' | Out-Null

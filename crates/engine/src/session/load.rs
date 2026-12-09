@@ -125,6 +125,7 @@ impl Session {
             c.set(F_WANTED_DONE, r.finished_at.is_some());
             c.set(F_ADDED_COMPLETE, r.added_complete);
             c.set(F_STAGED, r.staged);
+            c.set2(G_WANTED_PLACED, r.staged && r.wanted_placed);
             self.next_pos = self.next_pos.max(r.queue_pos + 1);
             // The profiles may have changed since the record was written: match the announce URLs now.
             if let Some(p) = &pol {

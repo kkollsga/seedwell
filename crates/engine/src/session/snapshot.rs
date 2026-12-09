@@ -222,6 +222,7 @@ impl Session {
                 priority: FilePriority::Normal,
                 padding: false,
                 uploaded: 0,
+                at_final: row.done_bytes >= row.total_bytes && row.total_bytes > 0,
             }];
             let detail = TorrentDetail { row, files, trackers: Vec::new(), peers: Vec::new(), piece_count: 0, piece_length: 0, comment: None };
             let _ = reply.send(Ok(detail));
@@ -234,7 +235,7 @@ impl Session {
         let row = self.row(e, self.sh.policy().as_deref());
         let live_tx = e.live.as_ref().filter(|l| !l.stopping).map(|l| l.tx.clone());
         let has_meta = e.cold.has_metadata();
-        let (all_complete, wanted_done, prios) = (e.cold.complete(), e.cold.finished(), e.cold.file_prios.clone());
+        let (all_complete, wanted_done, staged, prios) = (e.cold.complete(), e.cold.finished(), e.cold.has(F_STAGED), e.cold.file_prios.clone());
         let resume = if live_tx.is_none() && has_meta && !all_complete { self.newest_resume(&id) } else { None };
         let save_path = self.save_path(&e.cold);
         let store = self.sh.store.clone();
@@ -251,7 +252,7 @@ impl Session {
                         None
                     }
                 }
-                None if has_meta => tokio::task::spawn_blocking(move || cold_parts(&*store, &id, &save_path, all_complete, wanted_done, prios.as_deref(), resume.as_ref()))
+                None if has_meta => tokio::task::spawn_blocking(move || cold_parts(&*store, &id, &save_path, all_complete, wanted_done, staged, prios.as_deref(), resume.as_ref()))
                     .await
                     .ok()
                     .flatten(),
@@ -270,12 +271,14 @@ impl Session {
 }
 
 /// Detail of a Cold torrent, read from its stored `.torrent` and resume bitfield.
+#[allow(clippy::too_many_arguments)]
 fn cold_parts(
     store: &dyn crate::persist::Store,
     id: &TorrentId,
     save_path: &std::path::Path,
     all_complete: bool,
     wanted_done: bool,
+    staged: bool,
     prios: Option<&[u8]>,
     resume: Option<&crate::persist::ResumeRecord>,
 ) -> Option<DetailParts> {
@@ -331,6 +334,14 @@ fn cold_parts(
             } else {
                 0
             };
+            let final_disk = match placed.get(f.index) {
+                Some(Some(abs)) => crate::organize::proper_edge(abs),
+                _ => crate::organize::source_path(save_path, &mi, f.path),
+            };
+            let at_final = !staged
+                || (!skipped
+                    && done >= f.length
+                    && std::fs::symlink_metadata(&final_disk).is_ok_and(|m| m.is_file() && m.len() == f.length));
             FileInfo {
                 path: match placed.get(f.index) {
                     Some(Some(abs)) if hidden_edge => {
@@ -349,6 +360,7 @@ fn cold_parts(
                 done,
                 padding: f.is_padding(),
                 uploaded: 0,
+                at_final,
             }
         })
         .collect();

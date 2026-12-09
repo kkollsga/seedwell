@@ -34,7 +34,7 @@ impl Session {
     pub(super) fn live_status_folder(&self, id: &crate::api::TorrentId) -> Option<StatusFolder> {
         let e = self.table.get(id)?;
         let c = &e.cold;
-        if !c.finished() || c.has(F_STAGED) || c.awaiting() || self.directs.contains_key(id) {
+        if !c.finished() || c.unmoved() || c.awaiting() || self.directs.contains_key(id) {
             return None;
         }
         let stopped = matches!(c.want, Want::Paused | Want::GoalReached);

@@ -255,12 +255,13 @@ impl Torrent {
         }
         let piece_count = mi.piece_count() as u32;
         let mut staged = sp.staged;
-        // Staged, but its incomplete folder is gone while the folder holding it is there: the move
-        // finished (the process died before the record said so) or the folder was removed. Either
-        // way look at the final place. When the folder holding it is not there either (its drive is
-        // away, or a network drive cannot be reached), wait for it: looking at the final place would
-        // find nothing and download it all again.
-        if staged && !sp.fresh && let Some(s) = self.staging.as_ref() && !s.is_dir() {
+        let staging_present = self.staging.as_ref().is_some_and(|s| s.is_dir());
+        // Staged, but its incomplete folder is gone while the folder holding it is there: either
+        // the move finished (the process died before the record said so) or all wanted files of a
+        // partial torrent finished and staging had no edge files left to keep. When the folder
+        // holding it is not there either (its drive is away, or a network drive cannot be reached),
+        // wait for it: looking at the final place would find nothing and download it all again.
+        if staged && !sp.fresh && let Some(s) = self.staging.as_ref() && !staging_present {
             if let Some(p) = s.parent().filter(|p| !p.is_dir()) {
                 // (Named: the user can tell which drive to connect.) The folder that is missing: the incomplete folder
                 // when one is set; else the save folder, which holds the default one.
@@ -270,7 +271,9 @@ impl Torrent {
             if s.parent().is_none() {
                 return Err(Fail::Missing("the incomplete folder is not available".into()));
             }
-            staged = false;
+            if sp.resume.as_ref().is_some_and(|r| r.complete) {
+                staged = false;
+            }
         }
         let handle = self.sh.disk.add_torrent(
             layout.clone(),
@@ -298,12 +301,13 @@ impl Torrent {
             None
         };
         let mut have: Option<Bitfield> = None;
+        let mut trusted_adopted: Vec<bool> = Vec::new();
         let mut fresh_fingerprints = false;
         if let (Some(r), false, false) = (sp.resume.as_ref(), sp.fresh, sp.force_recheck) {
             if staged {
                 handle.set_location(Location::Staging);
             }
-            have = self.validate_resume(&handle, &layout, r, piece_count, look.as_ref()).await?;
+            have = self.validate_resume(&handle, &layout, r, piece_count, look.as_ref(), staging_present, &mut trusted_adopted).await?;
             if have.is_some() && r.complete {
                 self.fps = Some(r.fingerprints.clone());
             }
@@ -369,10 +373,13 @@ impl Torrent {
             self.resume_dirty = true;
         }
         if !fresh_fingerprints && let Some(look) = &look && look.adopting.iter().any(|a| *a) {
-            // Accepted without a recheck: no file at a final place the move did not put there is taken as ours.
+            // Accepted without a recheck: keep files we trusted as already-placed when staging was
+            // cleanly pruned, and clear any other unjournaled final file so foreign files are never adopted.
             let mut placed = handle.placed();
-            for (p, a) in placed.iter_mut().zip(&look.adopting) {
-                *p &= !*a;
+            for (i, (p, a)) in placed.iter_mut().zip(&look.adopting).enumerate() {
+                if *a && !trusted_adopted.get(i).copied().unwrap_or(false) {
+                    *p = false;
+                }
             }
             handle.set_placed(placed);
         }
@@ -426,7 +433,7 @@ impl Torrent {
             handle.set_verified(have.iter_ones());
         }
         if !complete || !staged {
-            if !complete {
+            if !wanted_done {
                 handle.ensure_root().map_err(|e| match e {
                     seedwell_storage::StorageError::MissingRoot => {
                         Fail::Missing(crate::util::folder_away("save", &self.save_path, false))
@@ -459,6 +466,14 @@ impl Torrent {
             .sum();
         self.counters.set_wanted_done(picker.as_ref().map_or(wanted_length, |pk| pk.wanted_done_bytes(wanted_length)));
         self.live.wanted_remaining.store(picker.as_ref().map_or(0, Picker::wanted_remaining_bytes), Ordering::Relaxed);
+        let wanted_placed = wanted_done
+            && (!staged
+                || (0..nfiles).all(|i| {
+                    layout.file_is_padding(i)
+                        || file_prio[i] == 0
+                        || handle.is_placed(i)
+                }));
+        self.partial_finalized_reported = staged && !complete && wanted_placed;
         self.meta = Some(Meta {
             wanted_len: wanted_length,
             layout: layout.clone(),
@@ -483,6 +498,7 @@ impl Torrent {
             wanted_done,
             announce,
             staged,
+            wanted_placed,
         })));
         if fresh_fingerprints && complete {
             self.spawn_fingerprints();
@@ -531,6 +547,7 @@ impl Torrent {
     }
 
     /// Resume data accepted? `Ok(None)` means "recheck instead".
+    #[allow(clippy::too_many_arguments)]
     async fn validate_resume(
         &mut self,
         handle: &seedwell_storage::TorrentHandle,
@@ -538,6 +555,8 @@ impl Torrent {
         r: &ResumeRecord,
         piece_count: u32,
         look: Option<&seedwell_storage::StagedLook>,
+        staging_present: bool,
+        trusted_adopted: &mut Vec<bool>,
     ) -> Result<Option<Bitfield>, Fail> {
         use seedwell_storage::StagedFile;
         let nfiles = layout.file_count();
@@ -597,16 +616,62 @@ impl Torrent {
         let Ok(bf) = Bitfield::from_wire(&r.bitfield, piece_count) else {
             return Ok(None);
         };
-        let missing = match look {
-            // Not trusted in either place: a file that is not there at its full length.
-            Some(look) => look.files.iter().map(|f| matches!(f, StagedFile::Missing | StagedFile::Unsure)).collect(),
-            None => {
-                let Some(m) = self.missing_files(handle).await? else {
-                    self.shutting_down = true;
-                    return Ok(None);
-                };
-                m
+        if let Some(look) = look {
+            trusted_adopted.resize(nfiles, false);
+            let pl_u64 = u64::from(layout.piece_length().max(1));
+            for (i, trusted) in trusted_adopted.iter_mut().enumerate().take(nfiles) {
+                let len = layout.file_len(i);
+                if len == 0 {
+                    if !staging_present
+                        && look.adopting.get(i).copied().unwrap_or(false)
+                        && look.final_lens.get(i).copied().flatten() == Some(0)
+                    {
+                        *trusted = true;
+                    }
+                    continue;
+                }
+                if !layout.pieces_of_file(i).any(|p| bf.has(p)) {
+                    continue;
+                }
+                match look.files.get(i).copied() {
+                    Some(StagedFile::Placed | StagedFile::Staged) => {}
+                    Some(StagedFile::Unsure) => {
+                        // A shrunk boundary-only edge file in staging (written by Clear Disabled):
+                        // valid if its length covers every verified piece slice inside this file.
+                        let f_start = layout.file_start(i);
+                        let max_verified_end = layout
+                            .pieces_of_file(i)
+                            .filter(|&p| bf.has(p))
+                            .map(|p| ((u64::from(p) + 1) * pl_u64).min(f_start + len) - f_start)
+                            .max()
+                            .unwrap_or(0);
+                        let shrunk_edge_ok = look
+                            .staged_lens
+                            .get(i)
+                            .copied()
+                            .flatten()
+                            .is_some_and(|l| l > 0 && l >= max_verified_end);
+                        // A finished wanted file of a partial torrent whose staging folder was
+                        // pruned because no edge files remained: present at Final at full length
+                        // with all its pieces verified.
+                        let pruned_placed_ok = !staging_present
+                            && look.adopting.get(i).copied().unwrap_or(false)
+                            && look.final_lens.get(i).copied().flatten() == Some(len)
+                            && layout.pieces_of_file(i).all(|p| bf.has(p));
+                        if pruned_placed_ok {
+                            *trusted = true;
+                        } else if !shrunk_edge_ok {
+                            return Ok(None);
+                        }
+                    }
+                    _ => return Ok(None),
+                }
             }
+            return Ok(Some(bf));
+        }
+        let Some(missing) = self.missing_files(handle).await? else {
+            self.shutting_down = true;
+            return Ok(None);
         };
         for (i, gone) in missing.iter().enumerate() {
             if *gone

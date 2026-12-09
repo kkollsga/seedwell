@@ -219,11 +219,22 @@ async fn a_download_in_progress_is_not_moved_and_finishes_in_active() {
     wait_for("some data", 20, || async { (n.row(&t.id).await?.done_bytes > 50_000).then_some(()) }).await;
     for _ in 0..6 {
         tokio::time::sleep(Duration::from_millis(250)).await;
-        if n.row(&t.id).await.is_some_and(|r| r.done_bytes >= t.total()) {
+        let Some(d) = n.h.torrent_detail(t.id).await.ok() else { continue };
+        if d.row.done_bytes >= t.total() {
             break;
         }
-        assert!(!l.dl.join("Active/flowbundle").exists(), "nothing is in the finished location before the download ends: {:?}", top(&l.dl));
-        assert!(l.inc.join(hex_of(&t.id)).exists(), "the data is staged");
+        // Unfinished files must never appear in the finished location (finished files may move
+        // individually as each one completes).
+        for (i, f) in d.files.iter().enumerate() {
+            if f.done < f.length {
+                assert!(
+                    !t.file_path(&l.dl.join("Active"), i).exists(),
+                    "unfinished file {i} appeared in finished location: {:?}",
+                    top(&l.dl)
+                );
+            }
+        }
+        assert!(l.inc.join(seedwell_engine::util::stage_dir_name(&t.id)).exists(), "the data is staged");
     }
     wait_event(&mut ev, 60, |e| matches!(e, EngineEvent::Finished { id } if *id == t.id)).await;
     wait_at(&t, l.dl.join("Active"), "finished into Active").await;

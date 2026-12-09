@@ -275,7 +275,8 @@ fn all_entries(
         out.push(item("Copy Magnet Link", RowCommand::CopyMagnet));
     }
     out.push(CommandEntry::Separator);
-    out.push(item("Remove…", RowCommand::Remove));
+    let remove_title = if crate::removal::needs_confirmation(&rows, false) { "Remove…" } else { "Remove" };
+    out.push(item(remove_title, RowCommand::Remove));
     out.push(CommandEntry::Item {
         command: RowCommand::RemoveAndDeleteFiles,
         title: "Remove and Delete Files…".into(),
@@ -832,6 +833,13 @@ mod tests {
         let e = one(r, false);
         assert!(!titles(&e).contains("Copy Magnet Link"));
         assert!(titles(&e).ends_with("|Rule: Default >|-|Remove…|Remove and Delete Files…"), "{}", titles(&e));
+    }
+
+    #[test]
+    fn errored_rows_label_remove_without_ellipsis_while_delete_files_keeps_it() {
+        let err = row("e", TransferState::Error);
+        let e = one(err, false);
+        assert!(titles(&e).ends_with("|-|Remove|Remove and Delete Files…"), "{}", titles(&e));
     }
 
     #[test]

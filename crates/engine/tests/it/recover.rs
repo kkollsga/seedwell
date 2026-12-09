@@ -321,7 +321,7 @@ async fn a_finished_folder_gone_at_the_move_waits_for_it_and_moves_when_back() {
     .await;
     // No peers yet: the download starts (it makes its folders) but cannot finish.
     leech.h.add_torrent_file(t.bytes.clone(), AddOptions::default()).await.unwrap();
-    wait_for("the staging folder", 20, || async { (inc.join(hex_of(&t.id)).is_dir() && save.is_dir()).then_some(()) }).await;
+    wait_for("the staging folder", 20, || async { (inc.join(seedwell_engine::util::stage_dir_name(&t.id)).is_dir() && save.is_dir()).then_some(()) }).await;
     std::fs::remove_dir_all(&save).unwrap();
     std::fs::write(&save, b"").unwrap();
 
@@ -331,7 +331,7 @@ async fn a_finished_folder_gone_at_the_move_waits_for_it_and_moves_when_back() {
     })
     .await;
     assert_eq!(row.state, TorrentState::MissingData, "waits for the drive, not an error: {:?}", row.error);
-    assert!(inc.join(hex_of(&t.id)).is_dir(), "the files stay where they are");
+    assert!(inc.join(seedwell_engine::util::stage_dir_name(&t.id)).is_dir(), "the files stay where they are");
 
     // The drive is back: the mount notification resumes it and the files move.
     std::fs::remove_file(&save).unwrap();
@@ -339,7 +339,7 @@ async fn a_finished_folder_gone_at_the_move_waits_for_it_and_moves_when_back() {
     leech.h.volumes_changed();
     // Nobody needs to connect for the move: the finished torrent starts by itself, finds its data in the incomplete
     // folder (it has no fingerprints before the move) and moves it.
-    let staging = inc.join(hex_of(&t.id));
+    let staging = inc.join(seedwell_engine::util::stage_dir_name(&t.id));
     wait_for("the files moved", 30, || async { (!staging.exists()).then_some(()) }).await;
     wait_done(&leech, &t.id, 30).await;
     t.verify(&save, &[]);
@@ -392,7 +392,7 @@ async fn a_move_to_a_drive_that_is_away_waits_for_the_drive_not_for_room() {
     std::fs::create_dir_all(&save).unwrap();
     leech.h.update_config(|c| c.smart_add.free_space_override = Some(space::RESERVE + 1_000_000_000));
     leech.h.volumes_changed();
-    let staging = inc.join(hex_of(&t.id));
+    let staging = inc.join(seedwell_engine::util::stage_dir_name(&t.id));
     wait_for("the files moved", 30, || async { (!staging.exists()).then_some(()) }).await;
     wait_done(&leech, &t.id, 30).await;
     t.verify(&save, &[]);
@@ -557,7 +557,7 @@ async fn an_unmoved_download_whose_incomplete_folder_is_away_waits_and_never_dow
     let mut leech = node(cfg.clone()).await;
     // Finished but not moved: the save folder is away when the download completes.
     leech.h.add_torrent_file(t.bytes.clone(), AddOptions::default()).await.unwrap();
-    wait_for("the staging folder", 20, || async { (inc.join(hex_of(&t.id)).is_dir() && save.is_dir()).then_some(()) }).await;
+    wait_for("the staging folder", 20, || async { (inc.join(seedwell_engine::util::stage_dir_name(&t.id)).is_dir() && save.is_dir()).then_some(()) }).await;
     std::fs::remove_dir_all(&save).unwrap();
     std::fs::write(&save, b"").unwrap();
     leech.h.add_peers(t.id, vec![seeder.addr()]);
@@ -596,7 +596,7 @@ async fn an_unmoved_download_whose_incomplete_folder_is_away_waits_and_never_dow
 
     z.reconnect();
     leech.h.volumes_changed();
-    let staging = inc.join(hex_of(&t.id));
+    let staging = inc.join(seedwell_engine::util::stage_dir_name(&t.id));
     wait_for("the files moved", 30, || async { (!staging.exists()).then_some(()) }).await;
     wait_done(&leech, &t.id, 30).await;
     t.verify(&save, &[]);
@@ -711,7 +711,7 @@ async fn a_move_cut_off_partway_is_finished_by_its_retry_without_downloading() {
     })
     .await;
     leech.h.add_torrent_file(t.bytes.clone(), AddOptions::default()).await.unwrap();
-    let staging = inc.join(hex_of(&t.id));
+    let staging = inc.join(seedwell_engine::util::stage_dir_name(&t.id));
     wait_for("the staging folder", 20, || async { staging.is_dir().then_some(()) }).await;
     // The first file (`a/one.bin`) can move; the folder of the next ones (`a/b`) cannot be reached.
     let a = t.file_path(&save, 0).parent().unwrap().to_path_buf();
@@ -762,7 +762,7 @@ async fn a_partial_move_retried_while_the_disk_is_full_is_finished_without_a_rec
     let mut leech = node(cfg(1_000_000_000)).await;
     let prios = vec![FilePriority::Normal, FilePriority::Normal, FilePriority::Normal, FilePriority::Skip];
     leech.h.add_torrent_file(t.bytes.clone(), AddOptions { file_priorities: prios, ..Default::default() }).await.unwrap();
-    wait_for("the staging folder", 20, || async { inc.join(hex_of(&t.id)).is_dir().then_some(()) }).await;
+    wait_for("the staging folder", 20, || async { inc.join(seedwell_engine::util::stage_dir_name(&t.id)).is_dir().then_some(()) }).await;
     // The first file (`a/one.bin`) can move; the folder of the next one (`a/b`) refuses new files.
     let b = t.file_path(&save, 1).parent().unwrap().to_path_buf();
     std::fs::create_dir_all(&b).unwrap();
@@ -848,7 +848,7 @@ async fn a_move_without_room_waits_for_room_and_serves_meanwhile() {
     assert!(!t.file_path(&save, 0).exists());
 
     leech.h.update_config(|c| c.smart_add.free_space_override = Some(space::RESERVE + 1_000_000_000));
-    let staging = inc.join(hex_of(&t.id));
+    let staging = inc.join(seedwell_engine::util::stage_dir_name(&t.id));
     wait_for("the files moved", 30, || async { (!staging.exists()).then_some(()) }).await;
     wait_done(&leech, &t.id, 30).await;
     t.verify(&save, &[]);
@@ -1048,7 +1048,7 @@ impl Unmoved {
         })
         .await;
         leech.h.add_torrent_file(t.bytes.clone(), AddOptions::default()).await.unwrap();
-        let staging = inc.join(hex_of(&t.id));
+        let staging = inc.join(seedwell_engine::util::stage_dir_name(&t.id));
         wait_for("the staging folder", 20, || async { (staging.is_dir() && save.is_dir()).then_some(()) }).await;
         std::fs::remove_dir_all(&save).unwrap();
         std::fs::write(&save, b"").unwrap();
@@ -1154,7 +1154,7 @@ async fn a_recheck_of_a_move_cut_off_partway_finds_the_moved_files_where_they_ar
     })
     .await;
     leech.h.add_torrent_file(t.bytes.clone(), AddOptions::default()).await.unwrap();
-    let staging = inc.join(hex_of(&t.id));
+    let staging = inc.join(seedwell_engine::util::stage_dir_name(&t.id));
     wait_for("the staging folder", 20, || async { staging.is_dir().then_some(()) }).await;
     let a = t.file_path(&save, 0).parent().unwrap().to_path_buf();
     std::fs::create_dir_all(&a).unwrap();
@@ -1237,7 +1237,7 @@ async fn a_move_with_skipped_files_stopped_partway_serves_the_files_it_placed() 
     let mut leech = node(cfg.clone()).await;
     let prios = vec![FilePriority::Normal, FilePriority::Normal, FilePriority::Normal, FilePriority::Skip];
     leech.h.add_torrent_file(t.bytes.clone(), AddOptions { file_priorities: prios.clone(), ..Default::default() }).await.unwrap();
-    wait_for("the staging folder", 20, || async { inc.join(hex_of(&t.id)).is_dir().then_some(()) }).await;
+    wait_for("the staging folder", 20, || async { inc.join(seedwell_engine::util::stage_dir_name(&t.id)).is_dir().then_some(()) }).await;
     // The first file (`a/one.bin`) can move; the folder of the next one (`a/b`) refuses new files.
     let b = t.file_path(&save, 1).parent().unwrap().to_path_buf();
     std::fs::create_dir_all(&b).unwrap();

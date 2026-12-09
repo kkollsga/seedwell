@@ -43,6 +43,7 @@ use crate::tier::Tier;
 use crate::util::Rng;
 
 pub(crate) use magnet::MetaFetch;
+pub(crate) use maintenance::{staging_has_any_journal, staging_has_data_files};
 pub(crate) use startup::build_layout;
 
 /// Messages a torrent actor receives.
@@ -59,6 +60,8 @@ pub(crate) enum TorrentMsg {
     Fingerprints(Vec<Option<[u8; 20]>>),
     /// The move of the finished files ended; a failure says what kind it was (a missing volume waits for it).
     Finalized(Result<(), (crate::peer::FaultKind, String)>),
+    /// One finished wanted file finished moving out of `incomplete/.<torrent>/` to its final path.
+    FileMoved { file: u32, result: Result<bool, (crate::peer::FaultKind, String)> },
     /// The network is back after an outage or a wake (SPEC 7C.4c): a torrent with nobody
     /// connected forgets its dial backoff and dials again.
     NetRestored,
@@ -171,6 +174,9 @@ pub(crate) struct ReadyInfo {
     pub wanted_done: bool,
     pub announce: Vec<Vec<String>>,
     pub staged: bool,
+    /// True when all currently wanted files are already at their final location while `staged`
+    /// remains set for skipped/future files.
+    pub wanted_placed: bool,
 }
 
 /// Reports to the session.
@@ -190,8 +196,10 @@ pub(crate) enum TorrentReport {
     Demote,
     WantPeers,
     Banned,
-    /// The finished files were moved out of `.incomplete`.
-    Finalized,
+    /// The finished files were moved out of `.incomplete`. When `keep_staged` is true, skipped
+    /// files remain so `F_STAGED` stays active for any files downloaded later while wanted files
+    /// are already at their final place.
+    Finalized { keep_staged: bool },
 }
 
 /// Numbers the session reads without asking.
@@ -638,6 +646,19 @@ pub(crate) struct Torrent {
     /// Told to stop while the finished files were being moved: answered (and the actor ends) once the move is over, so
     /// whoever stopped it (a removal that deletes the files) never finds them half moved.
     pub shutdown_after_finalize: Option<oneshot::Sender<ShutdownInfo>>,
+    /// Wanted files whose pieces are 100% verified and waiting to move individually to `Final`.
+    pub pending_file_moves: VecDeque<u32>,
+    /// The one file currently moving via `move_file_to_final` (at most one in flight per torrent).
+    pub moving_file: Option<u32>,
+    /// Files whose per-file move failed while the download was still in progress; retried once all
+    /// wanted pieces finish so a temporary destination fault never interrupts an active download.
+    pub deferred_file_moves: HashSet<u32>,
+    /// First move fault seen after `wanted_done`, held until remaining movable files in the queue
+    /// finish moving.
+    pub pending_move_fault: Option<(crate::peer::FaultKind, String)>,
+    /// True once `TorrentReport::Finalized { keep_staged: true }` has been reported for the current
+    /// wanted selection.
+    pub partial_finalized_reported: bool,
     pub meta_fetch: Option<MetaFetch>,
     pub info_cache: Option<(Instant, Arc<[u8]>)>,
     pub info_loading: bool,
@@ -748,6 +769,11 @@ impl Torrent {
             finalizing: false,
             shutting_down: false,
             shutdown_after_finalize: None,
+            pending_file_moves: VecDeque::new(),
+            moving_file: None,
+            deferred_file_moves: HashSet::new(),
+            pending_move_fault: None,
+            partial_finalized_reported: false,
             meta_fetch: None,
             info_cache: None,
             info_loading: false,
@@ -895,6 +921,16 @@ impl Torrent {
                     return true;
                 }
             }
+            TorrentMsg::FileMoved { file, result } => {
+                self.on_file_moved(file, result);
+                if !self.finalizing
+                    && self.moving_file.is_none()
+                    && let Some(reply) = self.shutdown_after_finalize.take()
+                {
+                    let _ = reply.send(self.shutdown_info());
+                    return true;
+                }
+            }
             TorrentMsg::Cmd(c) => return self.on_cmd(c),
         }
         false
@@ -908,8 +944,9 @@ impl Torrent {
                     let _ = p.tx.try_send(PeerCmd::Disconnect);
                 }
                 // The finished files are moving out of staging (a task of their own): the stop is answered when
-                // the move is over (`Finalized`), never with some files moved and others not.
-                if self.finalizing {
+                // the move is over (`Finalized` / `FileMoved`), never with an in-flight move cut off.
+                self.pending_file_moves.clear();
+                if self.finalizing || self.moving_file.is_some() {
                     self.shutdown_after_finalize = Some(reply);
                     return false;
                 }

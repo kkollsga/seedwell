@@ -654,3 +654,80 @@ fn a_copy_cut_off_earlier_does_not_hold_the_room_its_retry_needs() {
     h.finalize(journal, opts(total + 1_000 - (big - 1))).unwrap().wait().unwrap();
     assert_finalized(&h, &s, &root);
 }
+
+/// The failure: moving a finished file out of `incomplete/` while an active video stream reads it
+/// via `read_block` either hits `NotFound` during a same-volume rename (between rename and
+/// `mark_placed`), hits a sharing violation on Windows, or unlinks the staging file before reads
+/// flip to the final copy on a cross-volume copy. Both same-volume and cross-volume (`force_copy`)
+/// moves must let continuous concurrent `read_block` readers stream byte-for-byte with zero errors
+/// while leaving sibling incomplete files untouched in staging.
+#[test]
+fn move_file_to_final_streams_without_break_same_volume_and_cross_volume() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    for force_copy in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("dl");
+        let (s, _) = staged_torrent(dir.path(), 256 * 1024);
+        let io = disk();
+        let h = io.add_torrent(s.layout.clone(), TorrentConfig::download(&root).with_default_staging());
+        populate_staging(&h, &s);
+
+        let f0_start = s.layout.file_start(0);
+        let f0_len = s.layout.file_len(0);
+        let piece_len = u64::from(s.layout.piece_length());
+        let expected = s.stream[f0_start as usize..(f0_start + f0_len) as usize].to_vec();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let reader_h = h.clone();
+        let reader_stop = stop.clone();
+        let reader_reads = reads.clone();
+        let expected_clone = expected.clone();
+        let reader = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            while !reader_stop.load(Ordering::Relaxed) || reader_reads.load(Ordering::Relaxed) < 4 {
+                let mut off = 0u64;
+                while off < f0_len {
+                    let abs = f0_start + off;
+                    let piece = (abs / piece_len) as u32;
+                    let begin = (abs % piece_len) as u32;
+                    let n = ((f0_len - off).min(piece_len - u64::from(begin)).min(16 * 1024)) as usize;
+                    buf = reader_h
+                        .read_block(piece, begin, n, buf)
+                        .expect("read_block submit")
+                        .wait()
+                        .unwrap_or_else(|e| panic!("concurrent read failed (force_copy={force_copy}): {e:?}"));
+                    assert_eq!(
+                        &buf[..],
+                        &expected_clone[off as usize..off as usize + n],
+                        "corrupt bytes during move (force_copy={force_copy})"
+                    );
+                    off += n as u64;
+                }
+                reader_reads.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+
+        // Let the reader stream at least one full pass before triggering the move mid-stream.
+        while reads.load(Ordering::Relaxed) < 1 {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let journal = root.join(".incomplete").join("t.p.journal");
+        let opts = FinalizeOptions { force_copy, ..FinalizeOptions::default() };
+        assert!(h.move_file_to_final(0, journal, opts).unwrap().wait().unwrap());
+        // Let the reader complete more passes after the move so it definitely reads from Final.
+        let after = reads.load(Ordering::Relaxed) + 2;
+        while reads.load(Ordering::Relaxed) < after {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        stop.store(true, Ordering::Relaxed);
+        reader.join().unwrap();
+
+        assert!(h.is_placed(0), "file 0 must be placed at Final");
+        assert!(!h.is_placed(1), "sibling file 1 must remain in Staging");
+        assert!(final_path(&h, 0).is_file(), "file 0 exists at Final");
+        assert!(!h.file_path(0, Location::Staging).unwrap().exists(), "file 0 left Staging");
+        assert!(h.file_path(1, Location::Staging).unwrap().is_file(), "file 1 still in Staging");
+        assert!(!final_path(&h, 1).exists(), "file 1 never appears in Final");
+    }
+}

@@ -616,3 +616,179 @@ async fn clear_skipped_files_removes_disabled_files_and_keeps_wanted_seedable() 
     .await;
     assert_eq!(std::fs::read(t.file_path(a.dir.path(), 1)).unwrap(), t.files[1].1);
 }
+
+/// The failure: partial/skipped files leak into the final folder (as `.seedwell-partial/` or
+/// directly when a partial torrent finishes or new files are selected later), completed files wait
+/// for unrelated downloads before leaving `incomplete/`, or Clear Disabled leaves disabled files
+/// behind in `incomplete/.<torrent>/` or `.seedwell-partial/`.
+///
+/// Mirrors the James Bond flow: download `Dr No` and `Moonraker`, deselect `Moonraker` halfway and
+/// click Clear Disabled, verify `Dr No` moves to the final folder with zero `.seedwell-partial/`
+/// in the final location, zero `Moonraker` files anywhere on disk, `Dr No` stays seedable across
+/// a restart with zero rechecks, and selecting another movie later stages it in `incomplete/.<hash>/`
+/// before moving it to final on completion.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn partial_files_stay_in_incomplete_move_as_each_finishes_and_clear_disabled_deletes_them() {
+    let t = make_torrent(&TorrentSpec {
+        name: "James.Bond.Pack",
+        piece_len: 16_384,
+        files: &[
+            ("Dr No.mkv", 80_000),            // shares piece 4 with From Russia.mkv
+            ("From Russia.mkv", 80_000),      // skipped edge neighbor of Dr No
+            ("Goldfinger.mkv", 96_000),       // skipped non-edge, enabled later
+            ("Moonraker.mkv", 220_000),       // initially wanted, deselected halfway + cleared
+        ],
+        private: false,
+        announce: None,
+        seed: 941,
+    });
+    let seeder = seeded(&t, |c| c.up_limit = Some(120_000)).await;
+    let vol = tempfile::tempdir().unwrap();
+    let (save, inc, state) = (vol.path().join("final"), vol.path().join("incomplete"), vol.path().join("state"));
+    std::fs::create_dir_all(&save).unwrap();
+    std::fs::create_dir_all(&inc).unwrap();
+
+    let cfg = {
+        let inc = inc.clone();
+        move |c: &mut EngineConfig| {
+            c.incomplete_dir = Some(inc.clone());
+            c.use_staging = true;
+        }
+    };
+    let mut a = snode(&state, &save, None, cfg.clone()).await;
+    let stage = inc.join(seedwell_engine::util::stage_dir_name(&t.id));
+
+    // Start downloading Dr No + Moonraker (From Russia & Goldfinger skipped).
+    a.h.add_torrent_file(
+        t.bytes.clone(),
+        AddOptions {
+            peers: vec![seeder.addr()],
+            file_priorities: vec![FilePriority::Normal, FilePriority::Skip, FilePriority::Skip, FilePriority::Normal],
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    // Wait until partial data is written in `incomplete/.<hash>/` for Moonraker.
+    wait_for("partial files inside incomplete/.<hash>/", 20, || async {
+        let d = a.h.torrent_detail(t.id).await.ok()?;
+        let f3 = d.files.get(3)?;
+        (stage.is_dir() && f3.done > 0 && f3.done < f3.length).then_some(())
+    })
+    .await;
+    // Partial/unfinished Moonraker must NEVER appear in the final folder.
+    assert!(!t.file_path(&save, 3).exists(), "unfinished Moonraker must not exist in final folder");
+    assert!(!save.join(&t.name).join(".seedwell-partial").exists(), "no .seedwell-partial in final folder");
+
+    // Halfway through: deselect Moonraker and click Clear Disabled.
+    a.h.set_file_priorities(t.id, vec![FilePriority::Normal, FilePriority::Skip, FilePriority::Skip, FilePriority::Skip])
+        .await
+        .unwrap();
+    let cleared = a.h.clear_skipped_files(t.id).await.unwrap();
+    assert!(cleared >= 1, "Moonraker must be cleared");
+    assert!(!t.file_path(&stage, 3).exists(), "Moonraker must be deleted from incomplete/.<hash>/");
+    assert!(!t.file_path(&save, 3).exists(), "Moonraker must not exist in final folder");
+
+    // Wait for Dr No to finish and move to the final folder.
+    wait_for("Dr No moved to final", 30, || async {
+        let d = a.h.torrent_detail(t.id).await.ok()?;
+        let f0 = d.files.first()?;
+        (f0.done == f0.length && f0.at_final && t.file_path(&save, 0).is_file()).then_some(())
+    })
+    .await;
+    assert_eq!(std::fs::read(t.file_path(&save, 0)).unwrap(), t.files[0].1);
+    assert!(!t.file_path(&stage, 0).exists(), "finished Dr No must leave incomplete/.<hash>/");
+    assert!(!t.file_path(&save, 1).exists(), "skipped edge file must never appear in final folder");
+    assert!(!save.join(&t.name).join(".seedwell-partial").exists(), "no .seedwell-partial in final folder ever");
+    // Clearing once more shrinks any edge file written while Dr No finished its boundary piece,
+    // and a repeat call immediately after is a no-op.
+    let _ = a.h.clear_skipped_files(t.id).await.unwrap();
+    assert_eq!(a.h.clear_skipped_files(t.id).await.unwrap(), 0, "repeat clear is a no-op");
+
+    // Restart: zero recheck, and Dr No still seeds cleanly (shared boundary piece with From Russia
+    // is read from incomplete/.<hash>/).
+    a.h.flush().await.unwrap();
+    a.shutdown(Duration::from_secs(3)).await;
+    drop(a);
+    let a = snode(&state, &save, None, cfg.clone()).await;
+    let leecher = node(|_| {}).await;
+    leecher
+        .h
+        .add_torrent_file(
+            t.bytes.clone(),
+            AddOptions {
+                peers: vec![a.addr()],
+                file_priorities: vec![FilePriority::Normal, FilePriority::Skip, FilePriority::Skip, FilePriority::Skip],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    wait_done(&leecher, &t.id, 30).await;
+    assert_eq!(std::fs::read(t.file_path(leecher.dir.path(), 0)).unwrap(), t.files[0].1);
+    assert_eq!(a.h.diagnostics().rechecks, 0, "clean restart must not recheck");
+
+    // Later, select Goldfinger: it must download in `incomplete/.<hash>/` (never partial in final)
+    // and move to final once complete.
+    a.h.set_file_priorities(t.id, vec![FilePriority::Normal, FilePriority::Skip, FilePriority::Normal, FilePriority::Skip])
+        .await
+        .unwrap();
+    a.h.add_peers(t.id, vec![seeder.addr()]);
+    wait_for("Goldfinger moved to final", 30, || async {
+        let d = a.h.torrent_detail(t.id).await.ok()?;
+        let f2 = d.files.get(2)?;
+        (f2.done == f2.length && f2.at_final && t.file_path(&save, 2).is_file()).then_some(())
+    })
+    .await;
+    assert_eq!(std::fs::read(t.file_path(&save, 2)).unwrap(), t.files[2].1);
+    assert!(!save.join(&t.name).join(".seedwell-partial").exists(), "still no .seedwell-partial in final folder");
+}
+
+/// The failure: when a partial torrent finishes and has no shared boundary pieces with skipped
+/// files (piece-aligned files), `incomplete/.<hash>/` is left behind on disk instead of being
+/// removed completely.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn piece_aligned_partial_torrent_prunes_incomplete_folder_completely() {
+    let t = make_torrent(&TorrentSpec {
+        name: "Aligned.Pack",
+        piece_len: 16_384,
+        files: &[
+            ("Dr No.mkv", 65_536),     // exact 4 pieces: no shared boundary with Moonraker
+            ("Moonraker.mkv", 65_536), // skipped
+        ],
+        private: false,
+        announce: None,
+        seed: 942,
+    });
+    let seeder = seeded(&t, |_| {}).await;
+    let vol = tempfile::tempdir().unwrap();
+    let (save, inc, state) = (vol.path().join("final"), vol.path().join("incomplete"), vol.path().join("state"));
+    std::fs::create_dir_all(&save).unwrap();
+    std::fs::create_dir_all(&inc).unwrap();
+
+    let cfg = {
+        let inc = inc.clone();
+        move |c: &mut EngineConfig| {
+            c.incomplete_dir = Some(inc.clone());
+            c.use_staging = true;
+        }
+    };
+    let a = snode(&state, &save, None, cfg).await;
+    let stage = inc.join(seedwell_engine::util::stage_dir_name(&t.id));
+    let mut ev = a.h.subscribe();
+    a.h.add_torrent_file(
+        t.bytes.clone(),
+        AddOptions {
+            peers: vec![seeder.addr()],
+            file_priorities: vec![FilePriority::Normal, FilePriority::Skip],
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    wait_event(&mut ev, 30, |e| matches!(e, EngineEvent::Finished { id } if *id == t.id)).await;
+    assert_eq!(std::fs::read(t.file_path(&save, 0)).unwrap(), t.files[0].1);
+    assert!(!t.file_path(&save, 1).exists(), "skipped file never in final");
+    assert!(!stage.exists(), "incomplete/.<hash>/ must be pruned completely when no edge files exist");
+}

@@ -267,6 +267,9 @@ struct List {
     tree: Option<Tree>,
     failed: bool,
     open: HashSet<usize>,
+    /// Folders the user collapsed while a filter is active; clearing/changing the filter resets this
+    /// so clearing the filter brings `open` back as it was.
+    filter_closed: HashSet<usize>,
     filter: String,
     /// User asked to see skipped files too on a subselected torrent (default `false`: selected files only).
     show_skipped: bool,
@@ -296,9 +299,43 @@ impl List {
         place == FileListPlace::Window && !self.show_skipped && self.is_subselected()
     }
 
+    fn filtering(&self) -> bool {
+        crate::files::SearchQuery::parse(&self.filter).is_active()
+    }
+
+    fn is_folder_open(&self, node: usize) -> bool {
+        if self.filtering() {
+            !self.filter_closed.contains(&node)
+        } else {
+            self.open.contains(&node)
+        }
+    }
+
+    fn set_folder_open(&mut self, node: usize, open: bool) {
+        if self.filtering() {
+            if open {
+                self.filter_closed.remove(&node);
+            } else {
+                self.filter_closed.insert(node);
+            }
+        } else if open {
+            self.open.insert(node);
+        } else {
+            self.open.remove(&node);
+        }
+    }
+
+    fn toggle_folder_open(&mut self, node: usize) {
+        let next = !self.is_folder_open(node);
+        self.set_folder_open(node, next);
+    }
+
     fn rows(&self, place: FileListPlace) -> Vec<FileRow> {
         let only = self.selected_only(place);
-        self.tree.as_ref().map(|t| t.rows_in(&self.open, &self.filter, only)).unwrap_or_default()
+        self.tree
+            .as_ref()
+            .map(|t| t.rows_in_filtered(&self.open, &self.filter_closed, &self.filter, only))
+            .unwrap_or_default()
     }
 
     fn reset_view(&mut self, t: &Tree, menu: bool) {
@@ -314,6 +351,7 @@ impl List {
         self.open = if menu { t.menu_initially_open(MENU_OPEN_LIMIT) } else { t.initially_expanded_in(selected_only) }
             .into_iter()
             .collect();
+        self.filter_closed.clear();
     }
 
     fn edit(&mut self, changes: Vec<FilePriorityChange>) -> bool {
@@ -653,6 +691,9 @@ impl FileLists {
     pub fn set_filter(&self, torrent: String, text: String) {
         let mut s = self.lock();
         if let Some(l) = s.list(&torrent) {
+            if crate::files::SearchQuery::parse(&text) != crate::files::SearchQuery::parse(&l.filter) {
+                l.filter_closed.clear();
+            }
             l.filter = text;
         }
         self.prune_hidden_selection(&mut s, &torrent);
@@ -686,21 +727,14 @@ impl FileLists {
     pub fn toggle_folder(&self, torrent: String, node: u32) {
         let mut s = self.lock();
         if let Some(l) = s.list(&torrent) {
-            let n = node as usize;
-            if !l.open.remove(&n) {
-                l.open.insert(n);
-            }
+            l.toggle_folder_open(node as usize);
         }
     }
 
     pub fn set_folder(&self, torrent: String, node: u32, open: bool) {
         let mut s = self.lock();
         if let Some(l) = s.list(&torrent).filter(|l| l.tree.is_some()) {
-            if open {
-                l.open.insert(node as usize);
-            } else {
-                l.open.remove(&(node as usize));
-            }
+            l.set_folder_open(node as usize, open);
         }
     }
 
@@ -711,6 +745,7 @@ impl FileLists {
             && let Some(t) = &l.tree
         {
             l.open = t.folder_ids().into_iter().collect();
+            l.filter_closed.clear();
         }
     }
 
@@ -771,7 +806,7 @@ impl FileLists {
         };
         match s.list(&torrent).filter(|l| l.tree.is_some()) {
             Some(l) => {
-                l.open.insert(node as usize);
+                l.set_folder_open(node as usize, true);
                 true
             }
             None => false,
@@ -789,8 +824,8 @@ impl FileLists {
         };
         let Some(l) = s.list(&torrent) else { return none };
         let Some(row) = l.rows(self.place).into_iter().find(|r| r.id == node) else { return none };
-        if row.is_folder && l.open.contains(&(node as usize)) {
-            l.open.remove(&(node as usize));
+        if row.is_folder && l.is_folder_open(node as usize) {
+            l.set_folder_open(node as usize, false);
             return FileLeft { handled: true, select_torrent: None };
         }
         if row.parent > 0 {

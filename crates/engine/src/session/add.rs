@@ -67,7 +67,7 @@ impl Session {
         // per-category locations follow the configured folder.
         let root = self.stage_root(c).or_else(|| self.sh.cfg().incomplete_dir.clone());
         Some(match root {
-            Some(inc) => inc.join(hex(&c.id)),
+            Some(inc) => crate::util::stage_dir(&inc, &c.id),
             None => save.join(".incomplete"),
         })
     }

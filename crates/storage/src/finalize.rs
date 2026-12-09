@@ -62,6 +62,9 @@ pub struct FinalizeOptions {
     /// Told of every file the run places (or finds placed): another handle of the same torrent (a partial move runs on
     /// its own handle) then reads it there ([`TorrentHandle::mark_placed`]). The run's own handle is marked anyway.
     pub on_placed: Option<PlacedHook>,
+    /// Optional companion journal (such as a per-file partial move journal) to remove together with
+    /// the main journal when a full finalize finishes.
+    pub extra_journal: Option<PathBuf>,
 }
 
 /// What a finalize run did.
@@ -198,6 +201,9 @@ impl JournalFile {
                 Ok(Self { file, state })
             }
             None => {
+                if let Some(parent) = path.parent() {
+                    fsutil::create_dirs_guarded(parent).map_err(StorageError::io)?;
+                }
                 let mut file = OpenOptions::new()
                     .write(true)
                     .create(true)
@@ -312,6 +318,53 @@ enum Moved {
     EmptyCreated,
 }
 
+fn is_sharing_violation(e: &io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        e.kind() == io::ErrorKind::PermissionDenied || matches!(e.raw_os_error(), Some(5 | 32 | 33))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = e;
+        false
+    }
+}
+
+/// Removes `src` after `dst` is already live and marked placed. On Windows a concurrent reader
+/// finishing `read_exact_at` on the old handle may hold the file open for a few milliseconds.
+fn remove_old_source(src: &Path) -> io::Result<()> {
+    for attempt in 0..50 {
+        match fs::remove_file(src) {
+            Ok(()) => return Ok(()),
+            Err(e) if is_not_found(&e) => return Ok(()),
+            Err(e) if is_sharing_violation(&e) && attempt + 1 < 50 => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(e) if is_sharing_violation(&e) => {
+                // Destination is already live and journaled ST_DONE; leave cleanup for later
+                // rather than failing an already-completed move.
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Removes empty parent directories of `file` strictly below `stop` (never removes `stop` itself).
+fn prune_ancestors_below(file: &Path, stop: &Path) {
+    let mut cur = file.parent();
+    while let Some(dir) = cur {
+        if dir == stop || !dir.starts_with(stop) {
+            break;
+        }
+        if !crate::fsutil::remove_dir_if_empty(dir) {
+            break;
+        }
+        cur = dir.parent();
+    }
+}
+
 fn move_one(
     t: &TorrentShared,
     layout: &Layout,
@@ -329,7 +382,11 @@ fn move_one(
     let len = layout.file_len(i as usize);
 
     match (src_exists, dst_exists) {
-        (false, true) => return Ok(Moved::AlreadyDone),
+        (false, true) => {
+            let _gate = t.path_gate.write().unwrap_or_else(|p| p.into_inner());
+            placed(t, layout, i, ctx.opts);
+            return Ok(Moved::AlreadyDone);
+        }
         (false, false) => {
             if len != 0 {
                 return Err(StorageError::MissingData { file: i });
@@ -339,9 +396,13 @@ fn move_one(
             if j.state.is_started(i as usize)
                 && fs::metadata(&dst).map_err(io)?.len() == fs::metadata(&src).map_err(io)?.len()
             {
-                // Copy finished before the crash; only the source removal is left.
+                // Copy finished before the crash; flip reads to `dst` first, then remove `src`.
                 ctx.step()?;
-                fs::remove_file(&src).map_err(io)?;
+                {
+                    let _gate = t.path_gate.write().unwrap_or_else(|p| p.into_inner());
+                    placed(t, layout, i, ctx.opts);
+                }
+                remove_old_source(&src).map_err(io)?;
                 return Ok(Moved::Copied);
             }
             return Err(StorageError::DestinationExists { file: i });
@@ -369,19 +430,46 @@ fn move_one(
             .create_new(true)
             .open(&dst)
             .map_err(io)?;
+        let _gate = t.path_gate.write().unwrap_or_else(|p| p.into_inner());
+        placed(t, layout, i, ctx.opts);
         return Ok(Moved::EmptyCreated);
     }
 
     if !ctx.opts.force_copy {
         ctx.step()?;
-        match fs::rename(&src, &dst) {
-            Ok(()) => return Ok(Moved::Renamed),
-            Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {}
-            Err(e) => return Err(io(e)),
+        // Hold `path_gate` exclusively across `rename` + `mark_placed` so concurrent readers
+        // (such as an active video stream) never observe a gap where the file is at neither path.
+        // On Windows filesystems that forbid renaming an open file (FAT32/exFAT/SMB) or under a
+        // transient AV scan, retry briefly and then fall back to the copy-and-flip path below so
+        // concurrent streams never stall or break.
+        for attempt in 0..20 {
+            let outcome = {
+                let _gate = t.path_gate.write().unwrap_or_else(|p| p.into_inner());
+                t.disk.fds.invalidate(crate::fdcache::key(t.id, i));
+                match fs::rename(&src, &dst) {
+                    Ok(()) => {
+                        placed(t, layout, i, ctx.opts);
+                        return Ok(Moved::Renamed);
+                    }
+                    Err(e) => e,
+                }
+            };
+            if outcome.kind() == io::ErrorKind::CrossesDevices {
+                break;
+            }
+            if is_sharing_violation(&outcome) {
+                if attempt + 1 < 20 {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    continue;
+                }
+                break;
+            }
+            return Err(io(outcome));
         }
     }
 
-    // Cross-volume: copy + fsync + atomic publish + remove.
+    // Cross-volume: copy without holding `path_gate` so active streams keep reading `src` at full
+    // speed, publish `dst` atomically, flip reads to `dst` under `path_gate`, then unlink `src`.
     ctx.step()?;
     j.record(i as usize, ST_STARTED, true)?;
     let part = fsutil::part_path(&dst);
@@ -390,9 +478,18 @@ fn move_one(
     ctx.step()?;
     fs::rename(&part, &dst).map_err(io)?;
     sync_parent(&dst).map_err(io)?;
+    {
+        let _gate = t.path_gate.write().unwrap_or_else(|p| p.into_inner());
+        placed(t, layout, i, ctx.opts);
+    }
     ctx.step()?;
-    fs::remove_file(&src).map_err(io)?;
+    remove_old_source(&src).map_err(io)?;
     Ok(Moved::Copied)
+}
+
+/// Removes empty directories below `dir` (and `dir` itself if it ends up empty).
+pub fn prune_empty_staging(dir: &Path) -> bool {
+    prune_empty(dir)
 }
 
 /// Removes empty directories below `dir` (and `dir` itself if it ends up empty).
@@ -429,6 +526,13 @@ fn prune_empty(dir: &Path) -> bool {
 /// count as free: a 50 GB copy cut off at 49 GB on a disk with 60 GB free must not wait for room for good. When the
 /// move does not fit even so, those parts are removed at once: they would only hold the user's space while it waits.
 fn check_room(t: &TorrentShared, layout: &Layout, j: &Journal, opts: &FinalizeOptions) -> Result<()> {
+    let files: Vec<u32> = (0..layout.file_count() as u32)
+        .filter(|&i| !layout.file_is_padding(i as usize) && !j.is_done(i as usize))
+        .collect();
+    check_room_for(t, layout, &files, opts)
+}
+
+fn check_room_for(t: &TorrentShared, layout: &Layout, files: &[u32], opts: &FinalizeOptions) -> Result<()> {
     struct Pool {
         key: u64,
         need: u64,
@@ -437,8 +541,8 @@ fn check_room(t: &TorrentShared, layout: &Layout, j: &Journal, opts: &FinalizeOp
         with_parts: Vec<PathBuf>,
     }
     let mut pools: Vec<Pool> = Vec::new();
-    for i in 0..layout.file_count() as u32 {
-        if layout.file_is_padding(i as usize) || j.is_done(i as usize) {
+    for &i in files {
+        if layout.file_is_padding(i as usize) {
             continue;
         }
         let (src, _) = t.resolve(layout, i, Location::Staging);
@@ -513,19 +617,20 @@ fn run_finalize(
     if t.location() == Location::Final || staging.is_none() {
         // Nothing staged (already finalized, or no staging configured). Idempotent.
         let _ = fs::remove_file(journal_path);
+        if let Some(extra) = &opts.extra_journal {
+            let _ = fs::remove_file(extra);
+        }
         t.set_location_final();
         return Ok(report);
     }
     let mut j = JournalFile::open(journal_path, layout.file_count(), layout.placement_digest(), layout.digest())?;
     check_room(t, layout, &j.state, opts)?;
     let mut ctx = Ctx { opts, step: 0 };
-    // Descriptors point into the staging tree; release them before moving anything.
-    t.disk.fds.invalidate_torrent(t.id);
     for i in 0..layout.file_count() as u32 {
         if layout.file_is_padding(i as usize) {
             continue;
         }
-        if j.state.is_done(i as usize) {
+        if j.state.is_done(i as usize) || t.is_placed(i as usize) {
             let (src, _) = t.resolve(layout, i, Location::Staging);
             let (dst, _) = t.resolve(layout, i, Location::Final);
             let io = |e: io::Error| StorageError::from_io(i, e);
@@ -535,9 +640,15 @@ fn run_finalize(
                 // so that nothing is left behind.
                 (true, true) if fs::metadata(&dst).map_err(io)?.len() == layout.file_len(i as usize) => {
                     ctx.step()?;
-                    fs::remove_file(&src).map_err(io)?;
+                    {
+                        let _gate = t.path_gate.write().unwrap_or_else(|p| p.into_inner());
+                        placed(t, layout, i, opts);
+                    }
+                    remove_old_source(&src).map_err(io)?;
+                    if !j.state.is_done(i as usize) {
+                        j.record(i as usize, ST_DONE, false)?;
+                    }
                     report.already_done += 1;
-                    placed(t, layout, i, opts);
                     continue;
                 }
                 // The placed file was changed since (its length is wrong): `move_one` refuses to touch either.
@@ -545,8 +656,14 @@ fn run_finalize(
                 // The placed file is gone again but the staging tree has it: move it once more.
                 (true, false) => {}
                 _ => {
+                    {
+                        let _gate = t.path_gate.write().unwrap_or_else(|p| p.into_inner());
+                        placed(t, layout, i, opts);
+                    }
+                    if !j.state.is_done(i as usize) {
+                        j.record(i as usize, ST_DONE, false)?;
+                    }
                     report.already_done += 1;
-                    placed(t, layout, i, opts);
                     continue;
                 }
             }
@@ -560,10 +677,12 @@ fn run_finalize(
         }
         ctx.step()?;
         j.record(i as usize, ST_DONE, false)?;
-        placed(t, layout, i, opts);
     }
     ctx.step()?;
-    t.set_location_final();
+    {
+        let _gate = t.path_gate.write().unwrap_or_else(|p| p.into_inner());
+        t.set_location_final();
+    }
     // Journal first (it may live inside the staging tree), then the now-empty staging tree. A
     // crash in between is harmless: a rerun finds every file at its destination.
     match fs::remove_file(journal_path) {
@@ -571,11 +690,100 @@ fn run_finalize(
         Err(e) if is_not_found(&e) => {}
         Err(e) => return Err(StorageError::io(e)),
     }
+    if let Some(extra) = &opts.extra_journal {
+        match fs::remove_file(extra) {
+            Ok(()) => {}
+            Err(e) if is_not_found(&e) => {}
+            Err(e) => return Err(StorageError::io(e)),
+        }
+    }
     let _ = sync_parent(journal_path);
     if let Some(s) = staging {
         prune_empty(&s);
     }
     Ok(report)
+}
+
+/// Moves one completed file from staging to its final path without interrupting concurrent
+/// reads/streams or writes to other files, records `ST_DONE` in `journal_path`, and prunes empty
+/// staging subfolders strictly below the staging root.
+fn run_move_file(
+    t: &Arc<TorrentShared>,
+    layout: &Arc<Layout>,
+    i: u32,
+    journal_path: &Path,
+    opts: &FinalizeOptions,
+) -> Result<bool> {
+    let Some(staging) = t.staging_root() else {
+        return Ok(false);
+    };
+    if t.location() == Location::Final || layout.file_is_padding(i as usize) || t.is_placed(i as usize) {
+        return Ok(false);
+    }
+    let mut j = JournalFile::open(journal_path, layout.file_count(), layout.placement_digest(), layout.digest())?;
+    let (src, _) = t.resolve(layout, i, Location::Staging);
+    let (dst, _) = t.resolve(layout, i, Location::Final);
+    let io = |e: io::Error| StorageError::from_io(i, e);
+    if j.state.is_done(i as usize) {
+        match (exists(&src).map_err(io)?, exists(&dst).map_err(io)?) {
+            (true, true) if fs::metadata(&dst).map_err(io)?.len() == layout.file_len(i as usize) => {
+                {
+                    let _gate = t.path_gate.write().unwrap_or_else(|p| p.into_inner());
+                    placed(t, layout, i, opts);
+                }
+                remove_old_source(&src).map_err(io)?;
+                prune_ancestors_below(&src, &staging);
+                return Ok(true);
+            }
+            (false, true) => {
+                let _gate = t.path_gate.write().unwrap_or_else(|p| p.into_inner());
+                placed(t, layout, i, opts);
+                return Ok(true);
+            }
+            _ => {}
+        }
+    }
+    check_room_for(t, layout, &[i], opts)?;
+    let mut ctx = Ctx { opts, step: 0 };
+    move_one(t, layout, i, &mut j, &mut ctx)?;
+    j.record(i as usize, ST_DONE, false)?;
+    prune_ancestors_below(&src, &staging);
+    Ok(true)
+}
+
+/// Writes a clean partial-move journal recording every file index `i` where `placed[i]` is `true`.
+/// Replaces any previous journal at `journal_path` atomically.
+pub fn write_placed_journal(
+    journal_path: &Path,
+    file_count: usize,
+    placement_digest: u64,
+    placed: &[bool],
+) -> Result<()> {
+    if let Some(parent) = journal_path.parent() {
+        fsutil::create_dirs_guarded(parent).map_err(StorageError::io)?;
+    }
+    let mut j = Journal::new(file_count, placement_digest);
+    for (i, &p) in placed.iter().enumerate().take(file_count) {
+        if p {
+            j.states[i] = ST_DONE;
+        }
+    }
+    let tmp = fsutil::part_path(journal_path);
+    let res = (|| -> io::Result<()> {
+        let mut f = OpenOptions::new().create(true).truncate(true).write(true).open(&tmp)?;
+        f.write_all(&j.encode())?;
+        f.sync_all()?;
+        drop(f);
+        // Atomic replace on Unix and Windows (`std::fs::rename` uses replace semantics), never
+        // leaving a window where the journal is absent on crash.
+        fs::rename(&tmp, journal_path)?;
+        let _ = sync_parent(journal_path);
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res.map_err(StorageError::io)
 }
 
 /// Where a staged torrent's file is, for a start that would rather not rehash ([`TorrentHandle::look_staged`]).
@@ -601,6 +809,12 @@ pub struct StagedLook {
     /// them there, and keeps them only when every piece of theirs verifies ([`TorrentHandle::set_placed`]); otherwise
     /// they are someone else's, never read, written or adopted by the move.
     pub adopting: Vec<bool>,
+    /// Length of each file in the staging folder when it exists there (`None` when absent). Lets
+    /// resume validation trust a shrunk boundary-only edge file whose verified slice sits at the
+    /// start of the file without forcing a recheck.
+    pub staged_lens: Vec<Option<u64>>,
+    /// Length of each file at its final path when it exists there (`None` when absent).
+    pub final_lens: Vec<Option<u64>>,
 }
 
 /// The files a move journal records as placed (empty when it is missing, unreadable, or written for another layout:
@@ -618,7 +832,12 @@ fn look_staged_now(t: &TorrentShared, layout: &Layout, journal: &Path, partial: 
     let place = layout.placement_digest();
     let full = journal_done(journal, n, &[place, layout.digest()]);
     let part = partial.map(|p| journal_done(p, n, &[place])).unwrap_or_default();
-    let mut out = StagedLook { files: Vec::with_capacity(n), adopting: vec![false; n] };
+    let mut out = StagedLook {
+        files: Vec::with_capacity(n),
+        adopting: vec![false; n],
+        staged_lens: vec![None; n],
+        final_lens: vec![None; n],
+    };
     let mut placed = vec![false; n];
     #[allow(clippy::needless_range_loop)]
     for i in 0..n {
@@ -634,6 +853,8 @@ fn look_staged_now(t: &TorrentShared, layout: &Layout, journal: &Path, partial: 
         };
         let staged = size(&t.resolve(layout, i as u32, Location::Staging).0)?;
         let fin = size(&t.resolve(layout, i as u32, Location::Final).0)?;
+        out.staged_lens[i] = staged;
+        out.final_lens[i] = fin;
         let done = full.get(i).copied().unwrap_or(false) || part.get(i).copied().unwrap_or(false);
         let f = match (staged, fin) {
             // The move removes a placed file's staging copy (a recheck may have downloaded one again).
@@ -667,6 +888,39 @@ impl TorrentHandle {
         let t = self.shared().clone();
         let layout = self.layout()?;
         self.maint(move || look_staged_now(&t, &layout, &journal, partial.as_deref()))
+    }
+
+    /// Checks whether the destination volume(s) have room (including `opts.reserve_bytes`) for all
+    /// cross-volume copies among `files` before moving any of them, running off the caller's thread
+    /// on the maintenance pool.
+    pub fn check_move_room(&self, files: Vec<u32>, opts: FinalizeOptions) -> Result<Pending<()>> {
+        let t = self.shared().clone();
+        let layout = self.layout()?;
+        self.maint(move || check_room_for(&t, &layout, &files, &opts))
+    }
+
+    /// Moves one finished file `file` from staging to its final path while the torrent stays in
+    /// [`Location::Staging`], without interrupting concurrent reads/streams on this file or writes
+    /// to other files.
+    ///
+    /// * Same-volume: holds `path_gate` exclusively across `rename` + `mark_placed`, so active
+    ///   readers (such as a video stream) never see the file vanish between the two paths.
+    /// * Cross-volume: copies without holding `path_gate` (active readers read the staging file at
+    ///   full speed), publishes `<dst>` atomically, flips reads to `<dst>` under `path_gate`, then
+    ///   removes the staging copy.
+    ///
+    /// Records `ST_DONE` in `journal_path` so a restart knows the file is placed at its final path
+    /// without rehashing. Returns `Ok(true)` if the file was moved or newly marked placed,
+    /// `Ok(false)` if it was already at its final path or padding.
+    pub fn move_file_to_final(
+        &self,
+        file: u32,
+        journal_path: PathBuf,
+        opts: FinalizeOptions,
+    ) -> Result<Pending<bool>> {
+        let t = self.shared().clone();
+        let layout = self.layout()?;
+        self.maint(move || run_move_file(&t, &layout, file, &journal_path, &opts))
     }
 
     /// Moves every file from the staging tree to its final path (SPEC §7A.3) and then switches

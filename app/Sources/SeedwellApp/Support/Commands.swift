@@ -205,9 +205,15 @@ indirect enum MenuEntry {
     }
 
     /// Every Remove… goes here: the question slides down under the torrent's row in the main window
-    /// (no alert). From the menu bar the window opens on the row's section first.
+    /// (no alert). Errored transfers remove immediately for plain Remove (no confirmation or window pop).
+    /// From the menu bar the window opens on the row's section first when confirmation is needed.
     func confirmRemove(_ rows: [TransferRow], deleteFiles: Bool, openWindow: Bool = false) {
         guard let first = rows.first else { return }
+        if openWindow && !removalNeedsConfirmation(rows: rows, deleteFiles: deleteFiles) {
+            let (core, ids) = (self.core, rows.map(\.id))
+            CoreCalls.inOrder { await core.remove(ids: ids, deleteFiles: deleteFiles) }
+            return
+        }
         if openWindow { showMain(first.isSharing ? .sharing : .downloads, nil) }
         askRemoval(rows, deleteFiles)
     }
