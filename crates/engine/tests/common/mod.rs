@@ -187,6 +187,13 @@ impl TestTorrent {
         p
     }
 
+    /// True once every non-skipped file of the torrent exists at its final path under `dir`.
+    /// Waiting on a single file (such as the last one in index order) races per-file placement,
+    /// which moves each file out of staging as soon as its own pieces verify.
+    pub fn all_exist(&self, dir: &Path, skip: &[usize]) -> bool {
+        (0..self.files.len()).all(|i| skip.contains(&i) || self.file_path(dir, i).exists())
+    }
+
     /// Assert that `dir` holds every file with exactly the right bytes (except `skip`).
     pub fn verify(&self, dir: &Path, skip: &[usize]) {
         for (i, (_, data)) in self.files.iter().enumerate() {

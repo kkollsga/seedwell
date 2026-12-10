@@ -1498,27 +1498,62 @@ impl SyncHandle {
     /// it failed, and the pins follow if the renamed records arrive later.
     async fn rename_by_holder(&self, id: &FolderId, f: &Arc<FolderShared>, from: &str, to: &str, seen: [u8; 32], holders: Vec<ShortId>) -> Result<u64, SyncError> {
         use seedwell_sync_proto::msg::RenameOutcome;
-        let peers = self.inner.ctx.registry.peers();
+        let holder_set: std::collections::BTreeSet<ShortId> = holders.iter().copied().collect();
+        let ttl = *lock(&self.inner.ctx.hold_wait);
+        let wait_end = Instant::now() + ttl;
         let mut refused = None;
-        for d in holders {
-            // Only a device that answers is asked: an earlier build (full, so first) would leave every rename unanswered.
-            let Some(peer) = peers.iter().find(|p| {
-                p.device.short() == d && p.access(&f.id).is_some() && f.writes(&p.device_pk) && p.has(seedwell_sync_proto::msg::FEATURE_RENAMES)
-            }) else {
-                continue;
-            };
-            let ttl = *lock(&self.inner.ctx.hold_wait);
-            let ttl_ms = u32::try_from(ttl.as_millis()).unwrap_or(u32::MAX);
-            let Some((rid, rx)) = peer.ask_rename(f.id, from.to_string(), to.to_string(), seen, ttl_ms).await else { continue };
-            match tokio::time::timeout(ttl + RENAME_ANSWER_MARGIN, rx).await {
-                Ok(Ok(r)) if r.outcome == RenameOutcome::Done => return self.renamed_here(id, f, from, to).await,
-                Ok(Ok(r)) => refused = Some(r.reason),
-                _ => {
-                    peer.forget_rename(rid);
-                    self.follow_rename(id, f, from, to, RENAME_LATE_WATCH);
-                    return Err(invalid("The device that has these files did not answer: it may rename them still, and that shows here if it does"));
+        let mut asked = std::collections::BTreeSet::new();
+        loop {
+            let peers: Vec<Arc<crate::shared::PeerHandle>> = self
+                .inner
+                .ctx
+                .registry
+                .peers()
+                .into_iter()
+                .filter(|p| !p.is_closed() && !p.is_restarting())
+                .collect();
+            let mut deferred = false;
+            let mut any_linked = false;
+            for &d in &holders {
+                if asked.contains(&d) {
+                    continue;
+                }
+                let Some(peer) = peers.iter().find(|p| p.device.short() == d && p.access(&f.id).is_some()) else {
+                    continue;
+                };
+                any_linked = true;
+                // Only a device that answers is asked: an earlier build (full, so first) would leave every rename unanswered.
+                if !f.writes(&peer.device_pk) || !peer.has(seedwell_sync_proto::msg::FEATURE_RENAMES) {
+                    asked.insert(d);
+                    continue;
+                }
+                let ttl_ms = u32::try_from(ttl.as_millis()).unwrap_or(u32::MAX);
+                let Some((rid, rx)) = peer.ask_rename(f.id, from.to_string(), to.to_string(), seen, ttl_ms).await else {
+                    // The session closed or began restarting before the request went out: retry once
+                    // a replacement session settles instead of failing immediately.
+                    deferred = true;
+                    continue;
+                };
+                asked.insert(d);
+                match tokio::time::timeout(ttl + RENAME_ANSWER_MARGIN, rx).await {
+                    Ok(Ok(r)) if r.outcome == RenameOutcome::Done => return self.renamed_here(id, f, from, to).await,
+                    Ok(Ok(r)) => refused = Some(r.reason),
+                    _ => {
+                        peer.forget_rename(rid);
+                        self.follow_rename(id, f, from, to, RENAME_LATE_WATCH);
+                        return Err(invalid("The device that has these files did not answer: it may rename them still, and that shows here if it does"));
+                    }
                 }
             }
+            if (!any_linked || deferred)
+                && !f.stopped.borrow().to_owned()
+                && Instant::now() < wait_end
+                && (Instant::now() < *lock(&self.inner.ctx.settling) || self.inner.ctx.reaching_any(&holder_set))
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
+            break;
         }
         Err(invalid(match refused {
             Some(why) => format!("The device that has these files did not rename them: {why}"),

@@ -1616,6 +1616,8 @@ pub(crate) async fn reconcile(ctx: &Arc<Ctx>, peer: &Arc<PeerHandle>) {
         }
     }
     if restart {
+        ctx.settle();
+        peer.mark_restarting();
         let reason = "a folder opened while the session was set up: starting it anew".to_string();
         peer.control.send_now(Message::Close(Close { reason }));
     }

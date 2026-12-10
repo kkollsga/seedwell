@@ -79,9 +79,9 @@ async fn a_category_can_stage_in_its_own_incomplete_folder() {
     );
     wait_done_h(&n.h, &t1.id, 60).await;
     wait_done_h(&n.h, &t2.id, 60).await;
-    wait_for("finalized", 30, || async { lib.join("Default/app-one/sub/two.bin").exists().then_some(()) }).await;
+    wait_for("finalized", 30, || async { t1.all_exist(&lib.join("Default"), &[]).then_some(()) }).await;
     t1.verify(&lib.join("Default"), &[]);
-    wait_for("the other one finalized", 30, || async { dl.join("app-two/sub/two.bin").exists().then_some(()) }).await;
+    wait_for("the other one finalized", 30, || async { t2.all_exist(&dl, &[]).then_some(()) }).await;
 }
 
 /// Changing the app's incomplete folder while a torrent downloads does not orphan it: the
@@ -104,7 +104,7 @@ async fn a_running_download_keeps_its_staging_folder_when_the_setting_changes() 
     n.h.add_peers(t.id, vec![s.addr()]);
     s.h.set_limits(None, None);
     wait_done_h(&n.h, &t.id, 60).await;
-    wait_for("finalized", 30, || async { dl.join("keepstage/sub/two.bin").exists().then_some(()) }).await;
+    wait_for("finalized", 30, || async { t.all_exist(&dl, &[]).then_some(()) }).await;
     t.verify(&dl, &[]);
     assert!(!new_inc.join(seedwell_engine::util::stage_dir_name(&t.id)).exists(), "the new folder was never used for it");
 }

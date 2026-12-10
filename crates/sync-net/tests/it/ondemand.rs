@@ -4622,3 +4622,33 @@ async fn a_fetch_that_waits_for_its_record_for_ever_gives_up_at_the_cap() {
     a.h.shutdown().await;
     b.h.shutdown().await;
 }
+
+/// The failure (CI `ondemandchanges`, 2026-12-10): a second on-demand folder (`ro`) joins over the
+/// already-open session, syncs its index, and the host then switches it to in-place
+/// (`od_set_in_place(ro, true)`). Reopening `ro` makes `offer_folder` close the shared peer session
+/// to start it anew; an immediate `od_rename` on an online-only file in the first folder (`docs`)
+/// either queued its request behind `Close` on the dying session or saw no connected holder during
+/// the reconnect and failed at once (`The cloud operation was unsuccessful`) instead of waiting for
+/// the session to settle and reconnect.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_on_demand_rename_waits_for_a_session_restarting_when_another_folder_reopens() {
+    let (a, b, fa, _fb, docs) = pair().await;
+    let ro_a = tempfile::tempdir().unwrap();
+    let ro_b = tempfile::tempdir().unwrap();
+    std::fs::write(ro_a.path().join("ro.txt"), b"ro text").unwrap();
+    let ro: FolderId = a.h.add_folder(ro_a.path().to_path_buf()).await.unwrap().id.parse().unwrap();
+    let link = a.h.create_invite(&ro, Role::ReadOnly, 1, 1).unwrap().link;
+    b.h.join_folder_on_demand(&link, ro_b.path().join("Ro")).await.unwrap();
+    b.h.add_address(&ro, addr(&a)).unwrap();
+    until(30, "B lists ro.txt before in-place switch", || b.h.od_item_at(&ro, "ro.txt").ok().flatten().is_some()).await;
+
+    // Switching the second folder to in-place closes and reopens it, restarting the shared peer
+    // session with A; an immediate rename on the first folder must wait for the session to come
+    // back up and succeed instead of failing on the closing/missing session.
+    b.h.od_set_in_place(&ro, true).await.unwrap();
+    assert_eq!(b.h.od_rename(&docs, "big.bin", "moved.bin").await.unwrap(), 1);
+    assert!(fa.path().join("moved.bin").exists() && !fa.path().join("big.bin").exists());
+    assert!(b.h.od_item_at(&docs, "moved.bin").unwrap().is_some());
+    a.h.shutdown().await;
+    b.h.shutdown().await;
+}

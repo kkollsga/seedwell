@@ -300,7 +300,7 @@ async fn removing_a_torrent_with_its_files_deletes_its_folder_only() {
     std::fs::write(l.dl.join("keep.txt"), b"mine").unwrap();
     n.h.add_torrent_file(t.bytes.clone(), AddOptions { peers: vec![seeder.addr()], ..Default::default() }).await.unwrap();
     wait_done_h(&n.h, &t.id, 60).await;
-    wait_for("moved", 40, || async { t.file_path(&l.dl, 0).exists().then_some(()) }).await;
+    wait_for("moved", 40, || async { t.all_exist(&l.dl, &[]).then_some(()) }).await;
     n.h.remove(&[t.id], true).await.unwrap();
     wait_for("folder gone", 30, || async { (!l.dl.join(&t.name).exists()).then_some(()) }).await;
     assert_eq!(std::fs::read(l.dl.join("keep.txt")).unwrap(), b"mine");

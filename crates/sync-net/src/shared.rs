@@ -1245,6 +1245,9 @@ pub struct PeerHandle {
     pub tx_bytes: AtomicU64,
     /// The session ended.
     pub closed: Arc<watch::Sender<bool>>,
+    /// The session is being closed locally so it can start anew (`offer_folder` / `reconcile`):
+    /// concurrent callers skip it rather than queueing new requests behind `Close`.
+    restarting: AtomicBool,
     /// Its key for private messages, from this session (only over a direct one, `crate::direct::direct_ok`).
     pub direct_key: Mutex<Option<seedwell_sync_proto::direct::DirectKey>>,
     /// Its user's name, from its DirectJoin (empty: none given, or an older Seedwell).
@@ -1512,6 +1515,7 @@ impl PeerHandle {
             rx_bytes: AtomicU64::new(0),
             tx_bytes: AtomicU64::new(0),
             closed,
+            restarting: AtomicBool::new(false),
             direct_key: Mutex::new(None),
             user_name: Mutex::new(String::new()),
             links: Mutex::new(BTreeMap::new()),
@@ -1776,6 +1780,9 @@ impl PeerHandle {
         seen: [u8; 32],
         ttl_ms: u32,
     ) -> Option<(u32, oneshot::Receiver<seedwell_sync_proto::msg::RenameReply>)> {
+        if self.is_closed() || self.is_restarting() {
+            return None;
+        }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         lock(&self.renames_pending).insert(id, tx);
@@ -1820,6 +1827,17 @@ impl PeerHandle {
     /// Is the session over?
     pub fn is_closed(&self) -> bool {
         *self.closed.borrow()
+    }
+
+    /// Marks the session as restarting locally before queueing `Close`, so concurrent callers do
+    /// not queue requests behind `Close`.
+    pub fn mark_restarting(&self) {
+        self.restarting.store(true, Ordering::SeqCst);
+    }
+
+    /// Is the session being restarted locally?
+    pub fn is_restarting(&self) -> bool {
+        self.restarting.load(Ordering::SeqCst)
     }
 }
 

@@ -77,7 +77,7 @@ async fn wait_move_end(ev: &mut tokio::sync::broadcast::Receiver<EngineEvent>, i
 }
 
 async fn wait_at(t: &TestTorrent, dir: PathBuf, what: &str) {
-    wait_for(what, 30, || async { t.file_path(&dir, 1).exists().then_some(()) }).await;
+    wait_for(what, 30, || async { t.all_exist(&dir, &[]).then_some(()) }).await;
     t.verify(&dir, &[]);
 }
 

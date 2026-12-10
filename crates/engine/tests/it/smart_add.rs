@@ -208,7 +208,7 @@ async fn confirm_starts_and_downloads_only_the_chosen_files() {
     let row = n.row(&t.id).await.unwrap();
     assert_eq!(row.wanted_bytes, 3 * EP as u64);
     assert!(row.downloaded_total < 4 * EP as u64, "only the chosen season was downloaded: {}", row.downloaded_total);
-    wait_for("placed", 20, || async { t.file_path(&l.dl, 5).exists().then_some(()) }).await;
+    wait_for("placed", 20, || async { (3..6).all(|i| t.file_path(&l.dl, i).exists()).then_some(()) }).await;
     for e in 1..=3 {
         let p = t.file_path(&l.dl, 2 + e);
         assert!(std::fs::read(&p).unwrap() == t.files[2 + e].1, "{}", p.display());
@@ -261,7 +261,7 @@ async fn items_already_in_the_library_are_found_and_left_unticked() {
     wait_done_h(&n.h, &t.id, 60).await;
     let row = n.row(&t.id).await.unwrap();
     assert_eq!(row.wanted_bytes, c.selected_bytes);
-    wait_for("season 2 placed", 20, || async { t.file_path(&l.dl, 3).exists().then_some(()) }).await;
+    wait_for("season 2 placed", 20, || async { (3..6).all(|i| t.file_path(&l.dl, i).exists()).then_some(()) }).await;
     // The user's own files were not touched.
     assert_eq!(std::fs::read(t.file_path(&l.dl, 0)).unwrap(), t.files[0].1);
     assert_eq!(std::fs::read(own.join("Some.Show.S01E03.720p.WEB-DL.x264-GRP.mkv")).unwrap(), vec![7u8; 50_000]);
@@ -486,7 +486,7 @@ async fn a_magnet_holds_after_its_metadata_and_requests_no_pieces() {
     n.h.add_peers(t.id, vec![seeder.addr()]);
     wait_done_h(&n.h, &t.id, 60).await;
     assert_eq!(n.row(&t.id).await.unwrap().wanted_bytes, 3 * EP as u64);
-    wait_for("placed", 20, || async { t.file_path(&l.dl, 2).exists().then_some(()) }).await;
+    wait_for("placed", 20, || async { (0..3).all(|i| t.file_path(&l.dl, i).exists()).then_some(()) }).await;
     for i in 3..6 {
         if let Ok(got) = std::fs::read(t.file_path(&l.dl, i)) {
             let same = got.iter().zip(&t.files[i].1).filter(|(a, b)| a == b).count();
@@ -559,7 +559,7 @@ async fn reopening_the_chooser_adds_items_into_the_same_folder() {
     let s2 = files_of_group(&c, ChoiceGroupKind::Season(2));
     n.h.confirm_choice(t.id, ChoiceSelection::Files(only(&s2, t.files.len()))).await.unwrap();
     wait_done_h(&n.h, &t.id, 60).await;
-    wait_for("placed", 20, || async { t.file_path(&l.dl, 5).exists().then_some(()) }).await;
+    wait_for("placed", 20, || async { (3..6).all(|i| t.file_path(&l.dl, i).exists()).then_some(()) }).await;
 
     let r = n.h.reopen_choice(t.id).await.unwrap();
     assert!(!r.awaiting && !r.needs_choice);

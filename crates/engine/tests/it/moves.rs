@@ -514,7 +514,7 @@ async fn a_category_change_moves_a_torrent_to_the_new_categorys_folder() {
         .await
         .unwrap();
     wait_done_h(&n.h, &t.id, 60).await;
-    wait_for("placed", 20, || async { l.lib.join("Other/cat-bundle/one.bin").exists().then_some(()) }).await;
+    wait_for("placed", 20, || async { t.all_exist(&l.lib.join("Other"), &[]).then_some(()) }).await;
     drop(src);
     n.h.set_category(&[t.id], Some(Category::Software));
     assert!(matches!(wait_move_end(&mut ev, t.id, 30).await, EngineEvent::MoveFinished { .. }));
@@ -654,7 +654,7 @@ async fn a_changed_incomplete_location_moves_the_partial_files() {
     assert!(!first_stage.exists(), "the old staging folder is gone: {:?}", tree(&l.inc));
     // The download carries on from where it was and ends with the right bytes in the final place.
     wait_done_h(&n.h, &t.id, 120).await;
-    wait_for("finalized", 30, || async { l.dl.join("partial/z.dat").exists().then_some(()) }).await;
+    wait_for("finalized", 30, || async { t.all_exist(&l.dl, &[]).then_some(()) }).await;
     t.verify(&l.dl, &[]);
     // The staging folder is pruned just after the finished files appear; wait for it rather
     // than race it (a leak still fails here).
@@ -665,7 +665,16 @@ async fn a_changed_incomplete_location_moves_the_partial_files() {
 /// A change of the finished location while downloading only changes where the finished files go.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_changed_finished_location_retargets_a_download_without_copying() {
-    let t = bundle("retarget", 931, 2_000_000);
+    // Two large files so neither can finish and move out of staging before the retarget triggers
+    // (a tiny file finishing early would legitimately turn the plan into moving that placed file).
+    let t = make_torrent(&TorrentSpec {
+        name: "retarget",
+        piece_len: 32 * 1024,
+        files: &[("a/one.bin", 1_500_000), ("b/two.bin", 1_500_000)],
+        private: false,
+        announce: None,
+        seed: 931,
+    });
     let l = lab();
     let seeder = node(|_| {}).await;
     t.write_to(seeder.dir.path());
@@ -675,7 +684,7 @@ async fn a_changed_finished_location_retargets_a_download_without_copying() {
     let n = snode(&l.state, &l.dl, None, plain(&l)).await;
     let mut ev = n.h.subscribe();
     n.h.add_torrent_file(t.bytes.clone(), AddOptions { peers: vec![seeder.addr()], ..Default::default() }).await.unwrap();
-    wait_for("started", 30, || async { n.row(&t.id).await.filter(|r| r.done_bytes > 300_000).map(|_| ()) }).await;
+    wait_for("started", 30, || async { n.row(&t.id).await.filter(|r| r.done_bytes > 300_000 && r.done_bytes < 1_000_000).map(|_| ()) }).await;
     let new_dir = l.other.clone();
     n.h.update_config(move |c| c.default_save_dir = new_dir);
     wait_event(&mut ev, 10, |e| matches!(e, EngineEvent::LocationsChanged { .. })).await;
@@ -684,7 +693,7 @@ async fn a_changed_finished_location_retargets_a_download_without_copying() {
     n.h.move_torrents(&[t.id]).await.unwrap();
     assert!(matches!(wait_move_end(&mut ev, t.id, 30).await, EngineEvent::MoveFinished { .. }));
     wait_done_h(&n.h, &t.id, 120).await;
-    wait_for("finalized at the new place", 30, || async { l.other.join("retarget/z.dat").exists().then_some(()) }).await;
+    wait_for("finalized at the new place", 30, || async { t.all_exist(&l.other, &[]).then_some(()) }).await;
     t.verify(&l.other, &[]);
     assert!(!l.dl.join("retarget").exists(), "nothing went to the old place: {:?}", tree(&l.dl));
 }

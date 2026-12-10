@@ -1238,6 +1238,8 @@ impl SyncHandle {
             // Stale on that session (it closed here while linked): the session starts anew, and the new one's Join
             // says what we hold, so the peer sends again everything since (nothing of it was taken meanwhile).
             if p.is_stale(&folder) && !self.plays_0_1_11() {
+                self.inner.ctx.settle();
+                p.mark_restarting();
                 let reason = "a folder was opened again here: starting the session anew".to_string();
                 p.control.send_now(Message::Close(seedwell_sync_proto::msg::Close { reason }));
                 self.inner.wake_dialer.notify_one();
