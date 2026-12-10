@@ -43,6 +43,7 @@ sealed class ChooserDialog
         {
             app.Choices.Changed -= Redraw;
             app.Choices.Resolved -= Closed;
+            if (app.Choices.Loaded(id) is Chooser c && !c.Awaiting()) app.Choices.Drop(id);
             if (Open == this) Open = null;
             AppLog.Write($"chooser closed: {Short(id)}");
         };
@@ -222,7 +223,7 @@ sealed class ChooserDialog
         return row;
     }
 
-    /// <summary>The filter field (a list of more than 20 files), then the rows as a lazy list, a thin line above each group, scrolling past 12 rows.</summary>
+    /// <summary>The filter field (a list of more than 20 files), the Select all / availability header, then the rows as a lazy list, a thin line above each group, scrolling past 12 rows.</summary>
     UIElement List(ChooserPage page)
     {
         var s = new StackPanel { Spacing = 8, Margin = new Thickness(0, 10, 0, 0) };
@@ -230,6 +231,7 @@ sealed class ChooserDialog
         {
             s.Children.Add(ChooserList.Filter("window", id, filter, app.Choices));
         }
+        s.Children.Add(ListHeader(page));
         s.Children.Add(new Border
         {
             CornerRadius = new CornerRadius(Theme.CodeRadius),
@@ -238,6 +240,54 @@ sealed class ChooserDialog
             Child = ChooserList.Rows("window", id, page, app.Choices, 12 * Choosing.RowHeight, dividers: true),
         });
         return s;
+    }
+
+    UIElement ListHeader(ChooserPage page)
+    {
+        var g = new Grid { ColumnSpacing = 10, Margin = new Thickness(4, 0, 2, 0) };
+        g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        g.ColumnDefinitions.Add(new ColumnDefinition());
+        g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        var all = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, VerticalAlignment = VerticalAlignment.Center };
+        all.Children.Add(Choosing.Box(page.All.Check, page.All.CheckHelp, page.All.CheckValue, page.All.Title, () => app.Choices.Edit(id, c => c.ToggleAll())));
+        var allTitle = new TextBlock { Text = page.All.Title, FontSize = Theme.Secondary, VerticalAlignment = VerticalAlignment.Center };
+        allTitle.Tapped += (_, _) => app.Choices.Edit(id, c => c.ToggleAll());
+        all.Children.Add(allTitle);
+        ToolTipService.SetToolTip(all, page.All.Help);
+        g.Children.Add(all);
+        if (page.AvailabilityNote is string availNote)
+        {
+            var note = new TextBlock
+            {
+                Text = availNote,
+                FontSize = Theme.Caption,
+                Foreground = Res("TextFillColorSecondaryBrush"),
+                HorizontalAlignment = HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Center,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                MaxLines = 1,
+            };
+            Grid.SetColumn(note, 1);
+            g.Children.Add(note);
+        }
+        var right = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
+        if (page.AvailableOnly is FileListButton availOnly)
+        {
+            var link = new HyperlinkButton { Content = availOnly.Title, IsEnabled = availOnly.Enabled, FontSize = Theme.Caption, Padding = new Thickness(4, 2, 4, 2), VerticalAlignment = VerticalAlignment.Center };
+            ToolTipService.SetToolTip(link, availOnly.Help);
+            link.Click += (_, _) => app.Choices.Edit(id, c => c.ToggleAvailableOnly());
+            right.Children.Add(link);
+        }
+        if (page.AvailabilityCheck is FileListButton availCheck)
+        {
+            var link = new HyperlinkButton { Content = availCheck.Title, IsEnabled = availCheck.Enabled, FontSize = Theme.Caption, Padding = new Thickness(4, 2, 4, 2), VerticalAlignment = VerticalAlignment.Center };
+            ToolTipService.SetToolTip(link, availCheck.Help);
+            link.Click += (_, _) => _ = app.Choices.CheckAvailability(id);
+            right.Children.Add(link);
+        }
+        Grid.SetColumn(right, 2);
+        g.Children.Add(right);
+        return g;
     }
 
     /// <summary>The totals (the warning colour and "Not enough space" when it does not fit), then Cancel and Start.</summary>

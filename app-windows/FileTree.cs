@@ -125,6 +125,7 @@ sealed class FileTree
             }
         }
         if (h.ShowSkipped is FileListButton skipped) right.Children.Add(Link(skipped, () => store.ToggleShowSkipped(id)));
+        if (h.AvailableOnly is FileListButton availableOnly) right.Children.Add(Link(availableOnly, () => store.ToggleAvailableOnly(id)));
         if (h.ShowAll is FileListButton all) right.Children.Add(Link(all, () => store.SetShowAll(!store.ShowAll)));
         right.Children.Add(Link(h.SelectAll, () => store.SelectAll(id, true)));
         right.Children.Add(Link(h.SelectNone, () => store.SelectAll(id, false)));
@@ -236,7 +237,19 @@ sealed class FileTree
         g.Children.Add(At(Icon(f, skipped), 2));
         var name = new TextBlock { Text = f.Name, FontSize = Theme.Caption, Foreground = Res(skipped ? "TextFillColorTertiaryBrush" : "TextFillColorSecondaryBrush"), VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
         ToolTipService.SetToolTip(name, f.Path);
-        g.Children.Add(At(name, 3));
+        if (f.Availability is string avail)
+        {
+            var nameCell = new Grid { ColumnSpacing = 6, VerticalAlignment = VerticalAlignment.Center };
+            nameCell.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            nameCell.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            nameCell.Children.Add(name);
+            nameCell.Children.Add(At(new TextBlock { Text = avail, FontSize = Theme.Micro, Foreground = Res("SystemFillColorCautionBrush"), VerticalAlignment = VerticalAlignment.Center, MaxLines = 1 }, 1));
+            g.Children.Add(At(nameCell, 3));
+        }
+        else
+        {
+            g.Children.Add(At(name, 3));
+        }
         g.Children.Add(At(new TextBlock { Text = f.Rate, FontSize = Theme.Micro, Foreground = Res("TextFillColorTertiaryBrush"), HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center }, 4));
         g.Children.Add(At(Capsule(f, item.SizeLabel), 5));
         g.Children.Add(At(Progress(f, v.CompleteLabel), 6));

@@ -223,6 +223,10 @@ core_async! {
     apart fn rule_run_plan_async = rule_run_plan "rule_run_plan" (rule_id: String) -> crate::rule_run::RuleRunPlan;
     /// The chooser of a torrent that waits for a choice (or, with `reopen`, of a running one).
     apart fn choice_async = choice "choice" (id: String, reopen: bool) -> Result<ChoiceInfo, CoreError>;
+    /// Starts a read-only per-file availability probe for `id` without writing to disk or downloading.
+    apart fn probe_availability_async = probe_availability "probe_availability" (id: String) -> Result<AvailabilityProbeInfo, CoreError>;
+    /// Current state of any read-only availability probe for `id`.
+    apart fn availability_probe_async = availability_probe "availability_probe" (id: String) -> Result<AvailabilityProbeInfo, CoreError>;
     /// The `.torrent` file a held torrent came from, if it is still there and still this torrent's.
     apart fn held_source_file_async = held_source_file "held_source_file" (id: String) -> Option<String>;
     /// Whether `held_source_file` has a file to offer, without reading it.

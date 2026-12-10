@@ -130,9 +130,10 @@ impl ConnectionBudget {
     }
 
     /// Connections that finished their handshake: what a status line should call "connections".
-    /// (`connections()` also counts the ones still being dialled or handshaking.)
+    /// (`connections()` also counts outgoing dials still handshaking; incoming connections only
+    /// take a `ConnPermit` once their handshake matches an active torrent.)
     pub fn established(&self) -> usize {
-        self.connections().saturating_sub(self.half_open())
+        self.connections().saturating_sub(self.0.half_open.load(Ordering::Relaxed))
     }
 
     /// Handshakes currently pending, ours and incoming ones.
@@ -241,5 +242,18 @@ mod tests {
         b.set_caps(1, 1);
         assert!(b.try_connection().is_none());
         assert_eq!(b.connections(), 2);
+    }
+
+    /// Failure: silent incoming handshakes holding `IncomingPermit` must neither consume
+    /// `max_connections` nor pull `established()` down below the real established count.
+    #[test]
+    fn incoming_handshakes_do_not_consume_connection_cap_or_skew_established() {
+        let b = ConnectionBudget::new(2, 4);
+        let _p1 = b.try_connection().unwrap();
+        let _inc: Vec<_> = (0..10).map(|_| b.try_incoming().unwrap()).collect();
+        assert_eq!(b.connections(), 1, "incoming handshakes do not charge max_connections");
+        assert_eq!(b.established(), 1, "established count is unaffected by incoming handshakes");
+        assert_eq!(b.half_open(), 10);
+        assert!(b.try_connection().is_some(), "global connection cap still has room");
     }
 }

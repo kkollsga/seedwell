@@ -514,6 +514,18 @@ impl Core {
         self.backend.cancel_choice(&id)
     }
 
+    /// Starts a read-only per-file availability probe for `id` (typically a held chooser torrent)
+    /// without downloading pieces or creating files on disk. Returns immediately; poll
+    /// [`Self::availability_probe`] until `state == Done`.
+    pub fn probe_availability(&self, id: String) -> Result<AvailabilityProbeInfo, CoreError> {
+        self.backend.probe_availability(&id)
+    }
+
+    /// Current status of any read-only availability probe started by [`Self::probe_availability`].
+    pub fn availability_probe(&self, id: String) -> Result<AvailabilityProbeInfo, CoreError> {
+        self.backend.availability_probe(&id)
+    }
+
     /// Cancel on a held torrent (SPEC 7A.6), the whole of it: the torrent is removed (one in its countdown, which the
     /// engine does not cancel, is removed without its files) and, unless `keep_file` (⇧-Cancel), the `.torrent` file it
     /// came from goes to the Trash. A file that cannot be moved never stops the removal: the note says so, for a quiet

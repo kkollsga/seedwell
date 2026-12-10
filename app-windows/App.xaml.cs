@@ -654,6 +654,7 @@ public partial class App : Application
                 done = pane.ListShown is LibraryList fe && fe.Files.QaFilterEscape(t) ? "cleared; " : "not cleared; ";
                 break;
             case "show-skipped" when Torrent() is string t: Files.ToggleShowSkipped(t); break;
+            case "available-only" when Torrent() is string t: Files.ToggleAvailableOnly(t); break;
             case "clear-ask" when Torrent() is string t: Files.AskClearSkipped(t); break;
             case "clear-cancel" when Torrent() is string t: Files.CancelClearSkipped(t); break;
             case "clear-confirm" when Torrent() is string t: await Files.ConfirmClearSkipped(t); break;
@@ -668,7 +669,7 @@ public partial class App : Application
         }
         string Rows(FileListView v) => string.Join(", ", v.Rows.Take(30).Select(r => $"{r.File.Name}:{r.File.Check}:{r.File.PriorityLabel}{(r.Selected ? "*" : "")}"));
         var lists = string.Join(" | ", Files.Views.Values.Select(v =>
-            $"{v.Status ?? v.Header?.Summary ?? ""} (filter {(v.Header?.Filter is null ? "none" : $"\"{v.Header.Filter.Text}\"")}, show-skipped {(v.Header?.ShowSkipped is null ? "none" : $"\"{v.Header.ShowSkipped.Title}\"")}, clear-skipped {(v.Header?.ClearSkipped is null ? "none" : $"\"{v.Header.ClearSkipped.Title}\"")}, clear-confirm {(v.Header?.ClearSkippedConfirm is null ? "none" : $"\"{v.Header.ClearSkippedConfirm.Message}\"")}, pending {Files.Lists.HasPending(v.TorrentId)}) rows {v.Rows.Length} [{Rows(v)}]"));
+            $"{v.Status ?? v.Header?.Summary ?? ""} (filter {(v.Header?.Filter is null ? "none" : $"\"{v.Header.Filter.Text}\"")}, show-skipped {(v.Header?.ShowSkipped is null ? "none" : $"\"{v.Header.ShowSkipped.Title}\"")}, available-only {(v.Header?.AvailableOnly is null ? "none" : $"\"{v.Header.AvailableOnly.Title}\"")}, clear-skipped {(v.Header?.ClearSkipped is null ? "none" : $"\"{v.Header.ClearSkipped.Title}\"")}, clear-confirm {(v.Header?.ClearSkippedConfirm is null ? "none" : $"\"{v.Header.ClearSkippedConfirm.Message}\"")}, pending {Files.Lists.HasPending(v.TorrentId)}) rows {v.Rows.Length} [{Rows(v)}]"));
         var menu = string.Join(" | ", MenuFiles.Expanded.Select(id => MenuFiles.Lists.MenuView(id) is FileMenuView m ? $"{m.Footer} rows {m.Rows.Length} [{string.Join(", ", m.Rows.Select(r => $"{r.Name}:{r.Check}"))}]" : "not read"));
         return $"{done}open {Files.Expanded.Length}, selected {Files.Selection?.Nodes.Length ?? 0}; lists {lists}; menu {menu}";
     }
@@ -740,6 +741,7 @@ public partial class App : Application
         string Page(string? id) => id is not null && Choices.Loaded(id) is Chooser c && Choices.Page(id) is ChooserPage p
             ? $"checked {p.CheckedCount}, rows {p.RowCount} [{string.Join(", ", c.Rows(0, 12).Select(r => $"{r.Title}:{r.Check}"))}], selected \"{p.SelectedLine}\", awaiting {p.Awaiting}, can start {p.CanConfirm}"
               + $", filter {(p.Filter is null ? "none" : $"\"{p.Filter.Text}\"")}, empty {(p.Empty is null ? "none" : $"\"{p.Empty}\"")}, keys start [{string.Join(" ", p.Buttons.Start?.Keys ?? [])}] cancel [{string.Join(" ", p.Buttons.Cancel.Keys)}], pause {(p.Buttons.Pause is null ? "none" : "shown")}"
+              + $", avail-check {(p.AvailabilityCheck is null ? "none" : $"\"{p.AvailabilityCheck.Title}\":{(p.AvailabilityCheck.Enabled ? "on" : "off")}")}, avail-note {(p.AvailabilityNote is null ? "none" : $"\"{p.AvailabilityNote}\"")}, avail-only {(p.AvailableOnly is null ? "none" : $"\"{p.AvailableOnly.Title}\"")}"
             : "no chooser";
         var rest = string.Join(' ', w.Skip(3));
         switch (verb, arg(1))
@@ -782,6 +784,8 @@ public partial class App : Application
                 if (kid is null) return "no such torrent";
                 return await ChooserList.QaKeys(ksurface, kid, string.Join(' ', w.Skip(4)), Choices, ksurface == "starting" ? () => StartingNotifier?.Refresh() : null);
             case ("chooser", "pause"): ChooserDialog.Open!.Pause(); await Until(() => ChooserDialog.Open is null); break;
+            case ("chooser", "check-availability"): await Choices.CheckAvailability(ChooserDialog.Open!.TorrentId); break;
+            case ("chooser", "available-only"): Choices.Edit(ChooserDialog.Open!.TorrentId, c => c.ToggleAvailableOnly()); break;
             case ("chooser", "pick") when Enum.TryParse<ChooserPick>(arg(2), out var pick): Choices.Edit(ChooserDialog.Open!.TorrentId, c => c.ApplyPick(pick)); break;
             case ("chooser", "category") when SeedwellFfiMethods.CategoryChoices(Category.Other).FirstOrDefault(c => string.Equals(c.Title, arg(2), StringComparison.OrdinalIgnoreCase)) is CategoryChoice cc:
                 Choices.ChangeCategory(ChooserDialog.Open!.TorrentId, cc.Category); await CoreCalls.Idle(); break;

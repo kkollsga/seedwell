@@ -11,6 +11,8 @@ namespace Seedwell;
 sealed class ChoiceStore
 {
     readonly App app;
+    // Active read-only availability probe pollers, by torrent id (token prevents a cancelled poll from clearing a newer one).
+    readonly Dictionary<string, (Guid Token, CancellationTokenSource Cts)> probeTasks = [];
 
     internal Choices Choices { get; }
 
@@ -66,12 +68,71 @@ sealed class ChoiceStore
         OnChanged();
     }
 
+    /// <summary>Starts a read-only peer availability probe for <paramref name="id"/> and polls at the core's cadence until done.</summary>
+    internal Task CheckAvailability(string id)
+    {
+        StopProbe(id);
+        var token = Guid.NewGuid();
+        var cts = new CancellationTokenSource();
+        probeTasks[id] = (token, cts);
+        return RunProbe(id, token, cts);
+    }
+
+    async Task RunProbe(string id, Guid token, CancellationTokenSource cts)
+    {
+        var ct = cts.Token;
+        try
+        {
+            AvailabilityProbeInfo initial;
+            try { initial = await Task.Run(() => app.Core.ProbeAvailability(id), ct); }
+            catch (OperationCanceledException) { return; }
+            catch (Exception e) { AppLog.Write($"availability probe of {Short(id)} failed: {CoreCalls.Message(e)}"); return; }
+            if (ct.IsCancellationRequested) return;
+            Loaded(id)?.SetAvailability(initial);
+            OnChanged();
+            if (initial.State != AvailabilityProbeState.Checking) return;
+            var pollMs = initial.PollMs;
+            while (!ct.IsCancellationRequested)
+            {
+                try { await Task.Delay(Math.Max(100, (int)pollMs), ct); }
+                catch (OperationCanceledException) { break; }
+                if (ct.IsCancellationRequested || Loaded(id) is null) break;
+                AvailabilityProbeInfo snap;
+                try { snap = await Task.Run(() => app.Core.AvailabilityProbe(id), ct); }
+                catch (OperationCanceledException) { break; }
+                catch (Exception e) { AppLog.Write($"availability poll of {Short(id)} failed: {CoreCalls.Message(e)}"); break; }
+                if (ct.IsCancellationRequested) break;
+                Loaded(id)?.SetAvailability(snap);
+                OnChanged();
+                pollMs = snap.PollMs;
+                if (snap.State != AvailabilityProbeState.Checking) break;
+            }
+        }
+        finally
+        {
+            if (probeTasks.TryGetValue(id, out var entry) && entry.Token == token)
+            {
+                probeTasks.Remove(id);
+            }
+            cts.Dispose();
+        }
+    }
+
+    internal void StopProbe(string id)
+    {
+        if (probeTasks.Remove(id, out var entry))
+        {
+            entry.Cts.Cancel();
+        }
+    }
+
     /// <summary>
     /// Start (or a running torrent's Download): the ticks go to the engine. Returns at once; what shows the chooser closes
     /// once the engine took it, or the core's reason is an alert.
     /// </summary>
     internal void Confirm(string id)
     {
+        StopProbe(id);
         CoreCalls.InOrder("chooser start", () => Choices.Confirm(id), () =>
         {
             ChooserList.Forget(id);
@@ -88,6 +149,7 @@ sealed class ChoiceStore
     /// <summary>Cancel: the held torrent is removed, its .torrent file to the Recycle Bin unless <paramref name="keepFile"/> (Shift).</summary>
     internal void Cancel(string id, bool keepFile)
     {
+        StopProbe(id);
         CoreCalls.InOrder("chooser cancel", () => Choices.Cancel(id, keepFile), note =>
         {
             ChooserList.Forget(id);
@@ -106,10 +168,20 @@ sealed class ChoiceStore
     /// <summary>Start or Cancel resolved <paramref name="id"/> elsewhere (the notifier): what showed it closes; a Cancel's note is quiet.</summary>
     internal void ResolvedElsewhere(string id, CancelNote? note = null)
     {
+        StopProbe(id);
         ChooserList.Forget(id);
         OnChanged();
         Resolved?.Invoke(id);
         if (note is CancelNote n) app.Notify(n.Title, n.Body);
+    }
+
+    /// <summary>A non-shared chooser closed: cancel any active probe and forget it in the core.</summary>
+    internal void Drop(string id)
+    {
+        StopProbe(id);
+        ChooserList.Forget(id);
+        Choices.Forget(id);
+        OnChanged();
     }
 
     internal void OnChanged() => Changed?.Invoke();

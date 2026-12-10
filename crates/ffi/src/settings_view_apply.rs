@@ -464,6 +464,12 @@ fn change(s: &mut SettingsState, c: &SettingsChange) -> Outcome {
     let view = &mut s.view;
     match c {
         SettingsChange::Set { key, value } => set(s, key, value),
+        SettingsChange::RandomizePort { avoid } => {
+            let port = pick_random_port(*avoid, s.settings.network.listen_port);
+            s.view.port_invalid = false;
+            s.settings.network.listen_port = port;
+            Outcome { saves: vec![SettingsStore::Settings], save_now: true, ..Outcome::default() }
+        }
         SettingsChange::SelectWatch { index } => {
             view.selected_watch = if view.selected_watch == Some(*index) { None } else { Some(*index) };
             Outcome::default()
@@ -538,6 +544,23 @@ fn change(s: &mut SettingsState, c: &SettingsChange) -> Outcome {
             Outcome::default()
         }
     }
+}
+
+/// Pick a random listening port in the dynamic/private range `49152..=65534` that differs from
+/// both the active port and the currently configured manual port.
+fn pick_random_port(avoid_active: u16, avoid_manual: u16) -> u16 {
+    use std::collections::hash_map::RandomState;
+    use std::hash::BuildHasher;
+    const MIN: u16 = 49_152;
+    const SPAN: u64 = (65_534 - MIN) as u64 + 1;
+    for attempt in 0..16u64 {
+        let h = RandomState::new().hash_one((attempt, avoid_active, avoid_manual));
+        let p = MIN + (h % SPAN) as u16;
+        if p != avoid_active && p != avoid_manual {
+            return p;
+        }
+    }
+    if avoid_active == MIN || avoid_manual == MIN { MIN + 1 } else { MIN }
 }
 
 /// `change` applied to `state`: the new state, which stores to save, and what else to do.

@@ -732,3 +732,224 @@ async fn cancel_helpers_move_the_held_torrent_file_to_the_trash_folder() {
     assert!(!n.h.trash_file(&notes), "only a .torrent file is moved");
     assert!(notes.exists());
 }
+
+/// Spawn a loopback BitTorrent peer that sends a fixed bitfield (plus optional trailing lazy-bitfield
+/// `Have` messages) after handshaking, records whether any client sent `Interested` or `Request` or
+/// advertised the BEP 5 DHT reserved bit, and optionally keeps the socket open.
+async fn partial_bitfield_peer(
+    info_hash: TorrentId,
+    piece_count: u32,
+    bitfield_pieces: Vec<u32>,
+    trailing_haves: Vec<u32>,
+    hold_open: bool,
+) -> (SocketAddr, Arc<std::sync::atomic::AtomicBool>, Arc<std::sync::atomic::AtomicBool>) {
+    use seedwell_wire::{Bitfield, Decoder, HANDSHAKE_LEN, Handshake, Limits, Message};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let saw_download_intent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let saw_dht_bit = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = saw_download_intent.clone();
+    let dht_flag = saw_dht_bit.clone();
+    tokio::spawn(async move {
+        let mut peer_id = [0u8; 20];
+        peer_id[..8].copy_from_slice(b"-TEST01-");
+        loop {
+            let Ok((mut s, _)) = listener.accept().await else { break };
+            let bitfield_pieces = bitfield_pieces.clone();
+            let trailing_haves = trailing_haves.clone();
+            let flag = flag.clone();
+            let dht_flag = dht_flag.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; HANDSHAKE_LEN];
+                if s.read_exact(&mut buf).await.is_err() {
+                    return;
+                }
+                let Ok(Some(hs)) = Handshake::decode(&buf) else { return };
+                if hs.info_hash != info_hash {
+                    return;
+                }
+                if hs.reserved.dht() {
+                    dht_flag.store(true, Ordering::Relaxed);
+                }
+                let reply = Handshake::new(info_hash, peer_id, false);
+                if s.write_all(&reply.to_bytes()).await.is_err() {
+                    return;
+                }
+                let mut bf = Bitfield::new(piece_count);
+                for p in bitfield_pieces {
+                    bf.set(p);
+                }
+                let mut out = Vec::new();
+                Message::Bitfield(bf.as_bytes().to_vec()).encode(&mut out);
+                for p in trailing_haves {
+                    Message::<&[u8]>::Have(p).encode(&mut out);
+                }
+                if s.write_all(&out).await.is_err() {
+                    return;
+                }
+                let _ = s.flush().await;
+                let dec = Decoder::new(Limits::for_pieces(piece_count));
+                let mut rx: Vec<u8> = Vec::new();
+                let mut rbuf = [0u8; 1024];
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(if hold_open { 15 } else { 2 });
+                while tokio::time::Instant::now() < deadline {
+                    match tokio::time::timeout(Duration::from_millis(200), s.read(&mut rbuf)).await {
+                        Ok(Ok(0)) | Ok(Err(_)) => break,
+                        Ok(Ok(n)) => {
+                            rx.extend_from_slice(&rbuf[..n]);
+                            let mut off = 0;
+                            while let Ok(Some((msg, used))) = dec.decode_ref(&rx[off..]) {
+                                off += used;
+                                if matches!(msg, Message::Interested | Message::Request(_)) {
+                                    flag.store(true, Ordering::Relaxed);
+                                }
+                            }
+                            if off > 0 {
+                                rx.drain(..off);
+                            }
+                        }
+                        Err(_) => {
+                            if !hold_open {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    (addr, saw_download_intent, saw_dht_bit)
+}
+
+/// Failure: `probe_availability` fails to detect per-file availability from a lazy-bitfield
+/// partial seeder on a held `AwaitingChoice` torrent, advertises the BEP 5 DHT bit on a private
+/// torrent handshake, writes files / sends `Interested`, leaks a tracker session without sending
+/// `stopped`, or permits probing an already-active torrent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pre_add_availability_probe_reports_partial_seeder_without_writing_disk() {
+    let tracker = common::MockTracker::start(60).await;
+    let t = make_torrent(&TorrentSpec {
+        name: "TwoMovies",
+        piece_len: 32 * 1024,
+        // 8 pieces each, exact piece boundaries -> no overlap between file 0 and file 1.
+        files: &[("MovieA.mkv", 8 * 32 * 1024), ("MovieB.mkv", 8 * 32 * 1024)],
+        private: true,
+        announce: Some(tracker.url()),
+        seed: 911,
+    });
+    // Simulate a lazy-bitfield seeder for MovieA: pieces 0..7 in Bitfield + piece 7 via trailing Have.
+    let (peer_addr, saw_intent, saw_dht_bit) =
+        partial_bitfield_peer(t.id, 16, (0..7).collect(), vec![7], false).await;
+    tracker.add_peers(&t.id, &[peer_addr.port()], false);
+
+    let l = lab();
+    let mut n = snode(&l.state, &l.dl, None, {
+        let base = smart(&l, AskMode::Always, 0);
+        move |c| {
+            base(c);
+            c.trackers_enabled = true;
+            c.encryption = seedwell_engine::config::EncryptionPolicy::Off;
+        }
+    })
+    .await;
+
+    let added = n
+        .h
+        .add_torrent_file(t.bytes.clone(), AddOptions { hold: Some(true), ..AddOptions::default() })
+        .await
+        .unwrap();
+    assert!(added.needs_choice);
+
+    // Host-like call: returns immediately without blocking on network I/O; host polls until Done.
+    let initial = n.h.probe_availability(t.id).await.unwrap();
+    assert!(matches!(initial.state, AvailabilityProbeState::Checking | AvailabilityProbeState::Done));
+
+    let probe = {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let p = n.h.availability_probe(t.id).await.unwrap();
+            if p.state == AvailabilityProbeState::Done {
+                break p;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "probe timed out: {p:?}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+
+    assert_eq!(probe.peers_answered, 1, "expected partial seeder to answer: {probe:?}");
+    assert_eq!(probe.files.len(), 2);
+    assert_eq!(probe.files[0], 1.0, "file 0 is 100% available including lazy-bitfield trailing Have");
+    assert_eq!(probe.files[1], 0.0, "file 1 has no peers");
+    assert!(!saw_intent.load(Ordering::Relaxed), "read-only probe must never send Interested or Request");
+    assert!(!saw_dht_bit.load(Ordering::Relaxed), "private torrent probe handshake must never set BEP 5 DHT bit");
+
+    // Nothing written to disk and torrent remains held.
+    assert_eq!(std::fs::read_dir(&l.dl).unwrap().count(), 0, "download folder must stay empty");
+    assert!(!l.inc.exists() || std::fs::read_dir(&l.inc).unwrap().count() == 0, "incomplete folder must stay empty");
+    let snap = n.h.snapshot().await.unwrap();
+    let row = snap.rows.iter().find(|r| r.id == t.id).unwrap();
+    assert_eq!(row.state, TorrentState::AwaitingChoice);
+    assert_eq!(row.done_bytes, 0);
+
+    // Tracker saw started and stopped (no leaked tracker session) with downloaded == 0.
+    let announces = tracker.log_for(&t.id);
+    assert!(
+        announces.iter().any(|a| a.event.as_deref() == Some("started") && a.downloaded == 0),
+        "expected started announce with downloaded=0, got {announces:?}"
+    );
+    assert!(
+        announces.iter().any(|a| a.event.as_deref() == Some("stopped") && a.downloaded == 0),
+        "expected stopped announce with downloaded=0, got {announces:?}"
+    );
+
+    // Once confirmed (active), probing is refused so it cannot send duplicate announces.
+    n.h.confirm_choice(t.id, ChoiceSelection::Default).await.unwrap();
+    assert!(n.h.probe_availability(t.id).await.is_err(), "active torrent must refuse pre-add availability probe");
+    n.shutdown(Duration::from_secs(5)).await;
+}
+
+/// Failure: `torrent_detail().files[i].availability` fails to distinguish a file held by a
+/// connected partial seeder (`1.0`) from a file with no connected peer (`0.0`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn active_torrent_detail_reports_per_file_availability_from_connected_peers() {
+    let t = make_torrent(&TorrentSpec {
+        name: "TwoMoviesLive",
+        piece_len: 32 * 1024,
+        files: &[("MovieA.mkv", 8 * 32 * 1024), ("MovieB.mkv", 8 * 32 * 1024)],
+        private: true,
+        announce: None,
+        seed: 912,
+    });
+    let (peer_addr, _, _) = partial_bitfield_peer(t.id, 16, (0..8).collect(), Vec::new(), true).await;
+
+    let mut n = node(|c| {
+        c.encryption = seedwell_engine::config::EncryptionPolicy::Off;
+    })
+    .await;
+    n.h.add_torrent_file(
+        t.bytes.clone(),
+        AddOptions {
+            peers: vec![peer_addr],
+            file_priorities: vec![FilePriority::Skip, FilePriority::Normal],
+            ..AddOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let detail = {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let d = n.h.torrent_detail(t.id).await.unwrap();
+            if d.files.len() == 2 && d.files[0].availability.is_some() {
+                break d;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "timed out waiting for peer bitfield: {:?}", d.files);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+
+    assert_eq!(detail.files[0].availability, Some(1.0), "MovieA is fully held by the connected partial seeder");
+    assert_eq!(detail.files[1].availability, Some(0.0), "MovieB has zero peers");
+    n.shutdown(Duration::from_secs(5)).await;
+}

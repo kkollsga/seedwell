@@ -23,7 +23,7 @@ use seedwell_tracker::udp::{UdpConfig, UdpTransport};
 use seedwell_tracker::url::Scheme;
 use seedwell_tracker::{Millis, Stats, TorrentEvent, TrackerUrl};
 
-use crate::api::{ReannounceResult, SecretUrl, ShutdownReport, TorrentId, TrackerInfo, TrackerState};
+use crate::api::{PeerDiscoveryState, ReannounceResult, SecretUrl, ShutdownReport, TorrentId, TrackerInfo, TrackerState};
 use crate::counters::Counters;
 use crate::peer::Diag;
 use crate::session::SessionMsg;
@@ -139,9 +139,9 @@ enum SlotState {
     /// Nothing heard yet.
     #[default]
     Unknown,
-    Ok,
-    /// A warning or a non-permanent `failure reason`: shown, but not an error.
-    Warn,
+    Ok { peers: usize },
+    /// A warning or a non-permanent `failure reason`: shown on downloading rows, not a Sharing outage.
+    Warn { reason: String },
     Failed { reason: String, detail: String, retry_at_ms: u64, transport: bool },
     Halted(String),
 }
@@ -194,6 +194,8 @@ struct Tracked {
     slots: Slots,
     /// Last health sent to the session.
     health: Health,
+    /// Last peer-discovery state sent to the session.
+    discovery: PeerDiscoveryState,
     role: Role,
 }
 
@@ -750,6 +752,7 @@ impl Driver {
                             tiers: ntiers,
                             slots: Slots::default(),
                             health: Health::Ok,
+                            discovery: PeerDiscoveryState::Pending,
                             role: Role::Downloading,
                         },
                     );
@@ -784,9 +787,14 @@ impl Driver {
                         t.active = true;
                         // A new session: what the old one learned is stale.
                         t.slots.values_mut().for_each(|s| s.state = SlotState::Unknown);
-                        if t.health != Health::Ok {
+                        if t.health != Health::Ok || t.discovery != PeerDiscoveryState::Pending {
                             t.health = Health::Ok;
-                            let _ = self.sh.session.try_send(SessionMsg::TrackerHealth { id, health: Health::Ok });
+                            t.discovery = PeerDiscoveryState::Pending;
+                            let _ = self.sh.session.try_send(SessionMsg::TrackerHealth {
+                                id,
+                                health: Health::Ok,
+                                discovery: PeerDiscoveryState::Pending,
+                            });
                         }
                         self.hub.set_stats(
                             &id,
@@ -1122,7 +1130,7 @@ impl Driver {
             }
             match r.report {
                 Report::Announced { response, .. } => {
-                    slot.state = SlotState::Ok;
+                    slot.state = SlotState::Ok { peers: response.peers.len() };
                     slot.status = "announced".into();
                     slot.seeds = response.complete;
                     slot.leechers = response.incomplete;
@@ -1150,7 +1158,7 @@ impl Driver {
                     slot.status = format!("failed: {error}");
                     slot.state = match &error {
                         // The tracker answered and said something: that is a message, not an outage.
-                        seedwell_tracker::AnnounceError::Rejected { .. } => SlotState::Warn,
+                        seedwell_tracker::AnnounceError::Rejected { reason, .. } => SlotState::Warn { reason: short_refused(reason) },
                         _ => SlotState::Failed {
                             reason: short_failure(&error),
                             detail: describe_failure(&error),
@@ -1244,7 +1252,7 @@ impl Driver {
         let total: usize = self.hub.set(&id).map_or(0, |s| s.tiers().iter().map(|t| t.len()).sum());
         let Some(t) = self.torrents.get_mut(&id) else { return };
         let states: Vec<&SlotState> = t.slots.values().map(|s| &s.state).collect();
-        let any_ok = states.iter().any(|s| matches!(s, SlotState::Ok | SlotState::Warn));
+        let any_ok = states.iter().any(|s| matches!(s, SlotState::Ok { .. } | SlotState::Warn { .. }));
         let all_known = total > 0 && states.len() >= total && states.iter().all(|s| **s != SlotState::Unknown);
         let health = if any_ok || !all_known {
             Health::Ok
@@ -1269,9 +1277,27 @@ impl Driver {
                 .map_or(0, |set| (0..set.len() as u16).filter_map(|i| set.machine(i)).map(|m| m.failures()).max().unwrap_or(0));
             Health::Failing { reason, detail, retry_at_ms: retry, failures }
         };
-        if health != t.health {
+        let discovery = if states.iter().any(|s| matches!(s, SlotState::Ok { .. })) {
+            let any_peers = states.iter().any(|s| matches!(s, SlotState::Ok { peers } if *peers > 0));
+            PeerDiscoveryState::Answered { empty: !any_peers }
+        } else if let Some(reason) = states.iter().find_map(|s| match s {
+            SlotState::Warn { reason } => Some(reason.clone()),
+            _ => None,
+        }) {
+            PeerDiscoveryState::Rejected { reason }
+        } else if let Some(reason) = states.iter().find_map(|s| match s {
+            SlotState::Halted(r) => Some(short_refused(r)),
+            SlotState::Failed { reason, .. } => Some(reason.clone()),
+            _ => None,
+        }) {
+            PeerDiscoveryState::Rejected { reason }
+        } else {
+            PeerDiscoveryState::Pending
+        };
+        if health != t.health || discovery != t.discovery {
             t.health = health.clone();
-            let _ = self.sh.session.send(SessionMsg::TrackerHealth { id, health }).await;
+            t.discovery = discovery.clone();
+            let _ = self.sh.session.send(SessionMsg::TrackerHealth { id, health, discovery }).await;
         }
     }
 
@@ -1306,8 +1332,8 @@ impl Driver {
                     failures,
                     state: match &st.state {
                         SlotState::Unknown => TrackerState::Waiting,
-                        SlotState::Ok => TrackerState::Working,
-                        SlotState::Warn => TrackerState::Warn,
+                        SlotState::Ok { .. } => TrackerState::Working,
+                        SlotState::Warn { .. } => TrackerState::Warn,
                         SlotState::Failed { .. } => TrackerState::Backoff,
                         SlotState::Halted(_) => TrackerState::Halted,
                     },

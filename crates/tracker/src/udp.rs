@@ -32,7 +32,8 @@ use crate::gate::GatedRequest;
 use crate::policy::DestinationPolicy;
 use crate::response::{AnnounceError, AnnounceResponse, ParseError, TransportError};
 use crate::scrape::ScrapeEntry;
-use crate::types::InfoHash20;
+use crate::types::{AnnounceParams, InfoHash20};
+use crate::url::TrackerUrl;
 use crate::udp_proto::{self, Reply};
 
 /// What happened on the wire, for the developer log. `Copy`, filled either way.
@@ -196,8 +197,7 @@ impl UdpTransport {
 
     /// The addresses to try, in order: at most one per family, vetted, IPv4
     /// first unless a fallback made IPv6 the remembered family.
-    async fn resolve(&self, req: &GatedRequest) -> Result<Vec<SocketAddr>, AnnounceError> {
-        let url = req.url();
+    async fn resolve(&self, url: &TrackerUrl) -> Result<Vec<SocketAddr>, AnnounceError> {
         let host = url.host().to_ascii_lowercase();
         let addrs: Vec<SocketAddr> = match self.inner.hosts.as_ref().and_then(|h| h.get(&host)) {
             Some(ips) => ips
@@ -266,15 +266,15 @@ impl UdpTransport {
     /// local send failed); the first candidate then gets a shorter handshake.
     async fn on_candidates<T, F, Fut>(
         &self,
-        req: &GatedRequest,
+        url: &TrackerUrl,
         mut op: F,
     ) -> Result<T, AnnounceError>
     where
         F: FnMut(SocketAddr, u32) -> Fut,
         Fut: std::future::Future<Output = Result<T, AnnounceError>>,
     {
-        let cands = self.resolve(req).await?;
-        let host = req.url().host().to_ascii_lowercase();
+        let cands = self.resolve(url).await?;
+        let host = url.host().to_ascii_lowercase();
         let full = self.inner.cfg.max_exponent;
         let mut first_err = None;
         for (i, addr) in cands.iter().enumerate() {
@@ -397,6 +397,16 @@ impl UdpTransport {
         self.announce_traced(req).await.0
     }
 
+    /// Execute a one-shot direct announce (used by read-only pre-add availability probes).
+    pub async fn announce_direct(
+        &self,
+        url: &TrackerUrl,
+        params: &AnnounceParams,
+    ) -> Result<AnnounceResponse, AnnounceError> {
+        let trace = Mutex::new(UdpTrace::default());
+        self.announce_url(url, params, &trace).await
+    }
+
     /// Like [`announce`](Self::announce), also saying which address was used and the ids of the
     /// last exchange (developer log).
     pub async fn announce_traced(&self, req: &GatedRequest) -> (Result<AnnounceResponse, AnnounceError>, UdpTrace) {
@@ -413,9 +423,18 @@ impl UdpTransport {
         let Some(params) = req.announce_params() else {
             return Err(AnnounceError::Garbage(ParseError::NotDict));
         };
+        self.announce_url(req.url(), params, trace).await
+    }
+
+    async fn announce_url(
+        &self,
+        url: &TrackerUrl,
+        params: &AnnounceParams,
+        trace: &Mutex<UdpTrace>,
+    ) -> Result<AnnounceResponse, AnnounceError> {
         let total = self.inner.cfg.total_timeout;
-        let url_data = req.url().path_and_query().to_owned();
-        let work = self.on_candidates(req, |addr, handshake_n| {
+        let url_data = url.path_and_query().to_owned();
+        let work = self.on_candidates(url, |addr, handshake_n| {
             let url_data = &url_data;
             async move {
                 {
@@ -480,7 +499,7 @@ impl UdpTransport {
             return Err(AnnounceError::Garbage(ParseError::NotDict));
         };
         let total = self.inner.cfg.total_timeout;
-        let work = self.on_candidates(req, |addr, handshake_n| async move {
+        let work = self.on_candidates(req.url(), |addr, handshake_n| async move {
             let (conn, _) = self.connection_id(addr, false, handshake_n).await?;
             let tid = self.next_tid()?;
             match self

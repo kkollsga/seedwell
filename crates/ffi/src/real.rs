@@ -1695,6 +1695,7 @@ impl Backend for RealBackend {
                 priority: file_priority(f.priority),
                 padding: f.padding,
                 uploaded: f.uploaded,
+                availability_pct: f.availability.map(crate::types::availability_pct),
             })
             .collect();
         Ok(crate::play::list(&facts))
@@ -1858,6 +1859,18 @@ impl Backend for RealBackend {
         r
     }
 
+    fn probe_availability(&self, id: &str) -> Result<AvailabilityProbeInfo, CoreError> {
+        let tid = parse_id(id).ok_or_else(|| CoreError::NotFound { id: id.into() })?;
+        let p = self.rt.block_on(self.engine.probe_availability(tid)).map_err(|e| engine_err(&e))?;
+        Ok(map_probe(p))
+    }
+
+    fn availability_probe(&self, id: &str) -> Result<AvailabilityProbeInfo, CoreError> {
+        let tid = parse_id(id).ok_or_else(|| CoreError::NotFound { id: id.into() })?;
+        let p = self.rt.block_on(self.engine.availability_probe(tid)).map_err(|e| engine_err(&e))?;
+        Ok(map_probe(p))
+    }
+
     fn held_source(&self, id: &str) -> Option<String> {
         self.engine.held_source(parse_id(id)?).map(|p| p.display().to_string())
     }
@@ -1906,6 +1919,21 @@ impl Backend for RealBackend {
 
     fn tracker_log_dropped(&self) -> u64 {
         self.engine.devlog().dropped()
+    }
+}
+
+fn map_probe(p: eng::AvailabilityProbe) -> AvailabilityProbeInfo {
+    AvailabilityProbeInfo {
+        state: match p.state {
+            eng::AvailabilityProbeState::Idle => AvailabilityProbeState::Idle,
+            eng::AvailabilityProbeState::Checking => AvailabilityProbeState::Checking,
+            eng::AvailabilityProbeState::Done => AvailabilityProbeState::Done,
+        },
+        peers_tried: p.peers_tried,
+        peers_answered: p.peers_answered,
+        files: p.files.into_iter().map(crate::types::availability_pct).collect(),
+        note: p.note,
+        poll_ms: crate::types::AVAILABILITY_POLL_MS,
     }
 }
 
@@ -2004,7 +2032,7 @@ mod files_done_tests {
     use super::*;
 
     fn f(len: u64, done: u64, p: eng::FilePriority) -> eng::FileInfo {
-        eng::FileInfo { path: "x".into(), length: len, done, priority: p, padding: false, uploaded: 0, at_final: true }
+        eng::FileInfo { path: "x".into(), length: len, done, priority: p, padding: false, uploaded: 0, at_final: true, availability: None }
     }
 
     #[test]

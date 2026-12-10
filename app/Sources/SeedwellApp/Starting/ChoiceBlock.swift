@@ -80,6 +80,19 @@ struct ChoiceChecklist: View {
                 .buttonStyle(.plain)
                 .help(page.all.help)
                 Spacer(minLength: 4)
+                if offersShowAll, let note = page.availabilityNote {
+                    Text(note).font(Theme.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
+                }
+                if offersShowAll, let availOnly = page.availableOnly {
+                    Button(availOnly.title) { edit { $0.toggleAvailableOnly() } }
+                        .buttonStyle(.plain).font(Theme.secondary).foregroundStyle(Color.accentColor)
+                        .disabled(!availOnly.enabled).fixedSize().help(availOnly.help)
+                }
+                if offersShowAll, let check = page.availabilityCheck {
+                    Button(check.title) { store.checkAvailability(id) }
+                        .buttonStyle(.plain).font(Theme.secondary).foregroundStyle(check.enabled ? Color.accentColor : Color.secondary)
+                        .disabled(!check.enabled).fixedSize().help(check.help)
+                }
                 if offersShowAll, fullHeight > maxListHeight || FilesStore.shared.showAll {
                     ShowAllButton(button: fileListShowAll(on: FilesStore.shared.showAll))
                         .buttonStyle(.plain).font(Theme.secondary).foregroundStyle(Color.accentColor)

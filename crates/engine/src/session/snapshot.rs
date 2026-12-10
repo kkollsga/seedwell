@@ -104,6 +104,7 @@ impl Session {
             stalled: self.stall.get(&c.id).is_some_and(|s| s.inactive()) && state == TorrentState::Downloading,
             hold_note: self.hold_note(&c.id, state, waiting_verify),
             idle: c.idle_status(),
+            peer_discovery: self.tracker_discovery.get(&c.id).cloned().unwrap_or_default(),
         }
     }
 
@@ -223,6 +224,7 @@ impl Session {
                 padding: false,
                 uploaded: 0,
                 at_final: row.done_bytes >= row.total_bytes && row.total_bytes > 0,
+                availability: None,
             }];
             let detail = TorrentDetail { row, files, trackers: Vec::new(), peers: Vec::new(), piece_count: 0, piece_length: 0, comment: None };
             let _ = reply.send(Ok(detail));
@@ -361,6 +363,7 @@ fn cold_parts(
                 padding: f.is_padding(),
                 uploaded: 0,
                 at_final,
+                availability: None,
             }
         })
         .collect();

@@ -8,7 +8,11 @@ import Observation
 @MainActor @Observable final class ChoiceStore {
     static let shared = ChoiceStore()
 
+    @ObservationIgnored var core: Core?
     @ObservationIgnored var choices: Choices?
+    /// Active read-only availability probe pollers, by torrent id (token prevents a cancelled task
+    /// from clearing a newer probe task).
+    @ObservationIgnored private var probeTasks: [String: (token: UUID, task: Task<Void, Never>)] = [:]
     /// Told when Start or Cancel resolved a torrent here, so a chooser window open for it can close.
     @ObservationIgnored var didResolve: (String) -> Void = { _ in }
     /// A quiet note (a notification, never an alert).
@@ -85,10 +89,46 @@ import Observation
         changed()
     }
 
+    /// Start a read-only peer availability probe for `id` and poll at the core's cadence until done.
+    func checkAvailability(_ id: String) {
+        guard let core else { return }
+        probeTasks.removeValue(forKey: id)?.task.cancel()
+        let token = UUID()
+        let task = Task { [weak self] in
+            defer {
+                if let self, self.probeTasks[id]?.token == token {
+                    self.probeTasks[id] = nil
+                }
+            }
+            guard let initial = try? await core.probeAvailability(id: id) else { return }
+            guard let self, !Task.isCancelled else { return }
+            choices?.loaded(id: id)?.setAvailability(probe: initial)
+            changed()
+            if initial.state != .checking { return }
+            var pollMs = initial.pollMs
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(Int(max(100, pollMs))))
+                guard !Task.isCancelled, choices?.loaded(id: id) != nil else { break }
+                guard let snap = try? await core.availabilityProbe(id: id) else { break }
+                guard !Task.isCancelled else { break }
+                choices?.loaded(id: id)?.setAvailability(probe: snap)
+                changed()
+                pollMs = snap.pollMs
+                if snap.state != .checking { break }
+            }
+        }
+        probeTasks[id] = (token, task)
+    }
+
+    private func stopProbe(_ id: String) {
+        probeTasks.removeValue(forKey: id)?.task.cancel()
+    }
+
     /// Start: the ticks go to the engine and the torrent starts (no countdown). Returns at once; what shows the chooser
     /// closes once the engine took it, or `failed` says why it could not start.
     func confirm(_ id: String, failed: @escaping @MainActor (Error) -> Void = { _ in }) {
         guard let choices else { return }
+        stopProbe(id)
         CoreCalls.inOrder({ await catching { try await choices.confirm(id: id) } }) { [weak self] r in
             guard let self else { return }
             changed()
@@ -101,6 +141,7 @@ import Observation
     /// file that could not be moved never stops the removal; its note is shown quietly.
     func cancel(_ id: String, keepFile: Bool = false) {
         guard let choices else { return }
+        stopProbe(id)
         CoreCalls.inOrder({ await choices.cancel(id: id, keepFile: keepFile) }) { [weak self] failed in
             guard let self else { return }
             changed()
@@ -118,12 +159,14 @@ import Observation
     /// Start or Cancel resolved `id` elsewhere (the notifier, through the core's `Starting`): what showed it closes,
     /// and a Cancel's note is shown quietly.
     func resolved(_ id: String, note failed: CancelNote? = nil) {
+        stopProbe(id)
         changed()
         didResolve(id)
         if let failed { note(failed) }
     }
 
     func drop(_ id: String) {
+        stopProbe(id)
         rowWindows[id] = nil
         choices?.forget(id: id)
         changed()

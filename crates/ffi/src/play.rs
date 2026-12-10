@@ -16,6 +16,8 @@ pub(crate) struct FileFacts<'a> {
     pub padding: bool,
     /// Payload bytes served from this file since the torrent went live.
     pub uploaded: u64,
+    /// Percentage (`0..=100`) of pieces held by at least one peer, if known.
+    pub availability_pct: Option<u8>,
 }
 
 /// The video check: the extension maps to a `video/*` content type.
@@ -48,6 +50,7 @@ pub(crate) fn list(files: &[FileFacts<'_>]) -> Vec<TorrentFile> {
                 priority: f.priority,
                 is_video: is_video(name),
                 is_mp4_family: is_mp4_family(name),
+                availability_pct: f.availability_pct,
             }
         })
         .collect()
@@ -110,7 +113,7 @@ mod tests {
     use super::*;
 
     fn facts(path: &str) -> FileFacts<'_> {
-        FileFacts { path, disk: path, length: 100, done: 0, priority: FilePriority::Normal, padding: false, uploaded: 0 }
+        FileFacts { path, disk: path, length: 100, done: 0, priority: FilePriority::Normal, padding: false, uploaded: 0, availability_pct: None }
     }
 
     #[test]

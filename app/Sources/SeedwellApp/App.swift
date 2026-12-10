@@ -242,6 +242,7 @@ import os
             sync.fileProvider = fp
         }
         let choices = Choices(core: core)
+        ChoiceStore.shared.core = core
         ChoiceStore.shared.choices = choices
         ChoiceStore.shared.didResolve = { [weak self] id in
             self?.commands.arrivals.userReselected(id)  // a running torrent's files chosen again

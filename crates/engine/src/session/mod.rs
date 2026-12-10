@@ -36,7 +36,6 @@ use seedwell_wire::Handshake;
 use self::cold::*;
 pub(crate) use self::sharing::TrackerErr;
 use crate::api::*;
-use crate::budget::ConnPermit;
 use crate::counters::Counters;
 use crate::organize::Prepared;
 use crate::persist::{Batch, DirectRecord, LifetimeCounters, Placement, ResumeRecord, StatDelta, Writer};
@@ -51,7 +50,7 @@ pub(crate) enum SessionMsg {
     Cmd(Cmd),
     /// Which torrent has `H("req2", info-hash) == target`? (the encrypted handshake names it that way)
     MseLookup { target: [u8; 20], reply: oneshot::Sender<Option<TorrentId>> },
-    Incoming { stream: crate::net::PeerIo, hs: Handshake, addr: SocketAddr, permit: ConnPermit },
+    Incoming { stream: crate::net::PeerIo, hs: Handshake, addr: SocketAddr },
     Torrent { id: TorrentId, epoch: u64, report: TorrentReport },
     Exited { id: TorrentId, epoch: u64, info: Option<torrent::ShutdownInfo> },
     TrackerPeers { id: TorrentId, peers: Vec<SocketAddr>, incomplete: Option<u64> },
@@ -87,7 +86,7 @@ pub(crate) enum SessionMsg {
     /// The TCP listener is open again after the proxy went off (or could not be).
     Relistened { serial: u64, result: Result<tokio::net::TcpListener, String> },
     /// The trackers of a torrent started or stopped failing.
-    TrackerHealth { id: TorrentId, health: crate::tracker_driver::Health },
+    TrackerHealth { id: TorrentId, health: crate::tracker_driver::Health, discovery: PeerDiscoveryState },
     /// A queued move was planned (off the actor).
     MovePlanned { job: moves::MoveJob, result: Result<Option<Box<crate::moveplan::MovePlan>>, String> },
     /// The exec task of a move asks the session to persist the new place and tell the actor.
@@ -170,8 +169,12 @@ pub(crate) enum Cmd {
     ProposeMoves(oneshot::Sender<MoveProposal>),
     /// Cancel queued and running moves (a copy in progress is cleaned up; the torrent stays put).
     CancelMoves(Vec<TorrentId>),
-    /// Remove a held torrent; nothing was written, nothing is left.
+    /// Cancel a held torrent; nothing was written, nothing is left.
     CancelChoice { id: TorrentId, reply: oneshot::Sender<Result<(), EngineError>> },
+    /// Start (or return the active) read-only per-file availability probe for `id`.
+    ProbeAvailability(TorrentId, oneshot::Sender<Result<AvailabilityProbe, EngineError>>),
+    /// Current snapshot of any read-only availability probe for `id`.
+    AvailabilityProbe(TorrentId, oneshot::Sender<Result<AvailabilityProbe, EngineError>>),
     /// Pause, resume, start or cancel the grace period of a pending torrent (SPEC 7A.7).
     PendingAct { id: TorrentId, act: pending::PendingAct, reply: oneshot::Sender<Result<bool, EngineError>> },
     SetRule(Vec<TorrentId>, Option<String>),
@@ -361,6 +364,8 @@ pub(crate) struct Session {
     pub planning: HashSet<TorrentId>,
     /// Trackers that are failing right now (only those; healthy torrents cost nothing).
     pub tracker_errs: HashMap<TorrentId, TrackerErr>,
+    /// What the torrent's trackers reported for peer discovery (empty list, rejection, pending).
+    pub tracker_discovery: HashMap<TorrentId, PeerDiscoveryState>,
     /// Seeders / leechers of each torrent's last tracker response.
     pub swarm: HashMap<TorrentId, (Option<u32>, Option<u32>)>,
     /// Torrents with an announce in flight, and since when (unix ms).
@@ -446,6 +451,8 @@ pub(crate) struct Session {
     pub(super) clearing_skipped: HashSet<TorrentId>,
     /// Callers waiting on `clear_skipped_files` for each torrent.
     pub(super) clear_skipped_waits: HashMap<TorrentId, Vec<oneshot::Sender<Result<u32, EngineError>>>>,
+    /// Active or completed read-only pre-add availability probes (`EngineHandle::probe_availability`).
+    pub(super) availability_probes: HashMap<TorrentId, crate::availability::ProbeHandle>,
 }
 
 impl Session {
@@ -477,6 +484,7 @@ impl Session {
             status_seen: HashMap::new(),
             edge_busy: HashMap::new(),
             tracker_errs: HashMap::new(),
+            tracker_discovery: HashMap::new(),
             swarm: HashMap::new(),
             announcing: HashMap::new(),
             remove_waits: HashMap::new(),
@@ -518,6 +526,7 @@ impl Session {
             vols: crate::space::Volumes::default(),
             clearing_skipped: HashSet::new(),
             clear_skipped_waits: HashMap::new(),
+            availability_probes: HashMap::new(),
         }
     }
 
@@ -640,7 +649,7 @@ impl Session {
                 let found = self.table.keys().find(|id| seedwell_wire::mse::hash(&[b"req2", &id[..]]) == target).copied();
                 let _ = reply.send(found);
             }
-            SessionMsg::Incoming { stream, hs, addr, permit } => self.on_incoming(stream, hs, addr, permit),
+            SessionMsg::Incoming { stream, hs, addr } => self.on_incoming(stream, hs, addr),
             SessionMsg::Torrent { id, epoch, report } => self.on_report(id, epoch, report),
             SessionMsg::Exited { id, epoch, info } => self.on_exited(id, epoch, info),
             SessionMsg::TrackerBusy { id, since_ms } => {
@@ -667,7 +676,7 @@ impl Session {
             SessionMsg::DhtMoved { serial, dht } => self.on_dht_moved(serial, dht),
             SessionMsg::PortMap { serial, status } => self.on_portmap(serial, status),
             SessionMsg::PortMapRestart { serial } => self.on_portmap_restart(serial),
-            SessionMsg::TrackerHealth { id, health } => self.on_tracker_health(id, health),
+            SessionMsg::TrackerHealth { id, health, discovery } => self.on_tracker_health(id, health, discovery),
             SessionMsg::Net { held } => self.on_net(held),
             SessionMsg::ProxyRestored => self.on_proxy_restored(),
             SessionMsg::Relistened { serial, result } => self.on_relistened(serial, result),

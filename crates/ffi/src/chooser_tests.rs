@@ -959,3 +959,70 @@ fn chooser_filter_supports_exclude_terms_and_sound_narrowing() {
     c.set_filter("-james".into());
     assert_eq!(file_titles(&c), ["Other Film.mkv"]);
 }
+
+/// Failure: pre-add chooser availability probe UI fails to show Check Availability / Available Only,
+/// fails to annotate files missing peers, or lets Select all tick unavailable files while filtered.
+#[test]
+fn chooser_availability_probe_annotates_and_filters_files() {
+    let mut i = info("t1");
+    i.awaiting = false;
+    i.files = vec![
+        path("Pack/MovieA.mkv", 100),
+        path("Pack/MovieB.mkv", 100),
+        path("Pack/MovieC.mkv", 100),
+    ];
+    i.groups[0].items[0].files = vec![0, 1];
+    i.groups[1].items[0].files = vec![2];
+    i.file_count = 3;
+    // Reopened chooser for an active torrent does not offer the pre-add probe button.
+    assert!(chooser(&i).view(false).availability_check.is_none());
+
+    i.awaiting = true;
+    let c = chooser(&i);
+
+    // Idle state: Check Availability button shown, no Available Only filter yet.
+    let p0 = c.view(false);
+    assert_eq!(p0.availability_check.as_ref().map(|b| b.title.as_str()), Some("Check Availability"));
+    assert!(p0.available_only.is_none());
+    assert!(p0.availability_note.is_none());
+
+    // Checking state: button disabled with progress note.
+    c.set_availability(AvailabilityProbeInfo {
+        state: AvailabilityProbeState::Checking,
+        peers_tried: 5,
+        peers_answered: 0,
+        files: Vec::new(),
+        note: None,
+        poll_ms: 350,
+    });
+    let p1 = c.view(false);
+    assert_eq!(p1.availability_check.as_ref().map(|b| (b.title.as_str(), b.enabled)), Some(("Checking…", false)));
+    assert_eq!(p1.availability_note.as_deref(), Some("Checking 5 peers…"));
+
+    // Done state with 1 available, 1 partial, 1 dead.
+    c.set_availability(AvailabilityProbeInfo {
+        state: AvailabilityProbeState::Done,
+        peers_tried: 5,
+        peers_answered: 2,
+        files: vec![100, 45, 0],
+        note: None,
+        poll_ms: 350,
+    });
+    let p2 = c.view(false);
+    assert_eq!(p2.availability_check.as_ref().map(|b| (b.title.as_str(), b.enabled)), Some(("Recheck", true)));
+    assert_eq!(p2.availability_note.as_deref(), Some("1 of 3 files available (2 peers)"));
+    assert_eq!(p2.available_only.as_ref().map(|b| b.title.as_str()), Some("Available Only"));
+    assert!(!row(&c, "MovieA.mkv").detail.contains("available"));
+    assert!(row(&c, "MovieB.mkv").detail.contains("45% available"));
+    assert!(row(&c, "MovieC.mkv").detail.contains("No peers"));
+
+    // Start with nothing selected, turn on Available Only, then Select all -> only MovieA gets ticked!
+    c.select_all(false);
+    c.toggle_available_only();
+    let p3 = c.view(false);
+    assert_eq!(p3.available_only.as_ref().map(|b| b.title.as_str()), Some("Show Unavailable"));
+    let titles: Vec<_> = all_rows(&c).into_iter().filter(|r| !r.foldable).map(|r| r.title).collect();
+    assert_eq!(titles, ["MovieA.mkv"]);
+    c.select_all(true);
+    assert_eq!(c.file_flags(), vec![true, false, false]);
+}

@@ -181,6 +181,7 @@ impl DirectEntry {
             stalled: false,
             hold_note: None,
             idle: None,
+            peer_discovery: PeerDiscoveryState::Pending,
         }
     }
 

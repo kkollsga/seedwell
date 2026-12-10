@@ -120,6 +120,10 @@ pub struct FileListHeader {
     /// `None` when every file is selected or none is.
     #[uniffi(default = None)]
     pub show_skipped: Option<FileListButton>,
+    /// "Available Only" / "Show Unavailable" when connected peers lack pieces for some incomplete
+    /// files (`FileLists::toggle_available_only`); `None` when all files are available or unknown.
+    #[uniffi(default = None)]
+    pub available_only: Option<FileListButton>,
     /// "Clear Disabled": shown when at least one skipped file has data on disk (`FileLists::ask_clear_skipped`).
     #[uniffi(default = None)]
     pub clear_skipped: Option<FileListButton>,
@@ -273,6 +277,8 @@ struct List {
     filter: String,
     /// User asked to see skipped files too on a subselected torrent (default `false`: selected files only).
     show_skipped: bool,
+    /// User asked to hide files without 100% piece availability on connected peers.
+    only_available: bool,
     /// Minimal inline confirmation for deleting disabled files on disk is slid out.
     confirm_clear_skipped: bool,
     /// Edits made here and not sent yet, by file index.
@@ -299,20 +305,20 @@ impl List {
         place == FileListPlace::Window && !self.show_skipped && self.is_subselected()
     }
 
-    fn filtering(&self) -> bool {
-        crate::files::SearchQuery::parse(&self.filter).is_active()
+    fn filtering(&self, place: FileListPlace) -> bool {
+        crate::files::SearchQuery::parse(&self.filter).is_active() || (place == FileListPlace::Window && self.only_available)
     }
 
-    fn is_folder_open(&self, node: usize) -> bool {
-        if self.filtering() {
+    fn is_folder_open(&self, place: FileListPlace, node: usize) -> bool {
+        if self.filtering(place) {
             !self.filter_closed.contains(&node)
         } else {
             self.open.contains(&node)
         }
     }
 
-    fn set_folder_open(&mut self, node: usize, open: bool) {
-        if self.filtering() {
+    fn set_folder_open(&mut self, place: FileListPlace, node: usize, open: bool) {
+        if self.filtering(place) {
             if open {
                 self.filter_closed.remove(&node);
             } else {
@@ -325,16 +331,17 @@ impl List {
         }
     }
 
-    fn toggle_folder_open(&mut self, node: usize) {
-        let next = !self.is_folder_open(node);
-        self.set_folder_open(node, next);
+    fn toggle_folder_open(&mut self, place: FileListPlace, node: usize) {
+        let next = !self.is_folder_open(place, node);
+        self.set_folder_open(place, node, next);
     }
 
     fn rows(&self, place: FileListPlace) -> Vec<FileRow> {
         let only = self.selected_only(place);
+        let only_avail = place == FileListPlace::Window && self.only_available;
         self.tree
             .as_ref()
-            .map(|t| t.rows_in_filtered(&self.open, &self.filter_closed, &self.filter, only))
+            .map(|t| t.rows_in_filtered(&self.open, &self.filter_closed, &self.filter, only, only_avail))
             .unwrap_or_default()
     }
 
@@ -399,8 +406,8 @@ impl Lists {
     fn visible_targets(&self, place: FileListPlace, torrent: &str, raw: &[usize]) -> Vec<usize> {
         let Some(l) = self.lists.get(torrent) else { return raw.to_vec() };
         let Some(t) = l.tree.as_ref() else { return raw.to_vec() };
-        if crate::files::SearchQuery::parse(&l.filter).is_active() {
-            t.matching_file_nodes(raw, &l.filter, l.selected_only(place))
+        if l.filtering(place) {
+            t.matching_file_nodes(raw, &l.filter, l.selected_only(place), place == FileListPlace::Window && l.only_available)
         } else {
             raw.to_vec()
         }
@@ -724,17 +731,33 @@ impl FileLists {
         }
     }
 
+    /// Toggles filtering to files whose pieces are 100% available on connected peers (or already complete).
+    pub fn toggle_available_only(&self, torrent: String) {
+        let mut s = self.lock();
+        let next = match s.list(&torrent) {
+            Some(l) => {
+                l.only_available = !l.only_available;
+                l.filter_closed.clear();
+                l.only_available
+            }
+            None => return,
+        };
+        if next {
+            self.prune_hidden_selection(&mut s, &torrent);
+        }
+    }
+
     pub fn toggle_folder(&self, torrent: String, node: u32) {
         let mut s = self.lock();
         if let Some(l) = s.list(&torrent) {
-            l.toggle_folder_open(node as usize);
+            l.toggle_folder_open(self.place, node as usize);
         }
     }
 
     pub fn set_folder(&self, torrent: String, node: u32, open: bool) {
         let mut s = self.lock();
         if let Some(l) = s.list(&torrent).filter(|l| l.tree.is_some()) {
-            l.set_folder_open(node as usize, open);
+            l.set_folder_open(self.place, node as usize, open);
         }
     }
 
@@ -806,7 +829,7 @@ impl FileLists {
         };
         match s.list(&torrent).filter(|l| l.tree.is_some()) {
             Some(l) => {
-                l.set_folder_open(node as usize, true);
+                l.set_folder_open(self.place, node as usize, true);
                 true
             }
             None => false,
@@ -824,8 +847,8 @@ impl FileLists {
         };
         let Some(l) = s.list(&torrent) else { return none };
         let Some(row) = l.rows(self.place).into_iter().find(|r| r.id == node) else { return none };
-        if row.is_folder && l.is_folder_open(node as usize) {
-            l.set_folder_open(node as usize, false);
+        if row.is_folder && l.is_folder_open(self.place, node as usize) {
+            l.set_folder_open(self.place, node as usize, false);
             return FileLeft { handled: true, select_torrent: None };
         }
         if row.parent > 0 {
@@ -879,13 +902,14 @@ impl FileLists {
 
     /// Select All (`on`) / Select None: what the filter shows, everything without one.
     pub fn select_all(&self, torrent: String, on: bool) -> bool {
+        let place = self.place;
         self.edit(&torrent, |s, t| {
             let l = &s.lists[&torrent];
             // With a filter, the files it shows: not the folders above them, which hold files it hides.
-            let nodes: Vec<usize> = if !crate::files::SearchQuery::parse(&l.filter).is_active() {
+            let nodes: Vec<usize> = if !l.filtering(place) {
                 t.top().to_vec()
             } else {
-                l.rows(self.place).iter().filter(|r| !r.is_folder).map(|r| r.id as usize).collect()
+                l.rows(place).iter().filter(|r| !r.is_folder).map(|r| r.id as usize).collect()
             };
             t.want_changes(&nodes, on)
         })
@@ -972,8 +996,26 @@ impl FileLists {
         let rows = l.rows(self.place);
         let totals = t.totals();
         let filter_text = !l.filter.is_empty();
-        let filtering = crate::files::SearchQuery::parse(&l.filter).is_active();
+        let text_filtering = crate::files::SearchQuery::parse(&l.filter).is_active();
+        let filtering = l.filtering(self.place);
         let subselected = totals.wanted_count > 0 && totals.wanted_count < totals.file_count;
+        let unavailable = t.unavailable_count();
+        let available_only = (unavailable > 0 || l.only_available).then(|| {
+            if l.only_available {
+                FileListButton {
+                    title: "Show Unavailable".into(),
+                    help: "Show files without all pieces on connected peers too".into(),
+                    enabled: true,
+                }
+            } else {
+                let noun = if unavailable == 1 { "file" } else { "files" };
+                FileListButton {
+                    title: "Available Only".into(),
+                    help: format!("Hide {unavailable} {noun} without all pieces on connected peers"),
+                    enabled: true,
+                }
+            }
+        });
         let (clearable_count, clearable_bytes) = t.clearable_skipped();
         let clear_skipped = (clearable_count > 0).then(|| {
             let noun = if clearable_count == 1 { "file" } else { "files" };
@@ -1018,6 +1060,7 @@ impl FileLists {
                     }
                 }
             }),
+            available_only,
             clear_skipped,
             clear_skipped_confirm,
             show_all: (overflows || show_all).then(|| file_list_show_all(show_all)),
@@ -1035,7 +1078,16 @@ impl FileLists {
             wanted_count: totals.wanted_count,
         });
         if rows.is_empty() {
-            v.empty = Some(if filtering { "No files match." } else { "No files." }.into());
+            v.empty = Some(
+                if text_filtering {
+                    "No files match."
+                } else if l.only_available {
+                    "No available files."
+                } else {
+                    "No files."
+                }
+                .into(),
+            );
         }
         if show_all && !rows.is_empty() {
             v.max_rows = None;

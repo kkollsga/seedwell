@@ -118,6 +118,12 @@ struct FilesHeader: View {
                     .fixedSize()
                     .help(showSkipped.help)
             }
+            if let availableOnly = header.availableOnly {
+                Button(availableOnly.title) { store.toggleAvailableOnly(id) }
+                    .disabled(!availableOnly.enabled)
+                    .fixedSize()
+                    .help(availableOnly.help)
+            }
             if let showAll = header.showAll { ShowAllButton(button: showAll).fixedSize() }
             Button(header.selectAll.title) { store.selectAll(id, true) }.disabled(!header.selectAll.enabled)
                 .fixedSize()
@@ -238,6 +244,11 @@ struct FileRowView: View {
                 .foregroundStyle(skipped ? .tertiary : .secondary)
                 .lineLimit(1).truncationMode(.middle)
                 .frame(maxWidth: .infinity, alignment: .leading)
+            if let avail = f.availability {
+                Text(avail)
+                    .font(Theme.micro).foregroundStyle(Color.orange)
+                    .lineLimit(1).fixedSize()
+            }
             Text(f.rate)
                 .font(Theme.micro).monospacedDigit().foregroundStyle(.tertiary)
                 .lineLimit(1)

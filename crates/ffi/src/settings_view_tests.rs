@@ -702,6 +702,12 @@ fn the_listening_port_is_automatic_manual_or_refused_with_a_hint() {
     assert_eq!(b.state.settings.network.listen_port, 55252, "the port in force stays");
     let c = settings_apply(b.state, set(SettingKey::ListenPort, typed("")));
     assert_eq!((c.state.settings.network.listen_port, c.state.view.port_invalid), (0, false), "empty is Automatic");
+    let r = settings_apply(c.state, SettingsChange::RandomizePort { avoid: 55252 });
+    let picked = r.state.settings.network.listen_port;
+    assert!((49_152..=65_534).contains(&picked) && picked != 55252, "picked {picked}");
+    assert!(!r.refused && !r.state.view.port_invalid && r.save_now && r.saves == [SettingsStore::Settings]);
+    let r2 = settings_apply(r.state, SettingsChange::RandomizePort { avoid: picked });
+    assert_ne!(r2.state.settings.network.listen_port, picked, "subsequent randomize picks a different port");
 }
 
 #[test]

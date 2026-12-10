@@ -594,6 +594,9 @@ impl Session {
         }
         self.set_file_priorities_on(id, prios, on_disk)?;
         self.apply_edge_policy(id);
+        // Suppress any pending `stopped` announce on a cancelled probe so it cannot race with the
+        // real torrent's `started` announce below.
+        self.cancel_availability_probe(&id, was_held);
         if was_held {
             self.sh.release_source(&id);
             self.forget_pending(id);
@@ -628,6 +631,7 @@ impl Session {
                 // Never delete files here: the library may already hold the very files that a
                 // placed torrent's destinations name.
                 let (tx, rx) = oneshot::channel();
+                self.cancel_availability_probe(&id, false);
                 self.sh.emit(EngineEvent::ChoiceResolved { id, confirmed: false });
                 self.remove_waiting(id, false, Some(super::RemoveWait::new(1, tx)));
                 tokio::spawn(async move {
@@ -635,6 +639,57 @@ impl Session {
                     let _ = reply.send(Ok(()));
                 });
             }
+        }
+    }
+
+    /// Cancel and discard any read-only availability probe for `id`.
+    pub(super) fn cancel_availability_probe(&mut self, id: &TorrentId, skip_stop: bool) {
+        if let Some(handle) = self.availability_probes.remove(id) {
+            handle.cancel(skip_stop);
+        }
+    }
+
+    /// Start (or return the active) read-only per-file availability probe for a held (`AwaitingChoice`) torrent.
+    pub(super) fn probe_availability(&mut self, id: TorrentId) -> Result<AvailabilityProbe, EngineError> {
+        let private = {
+            let e = self.table.get(&id).ok_or(EngineError::NotFound)?;
+            if !e.cold.has_metadata() {
+                return Err(EngineError::NoMetadata);
+            }
+            if !e.cold.awaiting() {
+                return Err(EngineError::Invalid("availability probe is only for held torrents".into()));
+            }
+            e.cold.private()
+        };
+        if let Some(handle) = self.availability_probes.get(&id) {
+            let snap = handle.snapshot();
+            if snap.state == AvailabilityProbeState::Checking {
+                return Ok(snap);
+            }
+        }
+        self.cancel_availability_probe(&id, false);
+        let hints = self.hint_peers.get(&id).cloned().unwrap_or_default();
+        // Never use the DHT for private torrents, while the proxy is on (DHT is UDP), or when DHT is off.
+        let dht = if !private && !self.sh.proxy.on() && self.sh.cfg().dht_enabled {
+            self.dht.clone()
+        } else {
+            None
+        };
+        let handle = crate::availability::spawn_probe(id, hints, dht, self.sh.clone());
+        let snap = handle.snapshot();
+        self.availability_probes.insert(id, handle);
+        Ok(snap)
+    }
+
+    /// Current status of any read-only availability probe for `id`.
+    pub(super) fn availability_probe(&self, id: TorrentId) -> Result<AvailabilityProbe, EngineError> {
+        if !self.table.contains_key(&id) {
+            return Err(EngineError::NotFound);
+        }
+        if let Some(handle) = self.availability_probes.get(&id) {
+            Ok(handle.snapshot())
+        } else {
+            Ok(AvailabilityProbe::default())
         }
     }
 }

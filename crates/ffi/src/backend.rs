@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use crate::types::{
-    AgentActivity, Category, ChoiceInfo, CoreError, DiagnosticsInfo, MoveProposalInfo, MoveResult, CoreListener, DailyStat, Priority, RowQuery, SeedingGoal,
+    AgentActivity, AvailabilityProbeInfo, AvailabilityProbeState, Category, ChoiceInfo, CoreError, DiagnosticsInfo, MoveProposalInfo, MoveResult, CoreListener, DailyStat, Priority, RowQuery, SeedingGoal,
     SharingCounts, Snapshot, StreamInfo, TorrentFile, TorrentInfo, TrackerStats, TransferRow,
 };
 
@@ -125,6 +125,18 @@ pub trait Backend: Send + Sync {
     }
     /// Cancels a held torrent: it is removed and leaves nothing on disk.
     fn cancel_choice(&self, id: &str) -> Result<(), CoreError>;
+    /// Starts (or returns the active) read-only per-file availability probe for `id`.
+    fn probe_availability(&self, _id: &str) -> Result<AvailabilityProbeInfo, CoreError> {
+        Ok(AvailabilityProbeInfo {
+            state: AvailabilityProbeState::Done,
+            note: Some("No peers found".into()),
+            ..AvailabilityProbeInfo::default()
+        })
+    }
+    /// Current state of any read-only availability probe for `id`.
+    fn availability_probe(&self, _id: &str) -> Result<AvailabilityProbeInfo, CoreError> {
+        Ok(AvailabilityProbeInfo::default())
+    }
     /// The `.torrent` file a held torrent came from (SPEC 7A.6), for Cancel to move to the Trash: read
     /// now, and only returned when it is a regular `.torrent` file with the torrent's info-hash.
     fn held_source(&self, _id: &str) -> Option<String> {

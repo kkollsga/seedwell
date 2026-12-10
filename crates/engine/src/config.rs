@@ -300,8 +300,11 @@ pub struct EngineConfig {
     pub client_version: String,
     /// TCP connect timeout for outgoing peers.
     pub connect_timeout: Duration,
-    /// Handshake must complete within this long.
+    /// Handshake must complete within this long (outgoing dials).
     pub handshake_timeout: Duration,
+    /// Incoming peer handshake must complete within this long (clamped to `handshake_timeout`
+    /// when a caller sets a shorter one).
+    pub incoming_handshake_timeout: Duration,
     /// Tests: a torrent's startup (reading its `.torrent`, checking its files) takes at least this long,
     /// like a disk that has to spin up.
     pub test_startup_delay: Duration,
@@ -440,6 +443,7 @@ impl Default for EngineConfig {
             client_version: env!("CARGO_PKG_VERSION").to_owned(),
             connect_timeout: Duration::from_secs(6),
             handshake_timeout: Duration::from_secs(10),
+            incoming_handshake_timeout: Duration::from_secs(6),
             test_startup_delay: Duration::ZERO,
             persist_debounce: Duration::from_secs(2),
             resume_interval: Duration::from_secs(30),

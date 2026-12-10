@@ -90,6 +90,9 @@ pub(crate) struct Shared {
     pub net: crate::netstate::NetFlags,
     /// Torrent traffic through a SOCKS5 proxy (SPEC §7H): where a connection may go now.
     pub proxy: Arc<crate::proxy::ProxyState>,
+    /// Short per-IP cooldown for non-loopback peers repeatedly failing incoming handshakes or
+    /// hitting unknown torrents, so hammering clients are shed before spawning handshake tasks.
+    pub incoming_guard: std::sync::Mutex<IncomingGuard>,
 }
 
 impl Shared {
@@ -138,6 +141,7 @@ impl Shared {
             held_sources: std::sync::Mutex::new(std::collections::HashMap::new()),
             net: crate::netstate::NetFlags::default(),
             proxy,
+            incoming_guard: std::sync::Mutex::new(IncomingGuard::default()),
         }
     }
 
@@ -206,5 +210,130 @@ impl Shared {
     pub(crate) fn emit(&self, e: EngineEvent) {
         // No subscribers is normal; the send error only says that.
         let _ = self.events.send(e);
+    }
+}
+
+/// Bounded per-IP cooldown for non-loopback peers that repeatedly fail incoming handshakes or ask
+/// for unknown torrents. Sheds hammering clients before spawning handshake tasks.
+#[derive(Default)]
+pub(crate) struct IncomingGuard {
+    entries: std::collections::HashMap<std::net::IpAddr, GuardEntry>,
+}
+
+struct GuardEntry {
+    window_start: std::time::Instant,
+    last_seen: std::time::Instant,
+    strikes: u32,
+    blocked_until: Option<std::time::Instant>,
+    escalations: u32,
+}
+
+impl IncomingGuard {
+    const MAX_ENTRIES: usize = 2048;
+    const WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
+    const ENTRY_TTL: std::time::Duration = std::time::Duration::from_secs(180);
+    const STRIKE_LIMIT: u32 = 4;
+    const BASE_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(30);
+    const MAX_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(120);
+
+    pub(crate) fn is_blocked(&mut self, ip: std::net::IpAddr, now: std::time::Instant) -> bool {
+        if ip.is_loopback() {
+            return false;
+        }
+        let Some(e) = self.entries.get(&ip) else { return false };
+        if let Some(until) = e.blocked_until
+            && now < until
+        {
+            return true;
+        }
+        if now.saturating_duration_since(e.last_seen) >= Self::ENTRY_TTL && e.blocked_until.is_none_or(|u| now >= u) {
+            self.entries.remove(&ip);
+        }
+        false
+    }
+
+    pub(crate) fn record_refusal(&mut self, ip: std::net::IpAddr, now: std::time::Instant) {
+        if ip.is_loopback() {
+            return;
+        }
+        if self.entries.len() >= Self::MAX_ENTRIES && !self.entries.contains_key(&ip) {
+            self.entries.retain(|_, e| {
+                e.blocked_until.is_some_and(|u| now < u)
+                    || now.saturating_duration_since(e.last_seen) < Self::ENTRY_TTL
+            });
+            if self.entries.len() >= Self::MAX_ENTRIES
+                && let Some(&oldest) = self.entries.iter().min_by_key(|(_, e)| e.last_seen).map(|(k, _)| k)
+            {
+                self.entries.remove(&oldest);
+            }
+        }
+        let e = self.entries.entry(ip).or_insert(GuardEntry {
+            window_start: now,
+            last_seen: now,
+            strikes: 0,
+            blocked_until: None,
+            escalations: 0,
+        });
+        e.last_seen = now;
+        if now.saturating_duration_since(e.window_start) >= Self::WINDOW {
+            e.window_start = now;
+            e.strikes = 0;
+        }
+        e.strikes = e.strikes.saturating_add(1);
+        if e.strikes >= Self::STRIKE_LIMIT {
+            let mult = 1u32 << e.escalations.min(2);
+            let dur = (Self::BASE_COOLDOWN * mult).min(Self::MAX_COOLDOWN);
+            e.blocked_until = Some(now + dur);
+            e.escalations = e.escalations.saturating_add(1);
+            e.strikes = 0;
+            e.window_start = now;
+        }
+    }
+}
+
+#[cfg(test)]
+mod incoming_guard_tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::time::{Duration, Instant};
+
+    /// Failure: a non-loopback peer hammering unknown info-hashes or timing out handshakes must
+    /// enter cooldown after repeated refusals and escalate 30s -> 60s -> 120s while loopback and
+    /// clean peers stay unaffected.
+    #[test]
+    fn repeated_refusals_cool_down_offending_ip_only() {
+        let mut g = IncomingGuard::default();
+        let bad = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7));
+        let good = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 8));
+        let lo = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let t0 = Instant::now();
+        for _ in 0..3 {
+            g.record_refusal(bad, t0);
+            assert!(!g.is_blocked(bad, t0));
+        }
+        // First cooldown: 30s.
+        g.record_refusal(bad, t0);
+        assert!(g.is_blocked(bad, t0 + Duration::from_secs(29)));
+        assert!(!g.is_blocked(good, t0 + Duration::from_secs(5)));
+        let t1 = t0 + Duration::from_secs(31);
+        assert!(!g.is_blocked(bad, t1));
+        // Second cooldown: 60s.
+        for _ in 0..4 {
+            g.record_refusal(bad, t1);
+        }
+        assert!(g.is_blocked(bad, t1 + Duration::from_secs(59)));
+        let t2 = t1 + Duration::from_secs(61);
+        assert!(!g.is_blocked(bad, t2));
+        // Third cooldown escalates to 120s (entry TTL > 60s preserves escalation count).
+        for _ in 0..4 {
+            g.record_refusal(bad, t2);
+        }
+        assert!(g.is_blocked(bad, t2 + Duration::from_secs(119)));
+        assert!(!g.is_blocked(bad, t2 + Duration::from_secs(121)));
+        // Loopback is never blocked (local tests and same-host peers).
+        for _ in 0..10 {
+            g.record_refusal(lo, t0);
+        }
+        assert!(!g.is_blocked(lo, t0));
     }
 }

@@ -639,6 +639,7 @@ mod tests {
             priority: FilePriority::Normal,
             is_video: true,
             is_mp4_family: name.ends_with(".mp4"),
+            availability_pct: None,
         }
     }
 

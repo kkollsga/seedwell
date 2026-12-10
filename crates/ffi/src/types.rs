@@ -764,6 +764,72 @@ pub struct TorrentFile {
     pub is_video: bool,
     /// MP4, M4V or MOV: QuickTime Player (AVFoundation) can play it.
     pub is_mp4_family: bool,
+    /// Percentage (`0..=100`) of this file's pieces held by at least one connected peer (or already
+    /// verified locally). `100` strictly means every piece is available; `None` when unknown.
+    #[uniffi(default = None)]
+    pub availability_pct: Option<u8>,
+}
+
+/// Progress state of a read-only pre-add availability probe (`Core::probe_availability`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, uniffi::Enum)]
+pub enum AvailabilityProbeState {
+    #[default]
+    Idle,
+    Checking,
+    Done,
+}
+
+/// Default polling interval (ms) while a read-only availability probe is `Checking`.
+pub(crate) const AVAILABILITY_POLL_MS: u32 = 350;
+
+/// Live snapshot of a read-only pre-add availability probe for one torrent.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct AvailabilityProbeInfo {
+    pub state: AvailabilityProbeState,
+    pub peers_tried: u32,
+    pub peers_answered: u32,
+    /// Per-file availability percentage (`0..=100`, indexed by torrent file index); empty until at
+    /// least one peer has answered. `100` strictly means every piece is available.
+    pub files: Vec<u8>,
+    /// Short note when the probe finished without any answering peer (e.g. `"No peers from tracker"`).
+    pub note: Option<String>,
+    /// How often (ms) the host polls `Core::availability_probe` while `state == Checking`.
+    #[uniffi(default = 350)]
+    pub poll_ms: u32,
+}
+
+impl Default for AvailabilityProbeInfo {
+    fn default() -> Self {
+        Self {
+            state: AvailabilityProbeState::Idle,
+            peers_tried: 0,
+            peers_answered: 0,
+            files: Vec::new(),
+            note: None,
+            poll_ms: AVAILABILITY_POLL_MS,
+        }
+    }
+}
+
+/// Convert an engine availability fraction (`0.0..=1.0`) to a whole percentage (`0..=100`) where
+/// `100` is reserved strictly for `>= 1.0` (every piece available).
+pub(crate) fn availability_pct(a: f32) -> u8 {
+    if a >= 1.0 {
+        100
+    } else if a <= 0.0 {
+        0
+    } else {
+        ((a * 100.0).floor() as u8).min(99)
+    }
+}
+
+/// User-facing availability label for an incomplete file (`None` when 100% available).
+pub(crate) fn availability_label(pct: u8) -> Option<String> {
+    match pct {
+        100 => None,
+        0 => Some("No peers".into()),
+        p => Some(format!("{p}% available")),
+    }
 }
 
 /// The configured listening port was taken by another app at start, and the engine uses another

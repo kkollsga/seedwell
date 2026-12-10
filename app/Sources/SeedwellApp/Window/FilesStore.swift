@@ -169,6 +169,11 @@ import Observation
         changed(id)
     }
 
+    func toggleAvailableOnly(_ id: String) {
+        lists.toggleAvailableOnly(torrent: id)
+        changed(id)
+    }
+
     func askClearSkipped(_ id: String) {
         lists.askClearSkipped(torrent: id)
         changed(id)

@@ -5,6 +5,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Instant;
 
 use tokio::sync::oneshot;
 use seedwell_metainfo::Metainfo;
@@ -14,7 +15,6 @@ use super::cold::*;
 use super::pending::PendingAct;
 use super::{After, Cmd, Live, RemoveWait, Session, SessionMsg};
 use crate::api::*;
-use crate::budget::ConnPermit;
 use crate::persist::{Placement, StatDelta};
 use crate::queue::{QueueItem, plan};
 use crate::tier::Tier;
@@ -162,6 +162,12 @@ impl Session {
                 let _ = reply.send(self.confirm_choice(id, prios, on_disk));
             }
             Cmd::CancelChoice { id, reply } => self.cancel_choice(id, reply),
+            Cmd::ProbeAvailability(id, reply) => {
+                let _ = reply.send(self.probe_availability(id));
+            }
+            Cmd::AvailabilityProbe(id, reply) => {
+                let _ = reply.send(self.availability_probe(id));
+            }
             Cmd::PendingAct { id, act, reply } => {
                 let _ = reply.send(self.pending_act(id, act));
             }
@@ -1071,6 +1077,7 @@ impl Session {
     }
 
     fn finish_remove(&mut self, id: TorrentId, delete_files: bool) {
+        self.cancel_availability_probe(&id, false);
         self.clearing_skipped.remove(&id);
         for tx in self.clear_skipped_waits.remove(&id).unwrap_or_default() {
             let _ = tx.send(Err(EngineError::NotFound));
@@ -1080,6 +1087,7 @@ impl Session {
         self.pending.remove(&id);
         self.sh.release_source(&id);
         self.swarm.remove(&id);
+        self.tracker_discovery.remove(&id);
         self.retries.remove(&id);
         self.stall.remove(&id);
         // A torrent that never started owns no files: its destinations may name files the user
@@ -1133,7 +1141,7 @@ impl Session {
 
     // ---- incoming connections -----------------------------------------------------------
 
-    pub(super) fn on_incoming(&mut self, stream: crate::net::PeerIo, hs: Handshake, addr: SocketAddr, permit: ConnPermit) {
+    pub(super) fn on_incoming(&mut self, stream: crate::net::PeerIo, hs: Handshake, addr: SocketAddr) {
         use crate::peer::Refusal;
         let diag = self.sh.diag.clone();
         let refuse = |why| diag.refuse(why);
@@ -1142,20 +1150,27 @@ impl Session {
             return refuse(Refusal::Torrent);
         }
         let id = hs.info_hash;
-        let Some(e) = self.table.get_mut(&id) else { return refuse(Refusal::Torrent) };
+        let Some(e) = self.table.get_mut(&id) else {
+            self.sh.incoming_guard.lock().unwrap_or_else(|e| e.into_inner()).record_refusal(addr.ip(), Instant::now());
+            return refuse(Refusal::Torrent);
+        };
         if e.cold.want != Want::Active || e.cold.has(F_QUEUED) || e.cold.awaiting() || self.mover.blocks(&id) || self.clearing_skipped.contains(&id) {
             return refuse(Refusal::Torrent);
         }
+        if e.live.as_ref().is_some_and(|l| l.stopping) {
+            return refuse(Refusal::Torrent);
+        }
+        // Only charge `max_connections` (with small transient headroom so an idle peer can be
+        // evicted below) once the handshake matched a live torrent.
+        let Some(permit) = self.sh.budget.try_incoming_connection(16) else {
+            return refuse(Refusal::Busy);
+        };
         // A peer asking for a finished torrent is activity (Sharing groups); the tick refines it.
         if e.cold.finished() {
             e.cold.last_activity = unix_secs() as u32;
         }
         let msg = TorrentMsg::Incoming(Box::new(crate::torrent::IncomingConn { stream, hs, addr, permit, answered: false }));
         match &e.live {
-            Some(l) if l.stopping => {
-                drop(msg);
-                return refuse(Refusal::Torrent);
-            }
             Some(l) => {
                 if l.tx.try_send(msg).is_err() {
                     return refuse(Refusal::Peer);

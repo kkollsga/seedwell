@@ -574,6 +574,7 @@ mod tests {
             priority: FilePriority::Normal,
             is_video: crate::play::is_video(name),
             is_mp4_family: is_mp4_family(name),
+            availability_pct: None,
         }
     }
 

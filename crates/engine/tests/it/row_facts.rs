@@ -357,3 +357,53 @@ fn the_inactive_condition_has_one_set_of_words() {
     assert_eq!(idle_size(250_000), "250 KB");
     assert_eq!(idle_size(2_000_000_000_000), "2 TB");
 }
+
+/// Failure: a download with 0 peers collapsed empty tracker replies, tracker outages, and tracker
+/// `failure reason` rejections into generic "Waiting for peers", and once stalled hid transient
+/// tracker outages and rejections behind `STALLED_TEXT`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn waiting_note_distinguishes_empty_peer_list_outage_and_rejection_even_when_stalled() {
+    let tr = MockTracker::start(30).await;
+    let empty_t = standard_named("empty-list", 50_000, Some(tr.url()), true, 16);
+    let n = node(|c| {
+        c.trackers_enabled = true;
+        c.stall_after = Duration::from_secs(60);
+    })
+    .await;
+    n.h.add_torrent_file(empty_t.bytes.clone(), AddOptions::default()).await.unwrap();
+    let row = wait_for("empty peer list reported", 20, || async {
+        n.row(&empty_t.id).await.filter(|r| r.waiting_note().is_some_and(|w| w.text == "No peers from tracker"))
+    })
+    .await;
+    assert_eq!(row.waiting_note().unwrap().text, "No peers from tracker");
+
+    // A tracker returning a non-permanent `failure reason` (like a slot limit) must surface its
+    // message on the row and keep it visible even after `stall_after` marks the torrent stalled.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rej_addr = listener.local_addr().unwrap();
+    let body = b"d14:failure reason37:access denied, torrents limit reachede";
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        while let Ok((mut s, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf).await;
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: text/plain\r\n\r\n", body.len());
+                let _ = s.write_all(head.as_bytes()).await;
+                let _ = s.write_all(body).await;
+            });
+        }
+    });
+    let rej_t = standard_named("slot-limit", 50_000, Some(format!("http://{rej_addr}/announce")), true, 17);
+    let n2 = node(|c| {
+        c.trackers_enabled = true;
+        c.stall_after = Duration::from_millis(500);
+    })
+    .await;
+    n2.h.add_torrent_file(rej_t.bytes.clone(), AddOptions::default()).await.unwrap();
+    let row = wait_for("rejection stays visible even after stall", 20, || async {
+        n2.row(&rej_t.id).await.filter(|r| r.stalled && r.waiting_note().is_some_and(|w| w.text.contains("torrents limit reached")))
+    })
+    .await;
+    assert_eq!(row.waiting_note().unwrap().text, "Rejected: “Access denied, torrents limit reached”");
+}

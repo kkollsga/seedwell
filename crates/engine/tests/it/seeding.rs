@@ -1157,3 +1157,81 @@ async fn global_connection_cap_evicts_idle_seeding_peer_for_incoming_leecher() {
     .await;
     drop(idle_peers);
 }
+
+/// Failure: silent incoming connections sitting in `accept_handshake` previously took a
+/// `ConnPermit` against `max_connections` before sending any bytes, letting a handshake storm
+/// starve real peers out of `max_connections`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn silent_incoming_handshakes_do_not_exhaust_max_connections() {
+    let seeder = node(|c| {
+        c.max_connections = 2;
+        c.max_connections_per_torrent = 2;
+        c.incoming_handshake_timeout = Duration::from_secs(10);
+    })
+    .await;
+    let t = standard_torrent(100_000, None, false, 94);
+    t.write_to(seeder.dir.path());
+    seeder.h.add_torrent_file(t.bytes.clone(), AddOptions::default()).await.unwrap();
+    wait_done(&seeder, &t.id, 30).await;
+
+    // Open 4 silent TCP sockets — double `max_connections` — and send nothing.
+    let mut silent = Vec::new();
+    for _ in 0..4 {
+        silent.push(TcpStream::connect(seeder.addr()).await.unwrap());
+    }
+    wait_for("silent handshakes pending", 10, || async {
+        (seeder.h.totals().await.ok()?.half_open >= 4).then_some(())
+    })
+    .await;
+    let totals = seeder.h.totals().await.unwrap();
+    assert_eq!(totals.connections, 0, "silent incoming handshakes must not count as established");
+
+    // A real leecher must still be admitted and finish downloading while the 4 silent handshakes sit open.
+    let leech = node(|_| {}).await;
+    leech.h.add_torrent_file(t.bytes.clone(), AddOptions { peers: vec![seeder.addr()], ..AddOptions::default() }).await.unwrap();
+    wait_done(&leech, &t.id, 30).await;
+    t.verify(leech.dir.path(), &[]);
+    drop(silent);
+}
+
+/// Failure: a finished partial torrent (such as one with skipped junk or selected files) kept
+/// `m.picker = Some(...)`, which made `tier_inputs.downloading` permanently true so it stayed in
+/// `Hot` tier forever instead of demoting `Hot -> Warm -> Cold` when idle.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn finished_partial_seed_demotes_from_hot_to_cold_when_idle() {
+    let t = make_torrent(&TorrentSpec {
+        name: "partial-tier",
+        piece_len: 32 * 1024,
+        files: &[("keep.bin", 120_000), ("skip.nfo", 80_000)],
+        private: false,
+        announce: None,
+        seed: 95,
+    });
+    let seeder = node(|_| {}).await;
+    t.write_to(seeder.dir.path());
+    seeder.h.add_torrent_file(t.bytes.clone(), AddOptions::default()).await.unwrap();
+    wait_done(&seeder, &t.id, 30).await;
+
+    let leech = node(|c| {
+        c.tiers.hot_to_warm = Duration::from_millis(400);
+        c.tiers.warm_to_cold = Duration::from_millis(400);
+    })
+    .await;
+    leech
+        .h
+        .add_torrent_file(
+            t.bytes.clone(),
+            AddOptions {
+                peers: vec![seeder.addr()],
+                file_priorities: vec![FilePriority::Normal, FilePriority::Skip],
+                ..AddOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+    wait_done(&leech, &t.id, 30).await;
+    wait_for("partial seed demotes to Cold", 15, || async {
+        (leech.row(&t.id).await?.tier == Tier::Cold).then_some(())
+    })
+    .await;
+}

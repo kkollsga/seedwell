@@ -56,6 +56,11 @@ pub struct FileRow {
     pub priority: Option<FilePriority>,
     /// "High", "Normal", "Low", "Skipped", "Mixed".
     pub priority_label: String,
+    /// Availability note when a file has fewer than 100% of its pieces on connected peers
+    /// (`"No peers"` or `"42% available"`), or `None` when 100% available, locally complete,
+    /// a folder, or unknown.
+    #[uniffi(default = None)]
+    pub availability: Option<String>,
 }
 
 /// The menu's rows: at most the cap, and how many were left out.
@@ -121,6 +126,14 @@ pub(crate) struct Node {
     uploaded: u64,
     down_rate: f64,
     up_rate: f64,
+    /// File's own availability percentage (`0..=100`), if known from connected peers.
+    availability_pct: Option<u8>,
+    /// Whether availability is known for this file or any file below this folder.
+    avail_known: bool,
+    /// Files at or below this node that are 100% available (or already complete, or unknown).
+    avail_count: u32,
+    /// Incomplete files at or below this node with known availability < 100%.
+    unavailable_count: u32,
 }
 
 impl Node {
@@ -665,6 +678,7 @@ impl Tree {
                 length: f.length,
                 done: f.done.min(f.length),
                 uploaded: f.uploaded,
+                availability_pct: f.availability_pct,
                 ..Default::default()
             });
             nodes[parent].children.push(id);
@@ -705,6 +719,9 @@ impl Tree {
                 n.uploaded = 0;
                 n.down_rate = 0.0;
                 n.up_rate = 0.0;
+                n.avail_known = false;
+                n.avail_count = 0;
+                n.unavailable_count = 0;
             } else {
                 let wanted = n.prio() != FilePriority::Skip;
                 n.file_count = 1;
@@ -712,13 +729,32 @@ impl Tree {
                 n.wanted_length = if wanted { n.length } else { 0 };
                 n.wanted_done = if wanted { n.done } else { 0 };
                 n.prio_mask = bit(n.prio());
+                n.avail_known = n.availability_pct.is_some();
+                let is_avail = n.done >= n.length || n.availability_pct.is_none_or(|p| p == 100);
+                n.avail_count = u32::from(is_avail);
+                n.unavailable_count = u32::from(n.avail_known && !is_avail);
             }
         }
         // The numbers only: a clone of the node would copy its three strings, which costs more than the sums in a tree
         // of 200 000 files.
         for i in (1..self.nodes.len()).rev() {
             let n = &self.nodes[i];
-            let (parent, length, done, file_count, wanted_count, wanted_length, wanted_done, prio_mask, uploaded, down_rate, up_rate) = (
+            let (
+                parent,
+                length,
+                done,
+                file_count,
+                wanted_count,
+                wanted_length,
+                wanted_done,
+                prio_mask,
+                uploaded,
+                down_rate,
+                up_rate,
+                avail_known,
+                avail_count,
+                unavailable_count,
+            ) = (
                 n.parent,
                 n.length,
                 n.done,
@@ -730,6 +766,9 @@ impl Tree {
                 n.uploaded,
                 n.down_rate,
                 n.up_rate,
+                n.avail_known,
+                n.avail_count,
+                n.unavailable_count,
             );
             let p = &mut self.nodes[parent];
             p.length += length;
@@ -742,6 +781,9 @@ impl Tree {
             p.uploaded += uploaded;
             p.down_rate += down_rate;
             p.up_rate += up_rate;
+            p.avail_known |= avail_known;
+            p.avail_count += avail_count;
+            p.unavailable_count += unavailable_count;
         }
     }
 
@@ -827,6 +869,9 @@ impl Tree {
             rate: rate_label(n.down_rate, n.up_rate),
             priority,
             priority_label: priority_label(priority),
+            availability: (!n.is_folder() && n.done < n.length)
+                .then(|| n.availability_pct.and_then(crate::types::availability_label))
+                .flatten(),
         }
     }
 
@@ -919,7 +964,17 @@ impl Tree {
     fn signature(&self) -> Vec<u64> {
         self.nodes
             .iter()
-            .flat_map(|n| [n.done, n.uploaded, u64::from(n.prio_mask), u64::from(n.wanted_count), n.down_rate as u64, n.up_rate as u64])
+            .flat_map(|n| {
+                [
+                    n.done,
+                    n.uploaded,
+                    u64::from(n.prio_mask),
+                    u64::from(n.wanted_count),
+                    n.down_rate as u64,
+                    n.up_rate as u64,
+                    n.availability_pct.map_or(255, u64::from),
+                ]
+            })
             .collect()
     }
 
@@ -940,6 +995,7 @@ impl Tree {
             }
             n.done = done;
             n.uploaded = f.uploaded;
+            n.availability_pct = f.availability_pct;
             if !keep_priorities {
                 n.priority = Some(f.priority);
             }
@@ -1032,7 +1088,12 @@ impl Tree {
 
     /// Visible rows: `selected_only` hides skipped files and folders that hold only skipped files.
     pub(crate) fn rows_in(&self, expanded: &HashSet<usize>, filter: &str, selected_only: bool) -> Vec<FileRow> {
-        self.rows_in_filtered(expanded, &HashSet::new(), filter, selected_only)
+        self.rows_in_filtered(expanded, &HashSet::new(), filter, selected_only, false)
+    }
+
+    /// How many incomplete files have known availability < 100% on connected peers.
+    pub(crate) fn unavailable_count(&self) -> u32 {
+        self.nodes[0].unavailable_count
     }
 
     /// Visible rows, respecting folders the user manually collapsed (`filter_closed`) while a filter is active.
@@ -1042,11 +1103,13 @@ impl Tree {
         filter_closed: &HashSet<usize>,
         filter: &str,
         selected_only: bool,
+        only_available: bool,
     ) -> Vec<FileRow> {
         let query = SearchQuery::parse(filter);
         let mut out = Vec::new();
         let keep = |id: usize| !selected_only || self.nodes[id].wanted_count > 0;
-        if !query.is_active() {
+        let avail_ok = |id: usize| !only_available || self.nodes[id].avail_count > 0;
+        if !query.is_active() && !only_available {
             let mut stack: Vec<(usize, u32)> = self.top().iter().rev().copied().filter(|&i| keep(i)).map(|i| (i, 0)).collect();
             while let Some((id, depth)) = stack.pop() {
                 let open = self.nodes[id].is_folder() && expanded.contains(&id);
@@ -1057,15 +1120,19 @@ impl Tree {
             }
             return out;
         }
-        // A filter shows the files whose path satisfies the query, with the folders above them open
-        // unless the user collapsed a folder while filtering (`filter_closed`).
+        // A filter (text query and/or Available Only) shows matching files with the folders above
+        // them open unless the user collapsed a folder while filtering (`filter_closed`).
         // Folder check and priority reflect ONLY the visible matching files below that folder.
         let mut hit = vec![false; self.nodes.len()];
         let mut vis_total = vec![0u32; self.nodes.len()];
         let mut vis_wanted = vec![0u32; self.nodes.len()];
         let mut vis_prio_mask = vec![0u8; self.nodes.len()];
         for (i, n) in self.nodes.iter().enumerate() {
-            if !n.is_folder() && keep(i) && query.matches_file(&search_fold(&n.path), n.length, self.node_percent(i)) {
+            if !n.is_folder()
+                && keep(i)
+                && avail_ok(i)
+                && (!query.is_active() || query.matches_file(&search_fold(&n.path), n.length, self.node_percent(i)))
+            {
                 let wanted = n.prio() != FilePriority::Skip;
                 let mask = match n.prio() {
                     FilePriority::Low => 1,
@@ -1114,15 +1181,17 @@ impl Tree {
         out
     }
 
-    /// File nodes at or below `roots` that match the active `filter` (and `selected_only` when set).
-    /// Used when a filter is active so clicking/toggling a parent folder only affects its visible files.
-    pub(crate) fn matching_file_nodes(&self, roots: &[usize], filter: &str, selected_only: bool) -> Vec<usize> {
+    /// File nodes at or below `roots` that match the active `filter` (`selected_only` and
+    /// `only_available` when set). Used when a filter is active so clicking/toggling a parent
+    /// folder only affects its visible files.
+    pub(crate) fn matching_file_nodes(&self, roots: &[usize], filter: &str, selected_only: bool, only_available: bool) -> Vec<usize> {
         let query = SearchQuery::parse(filter);
         self.file_nodes(roots)
             .into_iter()
             .filter(|&id| {
                 let n = &self.nodes[id];
                 (!selected_only || n.prio() != FilePriority::Skip)
+                    && (!only_available || n.avail_count > 0)
                     && (!query.is_active() || query.matches_file(&search_fold(&n.path), n.length, self.node_percent(id)))
             })
             .collect()
@@ -1268,6 +1337,7 @@ impl Tree {
             priority: n.prio(),
             is_video: n.is_video,
             is_mp4_family: n.is_mp4,
+            availability_pct: n.availability_pct,
         })
     }
 }
@@ -1410,6 +1480,7 @@ mod tests {
             wanted: p != Skip,
             priority: p,
             is_mp4_family: false,
+            availability_pct: None,
         }
     }
 

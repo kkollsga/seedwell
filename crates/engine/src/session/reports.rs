@@ -324,6 +324,9 @@ impl Session {
         }
         // Copies in progress stop and clean up; the torrents seed from where they were next time.
         self.mover.cancel_all();
+        for (_, handle) in self.availability_probes.drain() {
+            handle.cancel(false);
+        }
         // The gateway exchange (deleting the port mappings, its own 3 s) and the DHT's last save do
         // not depend on the torrents or on the trackers: they start now and are joined at the end.
         let pm_task = self.portmap.take().map(|pm| tokio::spawn(async move { pm.shutdown().await }));

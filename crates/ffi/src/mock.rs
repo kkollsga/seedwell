@@ -1470,7 +1470,7 @@ impl Backend for MockBackend {
                     let cleared = s.cleared_files.contains(&(id.to_owned(), i as u32));
                     let done = if cleared || priority == FilePriority::Skip { 0 } else { left.min(*length) };
                     left -= done;
-                    crate::play::FileFacts { path: p, disk: p, length: *length, done, priority, padding: false, uploaded: 0 }
+                    crate::play::FileFacts { path: p, disk: p, length: *length, done, priority, padding: false, uploaded: 0, availability_pct: None }
                 })
                 .collect();
             return Ok(crate::play::list(&facts));
@@ -1492,7 +1492,7 @@ impl Backend for MockBackend {
                 let cleared = s.cleared_files.contains(&(id.to_owned(), i as u32));
                 let done = if cleared { 0 } else { (it.done.saturating_sub(per * i as u64)).min(per) };
                 let priority = s.file_prios.get(&(id.to_owned(), i as u32)).copied().unwrap_or(FilePriority::Normal);
-                crate::play::FileFacts { path: p, disk: p, length: per, done, priority, padding: false, uploaded: 0 }
+                crate::play::FileFacts { path: p, disk: p, length: per, done, priority, padding: false, uploaded: 0, availability_pct: None }
             })
             .collect();
         Ok(crate::play::list(&facts))

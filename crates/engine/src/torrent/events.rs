@@ -1081,7 +1081,7 @@ impl Torrent {
         if upload_only && self.no_leechers {
             return;
         }
-        let seeding = self.complete();
+        let seeding = self.upload_only_now();
         let mut allowance = 8;
         if seeding {
             if fresh > 0 {

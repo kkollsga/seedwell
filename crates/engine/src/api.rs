@@ -744,6 +744,28 @@ pub struct TorrentRow {
     pub hold_note: Option<String>,
     /// The inactive stop condition (SPEC §7.5) of a finished torrent, with the live figure.
     pub idle: Option<IdleStatus>,
+    /// What the torrent's trackers have reported for peer discovery (explains why a downloading
+    /// torrent has 0 connected peers: contacting tracker, empty peer list, or tracker rejection).
+    pub peer_discovery: PeerDiscoveryState,
+}
+
+/// What the torrent's trackers have reported for peer discovery so far.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum PeerDiscoveryState {
+    /// No tracker has answered yet (or the torrent has no trackers).
+    #[default]
+    Pending,
+    /// At least one tracker answered OK.
+    Answered {
+        /// Every answering tracker returned 0 peers.
+        empty: bool,
+    },
+    /// No tracker answered OK, and at least one rejected the announce with a message (such as a
+    /// non-permanent `failure reason`) or failed while others have not succeeded.
+    Rejected {
+        /// Short human-readable rejection or failure text.
+        reason: String,
+    },
 }
 
 /// Where one torrent's (or direct download's) files are, or are about to be ([`crate::EngineHandle::torrent_places`]):
@@ -787,7 +809,7 @@ impl IdleStatus {
 /// The words of [`TorrentRow::stalled`].
 pub const STALLED_TEXT: &str = "Stalled — not counted in the queue";
 
-/// The rule behind [`TorrentRow::waiting_note`].
+/// The rule behind [`TorrentRow::waiting_note`] for the simple case without peer-discovery detail.
 pub fn waiting_note_of(state: TorrentState, peers: u32, down_rate: u64, tracker_error: Option<&str>, halted: bool) -> Option<RowNote> {
     if !matches!(state, TorrentState::Downloading | TorrentState::FetchingMetadata) || peers > 0 || down_rate > 0 {
         return None;
@@ -796,6 +818,68 @@ pub fn waiting_note_of(state: TorrentState, peers: u32, down_rate: u64, tracker_
         Some(t) => RowNote { text: t.to_owned(), error: halted },
         None => RowNote { text: "Waiting for peers".into(), error: false },
     })
+}
+
+/// Full waiting-note decision combining tracker health, peer discovery outcome, known peer pool,
+/// and stalled state.
+#[allow(clippy::too_many_arguments)]
+pub fn waiting_note_detailed(
+    state: TorrentState,
+    peers: u32,
+    down_rate: u64,
+    known_peers: u32,
+    private: bool,
+    has_tracker: bool,
+    stalled: bool,
+    tracker_error: Option<&str>,
+    halted: bool,
+    discovery: &PeerDiscoveryState,
+) -> Option<RowNote> {
+    if !matches!(state, TorrentState::Downloading | TorrentState::FetchingMetadata) || down_rate > 0 {
+        return None;
+    }
+    if peers == 0 {
+        // Any tracker failure or rejection explains more than "Stalled" and must never be hidden.
+        if let Some(t) = tracker_error {
+            return Some(RowNote { text: t.to_owned(), error: halted });
+        }
+        if let PeerDiscoveryState::Rejected { reason } = discovery {
+            return Some(RowNote { text: reason.clone(), error: false });
+        }
+    }
+    if stalled && state == TorrentState::Downloading {
+        return Some(RowNote { text: STALLED_TEXT.into(), error: false });
+    }
+    if peers > 0 {
+        return None;
+    }
+    if known_peers > 0 {
+        let text = if known_peers == 1 {
+            "Connecting to 1 peer…".into()
+        } else {
+            format!("Connecting to {known_peers} peers…")
+        };
+        return Some(RowNote { text, error: false });
+    }
+    let text = match discovery {
+        PeerDiscoveryState::Answered { empty: true } => {
+            if private {
+                "No peers from tracker".into()
+            } else {
+                "No peers from tracker · searching DHT".into()
+            }
+        }
+        PeerDiscoveryState::Answered { empty: false } => "Waiting for peers".into(),
+        PeerDiscoveryState::Pending => {
+            if !has_tracker {
+                if private { "No trackers".into() } else { "Searching DHT…".into() }
+            } else {
+                "Contacting tracker…".into()
+            }
+        }
+        PeerDiscoveryState::Rejected { reason } => reason.clone(),
+    };
+    Some(RowNote { text, error: false })
 }
 
 #[cfg(test)]
@@ -813,6 +897,62 @@ mod waiting_tests {
         assert_eq!(w(dl, 0, 1, None), None);
         assert_eq!(w(TorrentState::Seeding, 0, 0, Some("Tracker unreachable")), None, "only downloads");
         assert_eq!(w(TorrentState::Paused, 0, 0, None), None);
+    }
+
+    /// Failure: "Waiting for peers" hid whether the tracker had not answered yet, answered with an
+    /// empty peer list, rejected the announce (non-permanent failure reason), or gave peers that
+    /// have not connected yet; and "Stalled" hid transient tracker outages and rejections.
+    #[test]
+    fn detailed_waiting_note_distinguishes_tracker_and_peer_states() {
+        let dl = TorrentState::Downloading;
+        // Contacting tracker vs trackerless DHT
+        assert_eq!(
+            waiting_note_detailed(dl, 0, 0, 0, true, true, false, None, false, &PeerDiscoveryState::Pending),
+            Some(RowNote { text: "Contacting tracker…".into(), error: false })
+        );
+        assert_eq!(
+            waiting_note_detailed(dl, 0, 0, 0, false, false, false, None, false, &PeerDiscoveryState::Pending),
+            Some(RowNote { text: "Searching DHT…".into(), error: false })
+        );
+        // Empty peer list from tracker
+        assert_eq!(
+            waiting_note_detailed(dl, 0, 0, 0, true, true, false, None, false, &PeerDiscoveryState::Answered { empty: true }),
+            Some(RowNote { text: "No peers from tracker".into(), error: false })
+        );
+        assert_eq!(
+            waiting_note_detailed(dl, 0, 0, 0, false, true, false, None, false, &PeerDiscoveryState::Answered { empty: true }),
+            Some(RowNote { text: "No peers from tracker · searching DHT".into(), error: false })
+        );
+        // Known peers waiting to connect
+        assert_eq!(
+            waiting_note_detailed(dl, 0, 0, 7, true, true, false, None, false, &PeerDiscoveryState::Answered { empty: false }),
+            Some(RowNote { text: "Connecting to 7 peers…".into(), error: false })
+        );
+        // Tracker rejection / outage beats "Stalled"
+        assert_eq!(
+            waiting_note_detailed(
+                dl,
+                0,
+                0,
+                0,
+                true,
+                true,
+                true,
+                None,
+                false,
+                &PeerDiscoveryState::Rejected { reason: "Rejected: “Access denied, torrents limit reached”".into() }
+            ),
+            Some(RowNote { text: "Rejected: “Access denied, torrents limit reached”".into(), error: false })
+        );
+        assert_eq!(
+            waiting_note_detailed(dl, 0, 0, 0, true, true, true, Some("Bad gateway"), false, &PeerDiscoveryState::Pending),
+            Some(RowNote { text: "Bad gateway".into(), error: false })
+        );
+        // Stalled with no tracker problem still reports STALLED_TEXT
+        assert_eq!(
+            waiting_note_detailed(dl, 0, 0, 0, false, false, true, None, false, &PeerDiscoveryState::Pending),
+            Some(RowNote { text: STALLED_TEXT.into(), error: false })
+        );
     }
 }
 
@@ -837,12 +977,18 @@ impl TorrentRow {
         if let Some(t) = &self.hold_note {
             return Some(RowNote { text: t.clone(), error: false });
         }
-        let base = waiting_note_of(self.state, self.peers, self.down_rate, self.tracker_error.as_deref(), self.tracker_halted);
-        // A stalled download says so, unless a tracker problem explains more.
-        if self.stalled && self.state == TorrentState::Downloading && !base.as_ref().is_some_and(|n| n.error) {
-            return Some(RowNote { text: STALLED_TEXT.into(), error: false });
-        }
-        base
+        waiting_note_detailed(
+            self.state,
+            self.peers,
+            self.down_rate,
+            self.known_peers,
+            self.private,
+            !self.tracker_host.is_empty(),
+            self.stalled,
+            self.tracker_error.as_deref(),
+            self.tracker_halted,
+            &self.peer_discovery,
+        )
     }
 
     /// The seeding goal as Get Info and `info` show it: the goal in words, and "Rule default (...)" when it
@@ -1075,6 +1221,39 @@ pub struct FileInfo {
     /// file has already finished and moved out of `incomplete/`). False while it still lives in
     /// `incomplete/` or is still being moved.
     pub at_final: bool,
+    /// Fraction (`0.0..=1.0`) of this file's pieces held by at least one connected peer (or already
+    /// verified locally). `None` when no connected peer has reported its pieces (e.g. resting/cold
+    /// torrent or no peers yet). `1.0` means every piece of the file is available.
+    pub availability: Option<f32>,
+}
+
+/// Progress state of a read-only pre-add availability probe ([`crate::EngineHandle::probe_availability`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AvailabilityProbeState {
+    /// No probe has been requested for this torrent.
+    #[default]
+    Idle,
+    /// Contacting trackers/peers and collecting bitfields (read-only: never downloads or writes).
+    Checking,
+    /// The probe finished (either all candidate peers answered or its deadline elapsed).
+    Done,
+}
+
+/// Live snapshot of a read-only pre-add availability probe for one torrent.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AvailabilityProbe {
+    /// Current probe phase.
+    pub state: AvailabilityProbeState,
+    /// Number of distinct peers discovered to query.
+    pub peers_tried: u32,
+    /// Number of peers that completed a handshake and reported their pieces (`Bitfield`/`HaveAll`/`HaveNone`/`Have`).
+    pub peers_answered: u32,
+    /// Per-file availability (`0.0..=1.0`, one entry per file in the torrent) once at least one
+    /// peer has answered; empty until then. `1.0` strictly means every piece of that file is
+    /// held by at least one responding peer.
+    pub files: Vec<f32>,
+    /// Short note when the probe finished without any answering peer (e.g. `"No peers from tracker"`).
+    pub note: Option<String>,
 }
 
 /// An announce URL that may hold a passkey: `Debug` hides it, only [`SecretUrl::reveal`] returns it.

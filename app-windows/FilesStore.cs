@@ -199,6 +199,12 @@ sealed class FilesStore
         Redraw(id);
     }
 
+    internal void ToggleAvailableOnly(string id)
+    {
+        Lists.ToggleAvailableOnly(id);
+        Redraw(id);
+    }
+
     internal void AskClearSkipped(string id)
     {
         Lists.AskClearSkipped(id);

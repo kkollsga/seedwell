@@ -112,7 +112,7 @@ static class Choosing
     }
 
     /// <summary>A tri-state box drawn from the core's check; a click asks the core (the box itself never decides).</summary>
-    static CheckBox Box(FileCheck check, string help, string value, string name, Action click)
+    internal static CheckBox Box(FileCheck check, string help, string value, string name, Action click)
     {
         var box = new CheckBox
         {
@@ -148,7 +148,6 @@ static class Choosing
         top.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         top.ColumnDefinitions.Add(new ColumnDefinition());
         top.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        top.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         var all = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
         all.Children.Add(Box(page.All.Check, page.All.CheckHelp, page.All.CheckValue, page.All.Title, () => store.Edit(id, c => c.ToggleAll())));
         var allTitle = new TextBlock { Text = page.All.Title, FontSize = Theme.Secondary, VerticalAlignment = VerticalAlignment.Center };
@@ -156,13 +155,45 @@ static class Choosing
         all.Children.Add(allTitle);
         ToolTipService.SetToolTip(all, page.All.Help);
         top.Children.Add(all);
-        if (showAll is FileListButton sa && toggleShowAll is not null)
+        if (showAll is not null && page.AvailabilityNote is string availNote)
         {
-            var link = new HyperlinkButton { Content = sa.Title, FontSize = Theme.Secondary, Padding = new Thickness(4, 2, 4, 2) };
-            ToolTipService.SetToolTip(link, sa.Help);
-            link.Click += (_, _) => toggleShowAll();
-            Grid.SetColumn(link, 2);
-            top.Children.Add(link);
+            var note = new TextBlock
+            {
+                Text = availNote,
+                FontSize = Theme.Caption,
+                Foreground = Res("TextFillColorSecondaryBrush"),
+                HorizontalAlignment = HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Center,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                MaxLines = 1,
+            };
+            Grid.SetColumn(note, 1);
+            top.Children.Add(note);
+        }
+        var right = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
+        if (showAll is FileListButton sa)
+        {
+            if (page.AvailableOnly is FileListButton availOnly)
+            {
+                var link = new HyperlinkButton { Content = availOnly.Title, IsEnabled = availOnly.Enabled, FontSize = Theme.Secondary, Padding = new Thickness(4, 2, 4, 2), VerticalAlignment = VerticalAlignment.Center };
+                ToolTipService.SetToolTip(link, availOnly.Help);
+                link.Click += (_, _) => store.Edit(id, c => c.ToggleAvailableOnly());
+                right.Children.Add(link);
+            }
+            if (page.AvailabilityCheck is FileListButton availCheck)
+            {
+                var link = new HyperlinkButton { Content = availCheck.Title, IsEnabled = availCheck.Enabled, FontSize = Theme.Secondary, Padding = new Thickness(4, 2, 4, 2), VerticalAlignment = VerticalAlignment.Center };
+                ToolTipService.SetToolTip(link, availCheck.Help);
+                link.Click += (_, _) => _ = store.CheckAvailability(id);
+                right.Children.Add(link);
+            }
+            if (toggleShowAll is not null)
+            {
+                var link = new HyperlinkButton { Content = sa.Title, FontSize = Theme.Secondary, Padding = new Thickness(4, 2, 4, 2), VerticalAlignment = VerticalAlignment.Center };
+                ToolTipService.SetToolTip(link, sa.Help);
+                link.Click += (_, _) => toggleShowAll();
+                right.Children.Add(link);
+            }
         }
         var selected = new TextBlock
         {
@@ -171,8 +202,9 @@ static class Choosing
             VerticalAlignment = VerticalAlignment.Center,
             Foreground = page.NotEnoughSpace ? Res("SystemFillColorCautionBrush") : Res("TextFillColorSecondaryBrush"),
         };
-        Grid.SetColumn(selected, 3);
-        top.Children.Add(selected);
+        right.Children.Add(selected);
+        Grid.SetColumn(right, 2);
+        top.Children.Add(right);
         s.Children.Add(top);
         s.Children.Add(new Border { Child = ChooserList.Rows(surface, id, page, store, maxHeight, dividers: false), CornerRadius = new CornerRadius(Theme.CodeRadius), Background = Theme.Faint(0.05) });
         if (page.NotEnoughSpace)

@@ -470,6 +470,7 @@ fn play_is_a_button_and_pop_ups_with_their_help() {
         is_video: true,
         is_mp4_family: false,
         disk_path: String::new(),
+        availability_pct: None,
     };
     let player = PlayerOption { id: "vlc".into(), name: "VLC".into(), runs: true, mp4_only: false };
     let one = play_commands(r.clone(), PlayOffer { videos: vec![video(0, "a.mkv")], players: vec![player.clone()] });

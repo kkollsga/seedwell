@@ -142,7 +142,28 @@ struct ChooserView: View {
             .buttonStyle(.plain)
             .help(page.all.help)
             .padding(.leading, 12 + 28 + 8 - 2)
-            Spacer()
+            Spacer(minLength: 8)
+            if let note = page.availabilityNote {
+                Text(note)
+                    .font(Theme.caption).foregroundStyle(.secondary)
+                    .lineLimit(1).truncationMode(.tail)
+            }
+            if let availOnly = page.availableOnly {
+                Button(availOnly.title) { edit { $0.toggleAvailableOnly() } }
+                    .buttonStyle(.plain)
+                    .font(Theme.caption).foregroundStyle(Color.accentColor)
+                    .disabled(!availOnly.enabled)
+                    .fixedSize()
+                    .help(availOnly.help)
+            }
+            if let check = page.availabilityCheck {
+                Button(check.title) { ChoiceStore.shared.checkAvailability(page.torrentId) }
+                    .buttonStyle(.plain)
+                    .font(Theme.caption).foregroundStyle(check.enabled ? Color.accentColor : Color.secondary)
+                    .disabled(!check.enabled)
+                    .fixedSize()
+                    .help(check.help)
+            }
         }
     }
 

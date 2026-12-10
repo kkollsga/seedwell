@@ -28,13 +28,13 @@ use seedwell_control::display;
 use seedwell_platform::computer;
 
 use crate::calls::{Polled, UI_WAIT};
-use crate::file_list::{FileFilterField, FILTER_FROM, MENU_OPEN_LIMIT};
+use crate::file_list::{FileFilterField, FileListButton, FILTER_FROM, MENU_OPEN_LIMIT};
 use crate::files::{search_fold, FileCheck, SearchQuery, Tree};
 use crate::held::{cancel_help, choice_default_files, written_bytes, CancelNote};
 use crate::row_text::category_label;
 use crate::types::{
-    Category, ChoiceFileInfo, ChoiceGroupInfo, ChoiceGroupKind, ChoiceInfo, ChoiceItemInfo, CoreError, FilePriority, FilePriorityChange,
-    TorrentFile,
+    AvailabilityProbeInfo, AvailabilityProbeState, Category, ChoiceFileInfo, ChoiceGroupInfo, ChoiceGroupKind, ChoiceInfo, ChoiceItemInfo,
+    CoreError, FilePriority, FilePriorityChange, TorrentFile,
 };
 use crate::Core;
 
@@ -269,6 +269,18 @@ pub struct ChooserPage {
     /// The filter field at the top of the list (the window's file list's: "Filter files"), for a list of more than 20
     /// files or while a filter is on; `None`: no field.
     pub filter: Option<FileFilterField>,
+    /// "Check Availability" / "Checking…" / "Recheck" button: triggers a read-only peer bitfield
+    /// probe (`Core::probe_availability`) without downloading anything.
+    #[uniffi(default = None)]
+    pub availability_check: Option<FileListButton>,
+    /// Short summary of the latest availability probe (e.g. "3 of 10 files available (4 peers)",
+    /// "No peers from tracker").
+    #[uniffi(default = None)]
+    pub availability_note: Option<String>,
+    /// "Available Only" / "Show Unavailable" filter button (`Chooser::toggle_available_only`),
+    /// shown once an availability probe finds some files without 100% peer coverage.
+    #[uniffi(default = None)]
+    pub available_only: Option<FileListButton>,
     /// A window of the rows (`view`: the first 500).
     pub rows: Vec<ChooserRow>,
     /// Where `rows` starts in the list, and how many rows the list has now (the folds and the filter applied).
@@ -375,6 +387,8 @@ struct Filter {
     text: String,
     /// Parsed include/exclude terms ([`SearchQuery`]); inactive: no filter.
     query: SearchQuery,
+    /// Hide files whose pieces are not 100% available according to the latest availability probe.
+    only_available: bool,
     /// The matching files, as positions in `State::file_nodes`.
     matched: Vec<usize>,
     /// Per node: the matching files at or below it, and how many of them are ticked.
@@ -390,7 +404,7 @@ struct Filter {
 
 impl Filter {
     fn active(&self) -> bool {
-        self.query.is_active()
+        self.query.is_active() || self.only_available
     }
 }
 
@@ -444,6 +458,8 @@ struct State {
     visible: Vec<(usize, u32)>,
     /// Ticked files per item (the totals' words), counted again after every change of the ticks.
     item_on: Vec<u32>,
+    /// Latest read-only peer availability probe result for this torrent.
+    probe: AvailabilityProbeInfo,
     revision: u64,
 }
 
@@ -508,6 +524,7 @@ fn tree_files(info: &ChoiceInfo, flat: &[bool]) -> Vec<TorrentFile> {
         priority: FilePriority::Skip,
         is_video: false,
         is_mp4_family: false,
+        availability_pct: None,
     };
     if !info.files.is_empty() {
         return info
@@ -735,6 +752,7 @@ impl State {
             filter: Filter::default(),
             folded: Vec::new(),
             visible: Vec::new(),
+            probe: AvailabilityProbeInfo::default(),
             revision: next_revision(),
         };
         // (Counted once from the tree as it came; each change of the ticks moves the counts from there.)
@@ -890,6 +908,19 @@ impl State {
         p.strip_prefix(self.tree.path(self.start)).and_then(|r| r.strip_prefix('/')).unwrap_or(p)
     }
 
+    /// Availability percentage (`0..=100`) of file node `node` from the latest probe, if known.
+    fn file_availability_pct(&self, node: usize) -> Option<u8> {
+        if self.probe.peers_answered == 0 || self.probe.files.is_empty() {
+            return None;
+        }
+        let idx = self.tree.file_index(node)? as usize;
+        self.probe.files.get(idx).copied()
+    }
+
+    fn node_available(&self, node: usize) -> bool {
+        self.file_availability_pct(node).is_none_or(|p| p == 100)
+    }
+
     /// The filter field's text: the files whose path satisfies the query (include terms and `-exclude`
     /// terms, case and accents aside, [`SearchQuery`]) show, with their folders open. Narrowing
     /// keystrokes look only among the last matches.
@@ -902,44 +933,82 @@ impl State {
             }
             return;
         }
-        if !query.is_active() {
-            self.filter = Filter { text: text.into(), ..Filter::default() };
-        } else {
-            if self.folded.is_empty() {
-                self.folded = self.file_nodes.iter().map(|&n| search_fold(self.below_start(n))).collect();
-            }
-            let narrowing = query.narrows(&self.filter.query);
-            // Each path looked in goes through `holds` (counted in tests: a narrowing keystroke looks only among the
-            // last matches).
-            #[cfg(test)]
-            let mut searched = 0;
-            let folded = &self.folded;
-            let file_nodes = &self.file_nodes;
-            let tree = &self.tree;
-            #[cfg_attr(not(test), allow(unused_mut))]
-            let mut holds = |k: usize| {
-                #[cfg(test)]
-                {
-                    searched += 1;
-                }
-                let node = file_nodes[k];
-                query.matches_file(&folded[k], tree.node_length(node), tree.node_percent(node))
-            };
-            let matched: Vec<usize> = if narrowing {
-                self.filter.matched.iter().copied().filter(|&k| holds(k)).collect()
-            } else {
-                (0..folded.len()).filter(|&k| holds(k)).collect()
-            };
-            self.filter = Filter {
-                text: text.into(),
-                query,
-                matched,
-                #[cfg(test)]
-                searched,
-                ..Filter::default()
-            };
-            self.count_matches();
+        let prev_query = std::mem::take(&mut self.filter.query);
+        self.filter.text = text.into();
+        self.filter.query = query;
+        self.rebuild_filter(Some(&prev_query));
+        self.relayout();
+        self.revision = next_revision();
+    }
+
+    fn rebuild_filter(&mut self, prev_query: Option<&SearchQuery>) {
+        let only_avail = self.filter.only_available;
+        if !self.filter.query.is_active() && !only_avail {
+            self.filter.matched.clear();
+            self.filter.total.clear();
+            self.filter.on.clear();
+            self.filter.closed.clear();
+            return;
         }
+        if self.filter.query.is_active() && self.folded.is_empty() {
+            self.folded = self.file_nodes.iter().map(|&n| search_fold(self.below_start(n))).collect();
+        }
+        let narrowing = prev_query.is_some_and(|p| self.filter.query.narrows(p));
+        // Each path looked in goes through `holds` (counted in tests: a narrowing keystroke looks only among the
+        // last matches).
+        #[cfg(test)]
+        let mut searched = 0;
+        let query = &self.filter.query;
+        let has_query = query.is_active();
+        let folded = &self.folded;
+        let file_nodes = &self.file_nodes;
+        let tree = &self.tree;
+        let probe_files = (self.probe.peers_answered > 0 && !self.probe.files.is_empty()).then_some(self.probe.files.as_slice());
+        #[cfg_attr(not(test), allow(unused_mut))]
+        let mut holds = |k: usize| {
+            #[cfg(test)]
+            {
+                searched += 1;
+            }
+            let node = file_nodes[k];
+            if only_avail
+                && let Some(pf) = probe_files
+                && let Some(idx) = tree.file_index(node)
+                && pf.get(idx as usize).copied().is_some_and(|p| p < 100)
+            {
+                return false;
+            }
+            !has_query || query.matches_file(&folded[k], tree.node_length(node), tree.node_percent(node))
+        };
+        let matched: Vec<usize> = if narrowing {
+            self.filter.matched.iter().copied().filter(|&k| holds(k)).collect()
+        } else {
+            (0..file_nodes.len()).filter(|&k| holds(k)).collect()
+        };
+        self.filter.matched = matched;
+        self.filter.closed.clear();
+        #[cfg(test)]
+        {
+            self.filter.searched = searched;
+        }
+        self.count_matches();
+    }
+
+    fn set_availability(&mut self, probe: AvailabilityProbeInfo) {
+        if self.probe == probe {
+            return;
+        }
+        self.probe = probe;
+        if self.filter.only_available {
+            self.rebuild_filter(None);
+            self.relayout();
+        }
+        self.revision = next_revision();
+    }
+
+    fn toggle_available_only(&mut self) {
+        self.filter.only_available = !self.filter.only_available;
+        self.rebuild_filter(None);
         self.relayout();
         self.revision = next_revision();
     }
@@ -1145,19 +1214,29 @@ impl State {
             (true, false) => "Download the files that match",
             (false, on) => check_help(if on { FileCheck::On } else { FileCheck::Off }),
         };
+        let avail_pct = (!folder).then(|| self.file_availability_pct(node)).flatten();
+        let mut detail = m.detail.clone();
+        if let Some(note) = avail_pct.and_then(crate::types::availability_label) {
+            if detail.is_empty() {
+                detail = note;
+            } else {
+                detail.push_str(" · ");
+                detail.push_str(&note);
+            }
+        }
         ChooserRow {
             id: node.to_string(),
             level,
             indent: level.min(MAX_INDENT),
             title: self.tree.name(node).to_owned(),
             short_title: self.short_title(node),
-            detail: m.detail.clone(),
+            detail,
             size: display::bytes(self.tree.length(node)),
             badge: m.badge.map(Into::into),
             check,
             check_help: check_help.into(),
             check_value: check_value(check).into(),
-            dimmed: (m.badge.is_some() && check == FileCheck::Off) || m.extras,
+            dimmed: (m.badge.is_some() && check == FileCheck::Off) || m.extras || (avail_pct == Some(0) && check == FileCheck::Off),
             foldable: folder,
             open,
             fold_help: if !folder { "" } else if open { "Hide the contents" } else { "Show the contents" }.into(),
@@ -1218,6 +1297,78 @@ impl State {
         open_groups.sort();
         let row_count = self.visible.len() as u32;
         let rows_from = offset.min(row_count);
+        let total_listed = self.file_nodes.len();
+        let avail_listed = if self.probe.peers_answered > 0 && !self.probe.files.is_empty() {
+            self.file_nodes.iter().filter(|&&n| self.node_available(n)).count()
+        } else {
+            total_listed
+        };
+        // Read-only probe is strictly for held (`AwaitingChoice`) torrents; running torrents already
+        // report live per-file availability from their connected peers in the file list.
+        let availability_check = (self.awaiting && total_listed > 0).then(|| match self.probe.state {
+            AvailabilityProbeState::Idle => FileListButton {
+                title: "Check Availability".into(),
+                help: "Ask trackers and peers which files have peers without downloading anything".into(),
+                enabled: true,
+            },
+            AvailabilityProbeState::Checking => FileListButton {
+                title: if self.probe.peers_answered > 0 {
+                    format!("Checking ({})…", self.probe.peers_answered)
+                } else {
+                    "Checking…".into()
+                },
+                help: "Checking peer availability without downloading anything".into(),
+                enabled: false,
+            },
+            AvailabilityProbeState::Done => FileListButton {
+                title: "Recheck".into(),
+                help: "Check peer availability again without downloading anything".into(),
+                enabled: true,
+            },
+        });
+        let availability_note = match self.probe.state {
+            AvailabilityProbeState::Idle => None,
+            AvailabilityProbeState::Checking => {
+                if self.probe.peers_answered > 0 {
+                    let peers_word = plural(self.probe.peers_answered as usize, "peer", "peers");
+                    Some(format!("{avail_listed} of {total_listed} available ({peers_word})…"))
+                } else if self.probe.peers_tried > 0 {
+                    Some(format!("Checking {}…", plural(self.probe.peers_tried as usize, "peer", "peers")))
+                } else {
+                    Some("Contacting trackers…".into())
+                }
+            }
+            AvailabilityProbeState::Done => {
+                if self.probe.peers_answered > 0 {
+                    let peers_word = plural(self.probe.peers_answered as usize, "peer", "peers");
+                    if avail_listed == total_listed {
+                        Some(format!("All {} available ({peers_word})", plural(total_listed, "file", "files")))
+                    } else {
+                        Some(format!("{avail_listed} of {total_listed} files available ({peers_word})"))
+                    }
+                } else {
+                    self.probe.note.clone()
+                }
+            }
+        };
+        let available_only = (self.filter.only_available
+            || (self.probe.peers_answered > 0 && !self.probe.files.is_empty() && avail_listed < total_listed))
+            .then(|| {
+                if self.filter.only_available {
+                    FileListButton {
+                        title: "Show Unavailable".into(),
+                        help: "Show files without all pieces on peers too".into(),
+                        enabled: true,
+                    }
+                } else {
+                    let unavail = total_listed.saturating_sub(avail_listed);
+                    FileListButton {
+                        title: "Available Only".into(),
+                        help: format!("Hide {} without all pieces on peers", plural(unavail, "file", "files")),
+                        enabled: true,
+                    }
+                }
+            });
         ChooserPage {
             torrent_id: self.torrent_id.clone(),
             origin: self.origin.clone(),
@@ -1252,10 +1403,15 @@ impl State {
                 clear_help: "Clear the file filter".into(),
                 clear_label: "Clear filter".into(),
             }),
+            availability_check,
+            availability_note,
+            available_only,
             rows: self.rows(rows_from, limit),
             rows_from,
             row_count,
-            empty: (filtering && self.visible.is_empty()).then(|| NO_MATCH.into()),
+            empty: (filtering && self.visible.is_empty()).then(|| {
+                if self.filter.query.is_active() { NO_MATCH } else { "No available files." }.into()
+            }),
             cursor_row: self.cursor_row().map(|r| r as u32),
             all: ChooserAll {
                 check: all,
@@ -1406,6 +1562,17 @@ impl Chooser {
     /// Escape in the filter field: clears it and says so (`true`); with nothing in it `false`, and Escape is Cancel.
     pub fn filter_escape(&self) -> bool {
         self.lock().filter_escape()
+    }
+
+    /// Updates this chooser with the latest read-only peer availability probe (`Core::probe_availability` /
+    /// `Core::availability_probe`).
+    pub fn set_availability(&self, probe: AvailabilityProbeInfo) {
+        self.lock().set_availability(probe);
+    }
+
+    /// Toggles showing only files whose pieces are 100% available according to the latest availability probe.
+    pub fn toggle_available_only(&self) {
+        self.lock().toggle_available_only();
     }
 
     /// ↑ (-1) and ↓ (1) in the checklist.
@@ -1643,14 +1810,24 @@ impl Choices {
         }
         // The same files make the same tree: the folds, the cursor and the filter stay. Read under a short lock, the
         // new state made (its filter read again) without it: the host's looks never wait for 200 000 paths.
-        let (len, open, cursor, text) = {
+        let (len, open, cursor, text, probe, only_available) = {
             let s = c.lock();
-            (s.tree.len(), s.open.clone(), s.cursor, s.filter.text.clone())
+            (s.tree.len(), s.open.clone(), s.cursor, s.filter.text.clone(), s.probe.clone(), s.filter.only_available)
         };
+        // Availability is indexed by torrent file index (independent of category/tree layout), so
+        // always preserve it across category changes.
+        fresh.probe = probe;
+        fresh.filter.only_available = only_available;
         if fresh.tree.len() == len {
             fresh.open = open;
             fresh.cursor = cursor;
             fresh.set_filter(&text);
+            if only_available && !fresh.filter.query.is_active() {
+                fresh.rebuild_filter(None);
+            }
+            fresh.relayout();
+        } else if only_available {
+            fresh.rebuild_filter(None);
             fresh.relayout();
         }
         fresh.revision = next_revision();

@@ -21,6 +21,7 @@ fn file(i: u32, path: &str, len: u64, done: u64, p: FilePriority) -> TorrentFile
         wanted: p != Skip,
         priority: p,
         is_mp4_family: false,
+        availability_pct: None,
     }
 }
 
@@ -742,4 +743,59 @@ fn plus_or_matches_three_movies_with_smart_quotes_spaces_and_scene_names() {
         l.set_filter("t".into(), query.into());
         assert_eq!(names(&l), expected, "query: {query}");
     }
+}
+
+/// Failure: "Available Only" in an active torrent's file list fails to hide files missing peers,
+/// fails to show per-file availability labels, or selects hidden dead files when Select All /
+/// folder checkbox is clicked.
+#[test]
+fn available_only_filter_hides_incomplete_files_without_peers_and_scopes_selection() {
+    let mut a = file(0, "Movies/Available.mkv", 1_000, 0, Skip);
+    a.availability_pct = Some(100);
+    let mut b = file(1, "Movies/Partial.mkv", 1_000, 0, Skip);
+    b.availability_pct = Some(42);
+    let mut c = file(2, "Movies/Dead.mkv", 1_000, 0, Skip);
+    c.availability_pct = Some(0);
+    let mut d = file(3, "Done/LocalComplete.mkv", 1_000, 1_000, Normal);
+    d.availability_pct = Some(0);
+
+    let l = FileLists::new(FileListPlace::Window);
+    l.expand("t".into());
+    l.loaded("t".into(), Some(vec![a, b, c, d]), 0);
+    // Show skipped files so all 4 files start visible.
+    l.set_show_skipped("t".into(), true);
+    l.open_all_folders("t".into());
+
+    let v = l.view("t".into(), false).unwrap();
+    let header = v.header.as_ref().unwrap();
+    assert_eq!(header.available_only.as_ref().map(|b| b.title.as_str()), Some("Available Only"));
+    let avail_by_name: HashMap<_, _> = v.rows.iter().map(|r| (r.file.name.as_str(), r.file.availability.as_deref())).collect();
+    assert_eq!(avail_by_name.get("Available.mkv"), Some(&None));
+    assert_eq!(avail_by_name.get("Partial.mkv"), Some(&Some("42% available")));
+    assert_eq!(avail_by_name.get("Dead.mkv"), Some(&Some("No peers")));
+    assert_eq!(avail_by_name.get("LocalComplete.mkv"), Some(&None), "locally complete file shows no missing-peers label");
+
+    // Toggle Available Only on: only Available.mkv and LocalComplete.mkv remain.
+    l.toggle_available_only("t".into());
+    let v2 = l.view("t".into(), false).unwrap();
+    assert_eq!(v2.header.as_ref().unwrap().available_only.as_ref().map(|b| b.title.as_str()), Some("Show Unavailable"));
+    assert_eq!(names(&l), ["Done", "LocalComplete.mkv", "Movies", "Available.mkv"]);
+
+    // Clicking Select All while Available Only is active must select only Available.mkv (not Partial/Dead).
+    assert!(l.select_all("t".into(), true));
+    let edits = l.take_edits("t".into()).unwrap();
+    assert_eq!(edits.changes, vec![FilePriorityChange { index: 0, priority: Normal }]);
+
+    // Refreshing with updated availability is detected as Changed.
+    l.sent("t".into(), true);
+    let mut a2 = file(0, "Movies/Available.mkv", 1_000, 0, Normal);
+    a2.availability_pct = Some(100);
+    let mut b2 = file(1, "Movies/Partial.mkv", 1_000, 0, Skip);
+    b2.availability_pct = Some(100);
+    let mut c2 = file(2, "Movies/Dead.mkv", 1_000, 0, Skip);
+    c2.availability_pct = Some(0);
+    let mut d2 = file(3, "Done/LocalComplete.mkv", 1_000, 1_000, Normal);
+    d2.availability_pct = Some(0);
+    assert!(l.read("t".into(), Some(vec![a2, b2, c2, d2]), 2_000));
+    assert_eq!(names(&l), ["Done", "LocalComplete.mkv", "Movies", "Available.mkv", "Partial.mkv"]);
 }

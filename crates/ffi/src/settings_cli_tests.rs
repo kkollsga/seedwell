@@ -97,6 +97,7 @@ fn command_path(c: &SettingsCommand) -> &'static str {
     match c {
         SettingsCommand::Apply { change } => match change {
             SettingsChange::Set { .. } => "seedwell settings set",
+            SettingsChange::RandomizePort { .. } => "seedwell settings set network.listen_port=<port>",
             SettingsChange::AddWatchFolder { .. } | SettingsChange::RemoveWatchFolder { .. } => "seedwell settings set folders.watch=<json>",
             SettingsChange::SyncPortRefused { .. } => "seedwell sync settings --port",
             SettingsChange::SelectWatch { .. } | SettingsChange::ToggleType { .. } | SettingsChange::Copied { .. } => "the window's own state",

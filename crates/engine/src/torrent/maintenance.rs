@@ -128,9 +128,12 @@ impl Torrent {
     }
 
     fn tier_inputs(&self, now: Instant) -> TierInputs {
+        let still_placing = self.finalizing || self.moving_file.is_some() || !self.pending_file_moves.is_empty();
         TierInputs {
             tier: self.tier,
-            downloading: self.downloading || self.meta.as_ref().is_some_and(|m| m.picker.is_some()),
+            downloading: self.downloading
+                || still_placing
+                || (!self.upload_only_now() && self.meta.as_ref().is_some_and(|m| m.picker.is_some())),
             verifying: self.checking,
             interested_peers: self.peers.values().filter(|p| p.peer_interested).count(),
             uploading_for: self.uploading_since.map(|s| now.saturating_duration_since(s)),
@@ -998,6 +1001,37 @@ impl Torrent {
             let complete = self.complete();
             let have = m.picker.as_ref().map(|p| p.have());
             let served = self.ctx.file_up.snapshot();
+            let file_avail = if complete {
+                None
+            } else if self.peers.values().any(|p| p.connected && matches!(p.have, PeerHave::All)) {
+                // Fast path: at least one connected full seed means every file is 100% available.
+                Some(vec![1.0; m.layout.file_count()])
+            } else {
+                let mut any_peer = false;
+                let mut counts = vec![0u16; piece_count as usize];
+                for p in self.peers.values().filter(|p| p.connected) {
+                    if let PeerHave::Set(bf) = &p.have {
+                        any_peer = true;
+                        for (idx, c) in counts.iter_mut().enumerate() {
+                            if bf.has(idx as u32) {
+                                *c = c.saturating_add(1);
+                            }
+                        }
+                    }
+                }
+                if any_peer {
+                    if let Some(h) = have {
+                        for (idx, c) in counts.iter_mut().enumerate() {
+                            if h.has(idx as u32) {
+                                *c = c.saturating_add(1);
+                            }
+                        }
+                    }
+                    Some(crate::availability::compute_file_availability(&m.layout, &counts))
+                } else {
+                    None
+                }
+            };
             for i in 0..m.layout.file_count() {
                 let len = m.layout.file_len(i);
                 let range = m.layout.pieces_of_file(i);
@@ -1044,6 +1078,7 @@ impl Torrent {
                     padding: m.layout.file_is_padding(i),
                     uploaded: served.as_ref().and_then(|v| v.get(i)).copied().unwrap_or(0),
                     at_final,
+                    availability: file_avail.as_ref().and_then(|v| v.get(i).copied()),
                 });
             }
         }

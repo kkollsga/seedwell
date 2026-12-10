@@ -24,6 +24,7 @@ pub mod ratelimit;
 pub mod tier;
 pub mod util;
 
+mod availability;
 mod chan;
 mod choice;
 mod edgefix;

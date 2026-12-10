@@ -117,7 +117,7 @@ impl Session {
         }
     }
 
-    pub(super) fn on_tracker_health(&mut self, id: TorrentId, h: Health) {
+    pub(super) fn on_tracker_health(&mut self, id: TorrentId, h: Health, discovery: PeerDiscoveryState) {
         if !self.table.contains_key(&id) {
             return;
         }
@@ -131,6 +131,11 @@ impl Session {
             Health::Dead { reason, detail } => {
                 self.tracker_errs.insert(id, TrackerErr { reason: reason.into(), detail: detail.into(), retry_at_ms: None, failures: 0, permanent: true });
             }
+        }
+        if discovery == PeerDiscoveryState::Pending {
+            self.tracker_discovery.remove(&id);
+        } else {
+            self.tracker_discovery.insert(id, discovery);
         }
         self.update_error(id);
         self.sh.emit(EngineEvent::TrackerHealthChanged { id });

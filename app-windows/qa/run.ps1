@@ -3732,6 +3732,9 @@ $checks.chooser = {
     if ($Matches[1] -ne $heldChecked) { Fail "the chooser and the held list differ: $chooser" }
     $first = $Matches[2]
     Shot 'chooser' 'dialog'
+    if ($chooser -notmatch 'avail-check "Check Availability":on') { Fail "held chooser is missing Check Availability button: $chooser" }
+    $probed = Qa $dir @('chooser', 'check-availability') 20000
+    if ($probed -notmatch 'avail-check "Recheck":on' -or $probed -notmatch 'avail-note "[^"]+"') { Fail "Check Availability probe did not finish cleanly: $probed" }
     $toggled = Qa $dir @('chooser', 'toggle', $first)
     if ($toggled -notmatch 'chooser [0-9a-f]{8}: checked (\d+)' -or $Matches[1] -eq $heldChecked) { Fail "a tick in the chooser did not change it: $toggled" }
     $now = $Matches[1]

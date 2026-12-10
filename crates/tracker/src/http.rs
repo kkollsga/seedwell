@@ -482,6 +482,17 @@ impl HttpTransport {
         ]
     }
 
+    /// Execute a single one-shot announce directly (outside the host gate), used for read-only
+    /// pre-add availability probes (`started` followed by `stopped`).
+    pub async fn announce_direct(
+        &self,
+        url: &TrackerUrl,
+        params: &crate::types::AnnounceParams,
+    ) -> Result<AnnounceResponse, AnnounceError> {
+        let full = build_announce_url(url, params);
+        self.fetch(url, full, true, None, parse_announce_response).await.result
+    }
+
     /// Execute a released announce.
     pub async fn announce(&self, req: &GatedRequest) -> HttpOutcome<AnnounceResponse> {
         let Some(params) = req.announce_params() else {

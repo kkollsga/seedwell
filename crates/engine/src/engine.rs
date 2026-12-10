@@ -380,34 +380,45 @@ pub(crate) async fn utp_accept_loop(sock: seedwell_utp::UtpSocket, sh: Arc<Share
     }
 }
 
-/// Count the connection against the budget, read the 68-byte handshake with a deadline and hand
-/// the socket to the session, which finds the torrent and wakes it if it is Cold. Both
-/// transports share the budget, so uTP cannot exceed the connection caps.
+/// Read the 68-byte handshake with a deadline inside the dedicated incoming handshake cap, then
+/// hand the socket to the session, which validates the torrent and charges `max_connections`
+/// only once the handshake matches a live torrent. Both transports share the caps.
 fn admit(sh: &Arc<Shared>, stream: PeerIo, addr: SocketAddr) {
     let addr = crate::net::canonical(addr);
     // Somebody reached us: the network works (and, during an outage, worth a probe).
     sh.net.alive();
-    // Incoming peers (especially leechers reaching a seeder) get small transient headroom above
-    // `max_connections` so `Session::on_incoming` can evict an idle peer instead of refusing them.
-    let Some(permit) = sh.budget.try_incoming_connection(16) else {
-        sh.diag.refuse(Refusal::Busy);
+    let now = Instant::now();
+    if sh.incoming_guard.lock().unwrap_or_else(|e| e.into_inner()).is_blocked(addr.ip(), now) {
+        if let PeerIo::Utp(u) = &stream {
+            u.reset();
+        }
+        sh.diag.refuse(Refusal::Peer);
         return;
-    };
+    }
     let Some(half) = sh.budget.try_incoming() else {
         sh.diag.refuse(Refusal::Busy);
         return;
     };
     let sh2 = sh.clone();
     tokio::spawn(async move {
-        let timeout = sh2.cfg().handshake_timeout;
+        let cfg = sh2.cfg();
+        let timeout = cfg.incoming_handshake_timeout.min(cfg.handshake_timeout);
         let res = tokio::time::timeout(timeout, accept_handshake(stream, &sh2)).await;
         drop(half);
         match res {
             Ok(Ok((stream, hs))) => {
-                let _ = sh2.session.send(SessionMsg::Incoming { stream, hs, addr, permit }).await;
+                let _ = sh2.session.send(SessionMsg::Incoming { stream, hs, addr }).await;
             }
-            Ok(Err(why)) => sh2.diag.refuse(why),
-            Err(_) => sh2.diag.refuse(Refusal::Timeout),
+            Ok(Err(why)) => {
+                if matches!(why, Refusal::Torrent | Refusal::Handshake | Refusal::Timeout) {
+                    sh2.incoming_guard.lock().unwrap_or_else(|e| e.into_inner()).record_refusal(addr.ip(), Instant::now());
+                }
+                sh2.diag.refuse(why);
+            }
+            Err(_) => {
+                sh2.incoming_guard.lock().unwrap_or_else(|e| e.into_inner()).record_refusal(addr.ip(), Instant::now());
+                sh2.diag.refuse(Refusal::Timeout);
+            }
         }
     });
 }
@@ -734,6 +745,24 @@ impl EngineHandle {
     /// on disk (no file is ever deleted by this call: nothing was written).
     pub async fn cancel_choice(&self, id: TorrentId) -> Result<(), EngineError> {
         self.call(|reply| Cmd::CancelChoice { id, reply }).await?
+    }
+
+    /// Start a read-only per-file availability probe for `id` (typically a held `AwaitingChoice`
+    /// torrent before the user confirms which files to download). Contacts trackers/peers to
+    /// collect peer bitfields only: never creates files, never writes to disk, never sends
+    /// `Interested` or requests any piece, and sends `stopped` to any tracker it started.
+    ///
+    /// Host contract: returns immediately without blocking on network I/O; the host polls
+    /// [`Self::availability_probe`] until `state == AvailabilityProbeState::Done` (or stops
+    /// polling when the chooser closes, which cancels the probe on `confirm_choice`/`cancel_choice`).
+    pub async fn probe_availability(&self, id: TorrentId) -> Result<AvailabilityProbe, EngineError> {
+        self.call(|reply| Cmd::ProbeAvailability(id, reply)).await?
+    }
+
+    /// Poll the current state of any read-only availability probe started by
+    /// [`Self::probe_availability`]. Returns immediately without waiting on network I/O.
+    pub async fn availability_probe(&self, id: TorrentId) -> Result<AvailabilityProbe, EngineError> {
+        self.call(|reply| Cmd::AvailabilityProbe(id, reply)).await?
     }
 
     /// Stop the countdown of a torrent in state `Pending` (SPEC 7A.7). It stays held, silent, and

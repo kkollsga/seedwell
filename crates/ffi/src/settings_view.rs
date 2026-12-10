@@ -687,6 +687,8 @@ pub fn settings_view_state() -> SettingsViewState {
 pub enum SettingsChange {
     /// A control's new value.
     Set { key: SettingKey, value: SettingsValue },
+    /// Pick a fresh random listening port (avoiding `avoid`, the current active port).
+    RandomizePort { avoid: u16 },
     /// A watch folder clicked: selected, or no longer.
     SelectWatch { index: u32 },
     /// A new watch folder (from [`SettingsCommand::ChooseWatchFolder`]).
@@ -1524,11 +1526,22 @@ fn network(i: &SettingsViewInput) -> Vec<SettingsBlock> {
     } else {
         "Leave empty for Automatic: a random port at every start."
     };
-    let mut port = vec![FieldSpec {
-        placeholder: "Automatic".into(),
-        identifier: Some("listen-port-field".into()),
-        ..field_spec(SettingKey::ListenPort, SettingsFieldKind::Port, p::port_text(n.listen_port), 90)
-    }.into()];
+    let mut port = vec![
+        FieldSpec {
+            placeholder: "Automatic".into(),
+            identifier: Some("listen-port-field".into()),
+            ..field_spec(SettingKey::ListenPort, SettingsFieldKind::Port, p::port_text(n.listen_port), 90)
+        }
+        .into(),
+        button_control(SettingsButton {
+            identifier: Some("randomize-port".into()),
+            ..button(
+                "Randomize",
+                "Pick a fresh random listening port now (useful to shed stale traffic hitting an old port)",
+                apply(SettingsChange::RandomizePort { avoid: i.live.active_port }),
+            )
+        }),
+    ];
     port.extend(active_port(i));
     let mut connection = vec![
         row("connection.port", "Listening port", Some(port_hint), port),
