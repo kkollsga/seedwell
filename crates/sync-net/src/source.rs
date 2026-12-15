@@ -1,7 +1,7 @@
 //! The puller's [`ChunkSource`] over the network: requests go to the connected devices that hold the
 //! version, spread by how much each has in flight, LAN first.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -148,9 +148,10 @@ impl ChunkSource for NetSource {
     }
 
     /// Asks for each in turn (pipelined: the next is asked while earlier ones are on their way, the download limit
-    /// pacing the asking) and hands each answer over in order as soon as it and those before it are in, so the puller
-    /// writes it at once and a fetch's partial file grows with the transfer, not at the end of a window (SPEC
-    /// §7G.11). A request that failed at a device is asked of another holder once, at once.
+    /// pacing the asking) and hands each answer over as soon as it and earlier chunks of the **same file** are in,
+    /// so a slow or retried chunk of one file never head-of-line blocks other files in the same batch while each
+    /// file's partial copy still grows monotonically in offset order (SPEC §7G.11). A request that failed at a device
+    /// is asked of another holder once, at once.
     fn fetch_each(&self, reqs: &[ChunkRequest], got: &mut dyn FnMut(usize, Result<Vec<u8>, FetchError>)) {
         self.rt.block_on(async {
             let wait = *crate::shared::lock(&self.ctx.fetch_wait);
@@ -159,19 +160,22 @@ impl ChunkSource for NetSource {
             }
             let folder = self.ctx.registry.folder(&self.folder);
             let mut running: JoinSet<Answer> = JoinSet::new();
-            // Answers in but not handed over yet (one before them is still on its way).
-            let mut ready: BTreeMap<usize, Result<Vec<u8>, FetchError>> = BTreeMap::new();
-            let (mut asked, mut next) = (0usize, 0usize);
-            while next < reqs.len() {
+            let mut order: PerPathOrder<Result<Vec<u8>, FetchError>> = PerPathOrder::new(reqs);
+            let mut emit = |i: usize, r: Result<Vec<u8>, FetchError>| {
+                if let (Ok(data), Some(f)) = (&r, &folder) {
+                    f.fetched.add(data.len() as u64);
+                }
+                got(i, r);
+            };
+            let mut asked = 0usize;
+            while order.delivered < reqs.len() {
                 // The next request is asked (what came meanwhile is taken without waiting), or, all asked, the next
                 // answer is waited for.
                 let mut answer = if asked < reqs.len() {
                     let i = asked;
                     asked += 1;
                     match self.ask(&reqs[i], None).await {
-                        None => {
-                            ready.insert(i, Err(FetchError::Unavailable));
-                        }
+                        None => order.push(i, Err(FetchError::Unavailable), &mut emit),
                         Some(p) => spawn_collect(&mut running, i, true, p, &reqs[i], self.folder),
                     }
                     running.try_join_next()
@@ -180,38 +184,78 @@ impl ChunkSource for NetSource {
                 };
                 while let Some(a) = answer {
                     match a {
-                        Ok((i, _, Ok(data))) => {
-                            ready.insert(i, Ok(data));
-                        }
+                        Ok((i, _, Ok(data))) => order.push(i, Ok(data), &mut emit),
                         // Failed at a device: once more, of another holder.
                         Ok((i, true, Err((Some(peer), e)))) => match self.ask(&reqs[i], Some(&peer)).await {
                             Some(p) => spawn_collect(&mut running, i, false, p, &reqs[i], self.folder),
-                            None => {
-                                ready.insert(i, Err(e));
-                            }
+                            None => order.push(i, Err(e), &mut emit),
                         },
-                        Ok((i, _, Err((_, e)))) => {
-                            ready.insert(i, Err(e));
-                        }
+                        Ok((i, _, Err((_, e)))) => order.push(i, Err(e), &mut emit),
                         // A collecting task that panicked: its request fails below, once nothing else runs.
                         Err(_) => {}
                     }
                     answer = running.try_join_next();
                 }
                 if asked == reqs.len() && running.is_empty() {
-                    for i in next..reqs.len() {
-                        ready.entry(i).or_insert_with(|| Err(FetchError::Failed("the request was lost".into())));
-                    }
-                }
-                while let Some(r) = ready.remove(&next) {
-                    if let (Ok(data), Some(f)) = (&r, &folder) {
-                        f.fetched.add(data.len() as u64);
-                    }
-                    got(next, r);
-                    next += 1;
+                    order.finish_missing(|_| Err(FetchError::Failed("the request was lost".into())), &mut emit);
                 }
             }
         });
+    }
+}
+
+/// Orders completed chunk answers per file path: chunks of the same file are delivered strictly in
+/// request (offset) order, while independent files in a batch are delivered as soon as they arrive
+/// instead of waiting behind an unrelated slow file.
+struct PerPathOrder<T> {
+    next_same: Vec<Option<usize>>,
+    can_emit: Vec<bool>,
+    ready: BTreeMap<usize, T>,
+    delivered: usize,
+}
+
+impl<T> PerPathOrder<T> {
+    fn new(reqs: &[ChunkRequest]) -> Self {
+        let mut next_same = vec![None; reqs.len()];
+        let mut can_emit = vec![false; reqs.len()];
+        let mut last_for_path: HashMap<&str, usize> = HashMap::new();
+        for (i, r) in reqs.iter().enumerate() {
+            if let Some(prev) = last_for_path.insert(r.path.as_str(), i) {
+                next_same[prev] = Some(i);
+            } else {
+                can_emit[i] = true;
+            }
+        }
+        Self { next_same, can_emit, ready: BTreeMap::new(), delivered: 0 }
+    }
+
+    fn push(&mut self, i: usize, val: T, mut emit: impl FnMut(usize, T)) {
+        self.ready.insert(i, val);
+        let mut cur = Some(i);
+        while let Some(idx) = cur {
+            if !self.can_emit[idx] {
+                break;
+            }
+            let Some(v) = self.ready.remove(&idx) else {
+                break;
+            };
+            self.can_emit[idx] = false;
+            self.delivered += 1;
+            emit(idx, v);
+            cur = self.next_same[idx];
+            if let Some(next_idx) = cur {
+                self.can_emit[next_idx] = true;
+            }
+        }
+    }
+
+    fn finish_missing(&mut self, mut make_err: impl FnMut(usize) -> T, mut emit: impl FnMut(usize, T)) {
+        for i in 0..self.next_same.len() {
+            if self.can_emit[i] && !self.ready.contains_key(&i) {
+                let v = make_err(i);
+                self.push(i, v, &mut emit);
+            }
+        }
     }
 }
 
@@ -351,6 +395,48 @@ mod tests {
         let slow = Duration::from_secs(u64::from(STREAM_PIECE_BYTES) / (16 << 10));
         assert!(stream_timeout(STREAM_PIECE_BYTES) >= slow, "{:?}", stream_timeout(STREAM_PIECE_BYTES));
         assert!(stream_timeout(1) >= REQUEST_TIMEOUT);
+    }
+
+    /// The failure: a slow or retried chunk of one file in a multi-file batch head-of-line blocked
+    /// answers that already arrived for other files, freezing `bytes_here` until the folder fetch
+    /// gave up on Windows CI (`a_folder_coming_in_both_lanes_from_two_devices_never_gives_up`).
+    /// Independent files must be emitted as soon as they arrive while chunks of the same file stay
+    /// in strict request order.
+    #[test]
+    fn per_path_order_does_not_head_of_line_block_other_files_while_keeping_same_file_in_order() {
+        let mk = |path: &str, offset: u64| ChunkRequest {
+            path: path.to_string(),
+            offset,
+            len: 1024,
+            hash: [0; 32],
+            holders: Vec::new(),
+        };
+        let reqs = [mk("a.txt", 0), mk("a.txt", 1024), mk("b.txt", 0), mk("c.txt", 0)];
+        let mut order = PerPathOrder::new(&reqs);
+        let mut out = Vec::new();
+
+        // b.txt (index 2) and c.txt (index 3) arrive while a.txt@0 (index 0) is still pending:
+        // both must be emitted immediately without waiting for a.txt.
+        order.push(2, "b0", |i, v| out.push((i, v)));
+        order.push(3, "c0", |i, v| out.push((i, v)));
+        assert_eq!(out, vec![(2, "b0"), (3, "c0")]);
+
+        // a.txt@1024 (index 1) arrives before a.txt@0 (index 0): must wait for a.txt@0.
+        order.push(1, "a1", |i, v| out.push((i, v)));
+        assert_eq!(out, vec![(2, "b0"), (3, "c0")]);
+
+        // Once a.txt@0 arrives, both chunks of a.txt emit in offset order.
+        order.push(0, "a0", |i, v| out.push((i, v)));
+        assert_eq!(out, vec![(2, "b0"), (3, "c0"), (0, "a0"), (1, "a1")]);
+        assert_eq!(order.delivered, reqs.len());
+
+        // Missing (panicked) head chunk still flushes buffered tail chunks in order on finish_missing.
+        let mut order2 = PerPathOrder::new(&reqs[..2]);
+        let mut out2 = Vec::new();
+        order2.push(1, "a1", |i, v| out2.push((i, v)));
+        order2.finish_missing(|_| "lost", |i, v| out2.push((i, v)));
+        assert_eq!(out2, vec![(0, "lost"), (1, "a1")]);
+        assert_eq!(order2.delivered, 2);
     }
 
     const STREAM_PIECE_BYTES: u32 = seedwell_sync_proto::msg::STREAM_PIECE;
