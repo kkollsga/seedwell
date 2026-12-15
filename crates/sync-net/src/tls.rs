@@ -157,6 +157,9 @@ pub struct Tls {
     pub server: tokio_rustls::TlsAcceptor,
 }
 
+// rustls 0.23.48 deprecated ring::default_provider in favor of aws-lc-rs for post-quantum key
+// exchange; Seedwell uses ring deliberately for cross-platform builds without CMake/NASM.
+#[allow(deprecated)]
 fn provider() -> Arc<CryptoProvider> {
     Arc::new(provider::default_provider())
 }
