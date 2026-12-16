@@ -306,11 +306,21 @@ pub(crate) struct Banned {
     pub ids: HashSet<[u8; 20]>,
 }
 
+/// Retry backoff and consecutive-failure tracking for one peer address.
+struct FailState {
+    /// Escalating backoff step (capped at `MAX_ATTEMPTS`) used to space retries up to `MAX_RETRY_BACKOFF`.
+    backoff: u8,
+    /// Consecutive unconnected or forgettable failures; reset whenever a connected peer closes.
+    unconnected: u8,
+    /// Earliest instant this address may be dialed again.
+    until: Instant,
+}
+
 /// Candidate peer addresses (bounded).
 pub(crate) struct PeerPool {
     queue: VecDeque<SocketAddr>,
     known: HashSet<SocketAddr>,
-    fails: HashMap<SocketAddr, (u8, Instant)>,
+    fails: HashMap<SocketAddr, FailState>,
     /// Addresses known to be seeds (complete peers that were of no use to us while we had nothing to
     /// download): not dialled while we are upload-only (nothing to trade), usable again the moment we want
     /// pieces. Not only candidates: a seed the torrent remembered across a demotion (SPEC §5.1) or that
@@ -320,8 +330,10 @@ pub(crate) struct PeerPool {
 
 /// Most addresses remembered per torrent.
 const MAX_KNOWN_PEERS: usize = 512;
-/// Connection attempts per address before it is forgotten.
-const MAX_ATTEMPTS: u8 = 4;
+/// Consecutive unconnected dial failures before a dead address is forgotten.
+const MAX_ATTEMPTS: u8 = 6;
+/// Maximum retry backoff for a peer that closed (caps linear/escalating waits at 5 minutes).
+const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(300);
 /// Known seeds a Cold torrent keeps (SPEC §5.1): 6 bytes each.
 pub(crate) const MAX_COLD_SEEDS: usize = 64;
 
@@ -342,12 +354,21 @@ impl PeerPool {
 
     /// Add candidates that just arrived (a tracker response, the DHT, a wake): returns how many are new and
     /// not known seeds, the ones a seeding torrent dials at once. While upload-only they go to the front of
-    /// the queue, ahead of retries of addresses that failed before.
+    /// the queue, ahead of retries of addresses that failed before. An address already in `known` whose prior
+    /// connection ended without re-queueing is put back in the queue so re-announced peers are never stranded.
     pub(crate) fn offer(&mut self, v: Vec<SocketAddr>, upload_only: bool) -> usize {
         let mut fresh = 0;
         for a in v {
-            if self.insert(a, upload_only) && !self.seeds.contains(&crate::net::canonical(a)) {
-                fresh += 1;
+            let canon = crate::net::canonical(a);
+            if self.insert(canon, upload_only) {
+                if !self.seeds.contains(&canon) {
+                    fresh += 1;
+                }
+            } else if self.known.contains(&canon)
+                && !(upload_only && self.seeds.contains(&canon))
+                && !self.queue.contains(&canon)
+            {
+                self.queue.push_back(canon);
             }
         }
         fresh
@@ -396,18 +417,71 @@ impl PeerPool {
         self.fails.clear();
     }
 
-    /// Put an address back for a later retry.
-    fn retry_later(&mut self, a: SocketAddr, after: Duration, now: Instant) {
-        let e = self.fails.entry(a).or_insert((0, now));
-        e.0 += 1;
-        e.1 = now + after * u32::from(e.0);
-        if e.0 >= MAX_ATTEMPTS {
+    /// Clear retry backoff for a peer that proved live by delivering data.
+    pub(crate) fn clear_fail(&mut self, a: SocketAddr) {
+        if !self.fails.is_empty() {
+            self.fails.remove(&crate::net::canonical(a));
+        }
+    }
+
+    /// Put an address back for a later retry with backoff capped at [`MAX_RETRY_BACKOFF`].
+    ///
+    /// When `forget_after_max` is `true` (dials that never completed a handshake, protocol errors,
+    /// or closes while upload-only), the address is forgotten after [`MAX_ATTEMPTS`] consecutive
+    /// such failures. When `false` (peers that connected while downloading and later closed,
+    /// snubbed, or were swapped out), `unconnected` resets to 0 and the address stays in the pool
+    /// with capped backoff so long tracker intervals never starve a download.
+    fn retry_later(&mut self, a: SocketAddr, after: Duration, now: Instant, forget_after_max: bool) {
+        let a = crate::net::canonical(a);
+        let ip = a.ip();
+        if a.port() == 0 || ip.is_multicast() || ip.is_unspecified() {
+            return;
+        }
+        if !self.known.contains(&a) {
+            if self.known.len() >= MAX_KNOWN_PEERS {
+                return;
+            }
+            self.known.insert(a);
+        }
+        let e = self.fails.entry(a).or_insert(FailState { backoff: 0, unconnected: 0, until: now });
+        e.backoff = e.backoff.saturating_add(1).min(MAX_ATTEMPTS);
+        if forget_after_max {
+            e.unconnected = e.unconnected.saturating_add(1);
+        } else {
+            e.unconnected = 0;
+        }
+        let wait = (after * u32::from(e.backoff)).min(MAX_RETRY_BACKOFF);
+        e.until = now + wait;
+        if forget_after_max && e.unconnected >= MAX_ATTEMPTS {
             self.fails.remove(&a);
             self.known.remove(&a);
             self.seeds.remove(&a);
-        } else if self.known.contains(&a) && !self.queue.contains(&a) {
+            self.queue.retain(|q| *q != a);
+        } else if !self.queue.contains(&a) {
             self.queue.push_back(a);
         }
+    }
+
+    /// True when at least one queued candidate is eligible to be dialed right now (not in `skip`,
+    /// not banned, not skipped as a seed, and not in backoff).
+    pub(crate) fn has_ready(
+        &self,
+        now: Instant,
+        skip: &HashSet<SocketAddr>,
+        banned: &HashSet<IpAddr>,
+        upload_only: bool,
+    ) -> bool {
+        self.queue.iter().any(|a| {
+            self.known.contains(a)
+                && !banned.contains(&a.ip())
+                && !(upload_only && self.seeds.contains(a))
+                && !skip.contains(a)
+                && self.fails.get(a).is_none_or(|f| f.until <= now)
+        })
+    }
+
+    pub(crate) fn is_seed(&self, a: &SocketAddr) -> bool {
+        self.seeds.contains(&crate::net::canonical(*a))
     }
 
     /// Next address that is allowed to be tried now.
@@ -432,7 +506,7 @@ impl PeerPool {
                 // Dropped from the queue; `release_seeds` puts it back when we want pieces again.
                 continue;
             }
-            if skip.contains(&a) || self.fails.get(&a).is_some_and(|f| f.1 > now) {
+            if skip.contains(&a) || self.fails.get(&a).is_some_and(|f| f.until > now) {
                 self.queue.push_back(a);
                 continue;
             }
@@ -468,9 +542,11 @@ impl PeerPool {
     }
 
     fn forget(&mut self, a: &SocketAddr) {
-        self.known.remove(a);
-        self.fails.remove(a);
-        self.seeds.remove(a);
+        let a = crate::net::canonical(*a);
+        self.known.remove(&a);
+        self.fails.remove(&a);
+        self.seeds.remove(&a);
+        self.queue.retain(|q| *q != a);
     }
 
     /// Remember that this address holds everything we have (no use to us while upload-only).
@@ -551,6 +627,9 @@ pub(crate) struct PeerEntry {
     /// The peer's last HAVE (it is still downloading, from anyone, while these keep coming).
     pub last_have: Option<Instant>,
     pub last_unchoked: Option<Instant>,
+    /// When the remote peer most recently started choking us (or `Some(connected_at)` initially
+    /// until its first unchoke); `None` while the peer is unchoking us.
+    pub choked_since: Option<Instant>,
     pub snubbed_at: Option<Instant>,
     pub strikes: u32,
     pub client: Option<Box<str>>,
@@ -632,6 +711,8 @@ pub(crate) struct Torrent {
     /// When `slots` was last taken from the allocator.
     pub slots_at: Instant,
     pub last_rechoke: Instant,
+    /// When we last evicted a stalled/choking peer to make room for a replacement candidate.
+    pub last_peer_swap: Option<Instant>,
     pub contrib: HashMap<u32, Vec<PeerKey>>,
     pub last_demand: Instant,
     pub uploading_since: Option<Instant>,
@@ -758,6 +839,7 @@ impl Torrent {
             no_leechers: false,
             slots_at: now,
             last_rechoke: now,
+            last_peer_swap: None,
             contrib: HashMap::new(),
             last_demand: now,
             uploading_since: None,
@@ -1106,7 +1188,7 @@ mod pool_tests {
         pool.add(failed);
         pool.add(fine);
         assert_eq!(pool.next(now, &none, &no_ips, false), Some(failed));
-        pool.retry_later(failed, std::time::Duration::from_secs(60), now);
+        pool.retry_later(failed, std::time::Duration::from_secs(60), now, true);
         assert_eq!(pool.next(now, &none, &no_ips, false), Some(fine));
         pool.redial(failed);
         assert_eq!(pool.next(now, &none, &no_ips, false), None, "the failed address skipped its wait");
@@ -1129,7 +1211,7 @@ mod pool_tests {
             pool.add(SocketAddr::from(([203, 0, 113, 10 + n], 6881)));
         }
         // Back in the queue behind the others, with a wait that has passed by `later`.
-        pool.retry_later(old, std::time::Duration::from_secs(1), now);
+        pool.retry_later(old, std::time::Duration::from_secs(1), now, true);
         pool.redial(old);
         let later = now + std::time::Duration::from_secs(5);
         assert_eq!(pool.next(later, &none, &no_ips, false), Some(old), "the redial waited behind other addresses");
@@ -1174,5 +1256,60 @@ mod pool_tests {
         assert_eq!(pool.next(now, &HashSet::new(), &HashSet::new(), true), Some(old));
         assert_eq!(pool.next(now, &HashSet::new(), &HashSet::new(), true), None, "the seed is not dialled");
         assert_eq!(pool.seeds_to_keep(super::MAX_COLD_SEEDS), vec![seed]);
+    }
+
+    /// Failure: a peer that connected and later closed (EOF/snub/choke-swap) used to be deleted
+    /// permanently after 4 retries or stranded in `known` with an empty `queue`, starving private
+    /// torrents between 60-minute tracker announces.
+    #[test]
+    fn connected_peer_retry_never_forgets_and_caps_backoff() {
+        let live: SocketAddr = "203.0.113.20:6881".parse().unwrap();
+        let dead: SocketAddr = "203.0.113.21:6881".parse().unwrap();
+        let no_ips = HashSet::new();
+        let mut t = Instant::now();
+        let mut pool = PeerPool::new();
+        pool.add(live);
+        pool.add(dead);
+
+        // Connected peer closing repeatedly stays in the pool with backoff capped at MAX_RETRY_BACKOFF,
+        // and a single transient dial timeout afterward does NOT immediately forget it.
+        let skip_dead = HashSet::from([dead]);
+        for _ in 0..10 {
+            assert_eq!(pool.next(t, &skip_dead, &no_ips, false), Some(live));
+            pool.retry_later(live, std::time::Duration::from_secs(60), t, false);
+            assert!(!pool.has_ready(t, &skip_dead, &no_ips, false));
+            t += super::MAX_RETRY_BACKOFF + std::time::Duration::from_secs(1);
+            assert!(pool.has_ready(t, &skip_dead, &no_ips, false));
+        }
+        assert_eq!(pool.next(t, &skip_dead, &no_ips, false), Some(live));
+        pool.retry_later(live, std::time::Duration::from_secs(30), t, true);
+        t += super::MAX_RETRY_BACKOFF + std::time::Duration::from_secs(1);
+        assert_eq!(pool.next(t, &skip_dead, &no_ips, false), Some(live), "one dial hiccup must not delete a previously connected peer");
+
+        // Unconnected dead peer is forgotten after MAX_ATTEMPTS consecutive failures.
+        let skip_live = HashSet::from([live]);
+        for _ in 0..super::MAX_ATTEMPTS {
+            assert_eq!(pool.next(t, &skip_live, &no_ips, false), Some(dead));
+            pool.retry_later(dead, std::time::Duration::from_secs(30), t, true);
+            t += super::MAX_RETRY_BACKOFF + std::time::Duration::from_secs(1);
+        }
+        assert_eq!(pool.next(t, &skip_live, &no_ips, false), None, "dead peer forgotten after MAX_ATTEMPTS");
+    }
+
+    /// Failure: re-offering an address that was previously popped from `queue` but remained in
+    /// `known` was silently ignored by `offer`, stranding the peer forever.
+    #[test]
+    fn reoffering_a_previously_popped_peer_requeues_it_instead_of_ghosting() {
+        let a: SocketAddr = "203.0.113.30:6881".parse().unwrap();
+        let (none, no_ips) = (HashSet::new(), HashSet::new());
+        let now = Instant::now();
+        let mut pool = PeerPool::new();
+        pool.offer(vec![a], false);
+        assert_eq!(pool.next(now, &none, &no_ips, false), Some(a));
+        assert_eq!(pool.next(now, &none, &no_ips, false), None);
+
+        // Tracker announces `a` again: must be dialable again instead of ghosted.
+        pool.offer(vec![a], false);
+        assert_eq!(pool.next(now, &none, &no_ips, false), Some(a));
     }
 }

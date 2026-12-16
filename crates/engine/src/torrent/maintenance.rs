@@ -15,10 +15,16 @@ use crate::peer::PeerCmd;
 use crate::picker::{Picker, piece_priorities};
 use crate::tier::{self, Tier, TierInputs};
 
-/// A peer that owes us blocks and sends none for this long is snubbed.
-const SNUB_AFTER: Duration = Duration::from_secs(60);
-/// A snubbed peer that stays silent this much longer is dropped.
-const SNUB_DROP_AFTER: Duration = Duration::from_secs(120);
+/// A peer that owes us blocks and sends none for this long is snubbed (requests reassigned at once).
+const SNUB_AFTER: Duration = Duration::from_secs(30);
+/// A snubbed peer that stays silent this much longer is dropped and cooled down so another peer
+/// can take its place (60 s total silence).
+const SNUB_DROP_AFTER: Duration = Duration::from_secs(30);
+/// While downloading at `peer_cap()` with ready replacements in the pool, a peer that keeps
+/// choking us with zero transfer for this long is swapped out for a fresh candidate.
+const CHOKE_SWAP_AFTER: Duration = Duration::from_secs(120);
+/// Minimum spacing between stalled-peer swaps so peer turnover stays smooth.
+const PEER_SWAP_INTERVAL: Duration = Duration::from_secs(15);
 
 impl Torrent {
     /// Called once startup finished and the torrent can talk to peers.
@@ -153,6 +159,7 @@ impl Torrent {
         self.expire_requests(now);
         self.refresh_all_interest();
         self.refill_all();
+        self.swap_stalled_peer(now);
         self.connect_more(now);
         if now.saturating_duration_since(self.last_rechoke) >= self.cfg.rechoke_interval.min(Duration::from_secs(10)) {
             self.rechoke(now);
@@ -248,6 +255,44 @@ impl Torrent {
             p.snubbed_at = Some(now);
         }
         for k in drop_keys {
+            self.disconnect(k);
+        }
+    }
+
+    /// While downloading at `peer_cap()` with ready replacement candidates waiting in `PeerPool`,
+    /// evict one snubbed or long-choked idle peer (at most once per [`PEER_SWAP_INTERVAL`]) so
+    /// dead/choking peers are smoothly swapped for live candidates.
+    fn swap_stalled_peer(&mut self, now: Instant) {
+        if !self.downloading
+            || self.upload_only_now()
+            || self.shutting_down
+            || self.checking
+            || self.sh.net.held()
+            || self.sh.proxy.held()
+        {
+            return;
+        }
+        let at_cap = self.peers.len() >= self.peer_cap() || (!self.sh.budget.has_room() && !self.peers.is_empty());
+        if !at_cap {
+            return;
+        }
+        if self.last_peer_swap.is_some_and(|t| now.saturating_duration_since(t) < PEER_SWAP_INTERVAL) {
+            return;
+        }
+        if !self.pool.has_ready(now, &self.addrs_in_use, &self.banned.ips, false) {
+            return;
+        }
+        let candidates = self.peers.iter().map(|(&key, p)| SwapCandidate {
+            key,
+            connected: p.connected,
+            peer_choking: p.peer_choking,
+            down_rate: p.down.per_sec,
+            up_rate: p.up.per_sec,
+            snubbed_at: p.snubbed_at,
+            choked_since: p.choked_since,
+        });
+        if let Some(k) = pick_swap_victim(candidates, now) {
+            self.last_peer_swap = Some(now);
             self.disconnect(k);
         }
     }
@@ -1183,4 +1228,101 @@ pub(crate) fn staging_has_data_files(dir: &std::path::Path) -> bool {
         }
     }
     false
+}
+
+#[derive(Clone, Copy)]
+struct SwapCandidate {
+    key: u32,
+    connected: bool,
+    peer_choking: bool,
+    down_rate: f64,
+    up_rate: f64,
+    snubbed_at: Option<Instant>,
+    choked_since: Option<Instant>,
+}
+
+/// Choose one stalled peer to evict when downloading at connection cap and ready candidates are waiting:
+/// oldest snubbed zero-rate peer first, else longest-choked (`>= CHOKE_SWAP_AFTER`) zero-rate peer.
+fn pick_swap_victim(candidates: impl IntoIterator<Item = SwapCandidate>, now: Instant) -> Option<u32> {
+    let mut best_snub: Option<(Instant, u32)> = None;
+    let mut best_choke: Option<(Instant, u32)> = None;
+    for c in candidates {
+        if !c.connected || c.down_rate != 0.0 || c.up_rate != 0.0 {
+            continue;
+        }
+        if let Some(at) = c.snubbed_at
+            && best_snub.is_none_or(|(t, k)| (at, c.key) < (t, k))
+        {
+            best_snub = Some((at, c.key));
+        } else if c.peer_choking
+            && let Some(at) = c.choked_since
+            && now.saturating_duration_since(at) >= CHOKE_SWAP_AFTER
+            && best_choke.is_none_or(|(t, k)| (at, c.key) < (t, k))
+        {
+            best_choke = Some((at, c.key));
+        }
+    }
+    best_snub.or(best_choke).map(|(_, k)| k)
+}
+
+#[cfg(test)]
+mod swap_tests {
+    use super::*;
+
+    /// Failure: a downloading torrent at its connection cap with idle choking peers never rotates
+    /// them out for ready candidates, or evicts an actively uploading/freshly-choked peer instead of
+    /// the oldest snubbed or long-choked zero-rate peer.
+    #[test]
+    fn swap_victim_prefers_oldest_snubbed_then_longest_choked_and_spares_active_peers() {
+        let base = Instant::now();
+        let now = base + Duration::from_secs(300);
+
+        let mk = |key, connected, peer_choking, down_rate, up_rate, snubbed_at, choked_since| SwapCandidate {
+            key,
+            connected,
+            peer_choking,
+            down_rate,
+            up_rate,
+            snubbed_at,
+            choked_since,
+        };
+
+        // Actively uploading or recently choked (< CHOKE_SWAP_AFTER) or still dialing: never evicted.
+        assert_eq!(
+            pick_swap_victim(
+                [
+                    mk(1, false, true, 0.0, 0.0, None, Some(base)),
+                    mk(2, true, true, 0.0, 50_000.0, None, Some(base)),
+                    mk(3, true, true, 0.0, 0.0, None, Some(now - Duration::from_secs(60))),
+                ],
+                now,
+            ),
+            None
+        );
+
+        // Among long-choked zero-rate peers, pick the one choked the longest.
+        assert_eq!(
+            pick_swap_victim(
+                [
+                    mk(10, true, true, 0.0, 0.0, None, Some(now - Duration::from_secs(150))),
+                    mk(11, true, true, 0.0, 0.0, None, Some(now - Duration::from_secs(240))),
+                ],
+                now,
+            ),
+            Some(11)
+        );
+
+        // Any snubbed zero-rate peer takes priority over a long-choked peer, oldest snubbed first.
+        assert_eq!(
+            pick_swap_victim(
+                [
+                    mk(11, true, true, 0.0, 0.0, None, Some(now - Duration::from_secs(290))),
+                    mk(20, true, false, 0.0, 0.0, Some(now - Duration::from_secs(20)), None),
+                    mk(21, true, false, 0.0, 0.0, Some(now - Duration::from_secs(45)), None),
+                ],
+                now,
+            ),
+            Some(21)
+        );
+    }
 }

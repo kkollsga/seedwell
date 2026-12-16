@@ -1235,3 +1235,243 @@ async fn finished_partial_seed_demotes_from_hot_to_cold_when_idle() {
     })
     .await;
 }
+
+fn full_bitfield_msg(piece_count: u32) -> Vec<u8> {
+    let pieces = piece_count as usize;
+    let byte_len = pieces.div_ceil(8);
+    let mut bf = vec![0xFFu8; byte_len];
+    let rem = pieces % 8;
+    if rem != 0 {
+        bf[byte_len - 1] = 0xFFu8 << (8 - rem);
+    }
+    let mut msg = Vec::with_capacity(5 + byte_len);
+    msg.extend(((1 + byte_len) as u32).to_be_bytes());
+    msg.push(5); // Bitfield
+    msg.extend(&bf);
+    msg
+}
+
+/// Failure: when downloading at `max_connections_per_torrent = 1`, a peer that accepts the handshake
+/// and then fails/drops (`Close::Eof`) must immediately give up its slot so the engine dials the
+/// next queued seeder and completes the download without stalling.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_peer_at_connection_cap_is_immediately_swapped_for_queued_seeder() {
+    let t = standard_torrent(64 * 1024, None, false, 145);
+    let seeder = node(|_| {}).await;
+    t.write_to(seeder.dir.path());
+    seeder.h.add_torrent_file(t.bytes.clone(), AddOptions::default()).await.unwrap();
+    wait_done(&seeder, &t.id, 30).await;
+
+    // A peer that completes the handshake, claims a full bitfield while choking us, and then drops.
+    let flaky = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let flaky_addr = flaky.local_addr().unwrap();
+    let tid = t.id;
+    let piece_count = t.pieces;
+    let flaky_task = tokio::spawn(async move {
+        let Ok((mut s, _)) = flaky.accept().await else { return };
+        let mut theirs = [0u8; 68];
+        if s.read_exact(&mut theirs).await.is_err() {
+            return;
+        }
+        let mut hs = Vec::with_capacity(68);
+        hs.push(19);
+        hs.extend(b"BitTorrent protocol");
+        hs.extend([0u8; 8]);
+        hs.extend(tid);
+        hs.extend(*b"-FL0001-flakypeer001");
+        if s.write_all(&hs).await.is_err() {
+            return;
+        }
+        let _ = s.write_all(&full_bitfield_msg(piece_count)).await;
+        // Wait for `interested` (or brief delay), then abruptly drop the connection.
+        let mut buf = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(2), read_msg(&mut s, &mut buf)).await;
+        drop(s);
+    });
+
+    let leech = node(|c| {
+        c.max_connections_per_torrent = 1;
+    })
+    .await;
+    leech
+        .h
+        .add_torrent_file(
+            t.bytes.clone(),
+            AddOptions { peers: vec![flaky_addr, seeder.addr()], ..AddOptions::default() },
+        )
+        .await
+        .unwrap();
+    wait_done(&leech, &t.id, 20).await;
+    t.verify(leech.dir.path(), &[]);
+    let _ = flaky_task.await;
+}
+
+/// Failure: a non-Fast peer that unchokes us, accepts block requests, and then sends `Choke`
+/// without answering previously left those blocks unassigned until the next 1 s tick instead of
+/// immediately reassigning them to another unchoked peer (`refill_all` in `on_choked`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn choke_from_non_fast_peer_immediately_reassigns_blocks_to_other_seeder() {
+    let t = make_torrent(&TorrentSpec {
+        name: "choke-reassign",
+        piece_len: 32 * 1024,
+        files: &[("data.bin", 128 * 1024)],
+        private: false,
+        announce: None,
+        seed: 146,
+    });
+
+    // Helper: minimal raw peer that advertises ONLY piece 0 (so the 4-piece torrent stays out of
+    // endgame and the second peer cannot receive duplicate requests before `choker` chokes).
+    let have_piece_0: [u8; 9] = [0, 0, 0, 5, 4, 0, 0, 0, 0];
+
+    // 1. `choker` (non-Fast) takes the piece-0 block requests, waits for `helper` to connect,
+    // then sends `Choke` while keeping its socket open.
+    let choker = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let choker_addr = choker.local_addr().unwrap();
+    let tid = t.id;
+    let (got_req_tx, got_req_rx) = tokio::sync::oneshot::channel::<()>();
+    let (do_choke_tx, do_choke_rx) = tokio::sync::oneshot::channel::<()>();
+    let choker_task = tokio::spawn(async move {
+        let Ok((mut s, _)) = choker.accept().await else { return };
+        let mut theirs = [0u8; 68];
+        if s.read_exact(&mut theirs).await.is_err() {
+            return;
+        }
+        let mut hs = Vec::with_capacity(68);
+        hs.push(19);
+        hs.extend(b"BitTorrent protocol");
+        hs.extend([0u8; 8]); // No Fast extension
+        hs.extend(tid);
+        hs.extend(*b"-CH0001-chokerpeer01");
+        if s.write_all(&hs).await.is_err() {
+            return;
+        }
+        let _ = s.write_all(&have_piece_0).await;
+        let _ = s.write_all(&[0, 0, 0, 1, 1]).await; // Unchoke
+        let mut buf = Vec::new();
+        let mut got_req_tx = Some(got_req_tx);
+        let _ = tokio::time::timeout(Duration::from_secs(10), async {
+            while let Ok(Some((id, _))) = read_msg(&mut s, &mut buf).await {
+                if id == 6 {
+                    if let Some(tx) = got_req_tx.take() {
+                        let _ = tx.send(());
+                    }
+                    break;
+                }
+            }
+        })
+        .await;
+        let _ = do_choke_rx.await;
+        let _ = s.write_all(&[0, 0, 0, 1, 0]).await; // Choke without serving blocks
+        // Keep the socket open so reassignment must happen via `on_choked`, not peer close.
+        tokio::time::sleep(Duration::from_secs(15)).await;
+    });
+
+    // 2. `helper` advertises ONLY piece 0 and unchokes; once `choker` sends `Choke`, `helper`
+    // must receive the reassigned `Request` for piece 0.
+    let helper = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let helper_addr = helper.local_addr().unwrap();
+    let (helper_ready_tx, helper_ready_rx) = tokio::sync::oneshot::channel::<()>();
+    let (reassigned_tx, reassigned_rx) = tokio::sync::oneshot::channel::<u32>();
+    let helper_task = tokio::spawn(async move {
+        let Ok((mut s, _)) = helper.accept().await else { return };
+        let mut theirs = [0u8; 68];
+        if s.read_exact(&mut theirs).await.is_err() {
+            return;
+        }
+        let mut hs = Vec::with_capacity(68);
+        hs.push(19);
+        hs.extend(b"BitTorrent protocol");
+        hs.extend([0u8; 8]);
+        hs.extend(tid);
+        hs.extend(*b"-HP0001-helperpeer01");
+        if s.write_all(&hs).await.is_err() {
+            return;
+        }
+        let _ = s.write_all(&have_piece_0).await;
+        let _ = s.write_all(&[0, 0, 0, 1, 1]).await; // Unchoke
+        let _ = helper_ready_tx.send(());
+        let mut buf = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(10), async {
+            while let Ok(Some((id, len))) = read_msg(&mut s, &mut buf).await {
+                if id == 6 && len >= 13 {
+                    let piece = u32::from_be_bytes(buf[1..5].try_into().unwrap());
+                    let _ = reassigned_tx.send(piece);
+                    break;
+                }
+            }
+        })
+        .await;
+    });
+
+    let leech = node(|_| {}).await;
+    leech
+        .h
+        .add_torrent_file(t.bytes.clone(), AddOptions { peers: vec![choker_addr], ..AddOptions::default() })
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), got_req_rx)
+        .await
+        .expect("choker never received a block request")
+        .unwrap();
+    leech.h.add_peers(t.id, vec![helper_addr]);
+    tokio::time::timeout(Duration::from_secs(10), helper_ready_rx)
+        .await
+        .expect("helper never connected")
+        .unwrap();
+    wait_for("both choker and helper connected", 10, || async {
+        (leech.row(&t.id).await?.peers == 2).then_some(())
+    })
+    .await;
+    let _ = do_choke_tx.send(());
+    let reassigned_piece = tokio::time::timeout(Duration::from_secs(10), reassigned_rx)
+        .await
+        .expect("helper never received reassigned request after choke")
+        .unwrap();
+    assert_eq!(reassigned_piece, 0);
+    choker_task.abort();
+    helper_task.abort();
+}
+
+/// Failure: a seeder that announces 100% completion via a full `Bitfield` (without Fast `HaveAll`
+/// or BEP 21 `upload_only`, like rTorrent/libTorrent 0.13.x) previously reported `seeds == 0` in
+/// the torrent row snapshot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn full_bitfield_seeder_without_have_all_is_counted_as_seed() {
+    let t = standard_torrent(64 * 1024, None, false, 147);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let peer_addr = listener.local_addr().unwrap();
+    let tid = t.id;
+    let piece_count = t.pieces;
+    let fake_seed = tokio::spawn(async move {
+        let Ok((mut s, _)) = listener.accept().await else { return };
+        let mut theirs = [0u8; 68];
+        if s.read_exact(&mut theirs).await.is_err() {
+            return;
+        }
+        let mut hs = Vec::with_capacity(68);
+        hs.push(19);
+        hs.extend(b"BitTorrent protocol");
+        hs.extend([0u8; 8]); // No Fast, no BEP 10
+        hs.extend(tid);
+        hs.extend(*b"-lt0D80-bitfieldseed");
+        if s.write_all(&hs).await.is_err() {
+            return;
+        }
+        let _ = s.write_all(&full_bitfield_msg(piece_count)).await;
+        tokio::time::sleep(Duration::from_secs(15)).await;
+    });
+
+    let leech = node(|_| {}).await;
+    leech
+        .h
+        .add_torrent_file(t.bytes.clone(), AddOptions { peers: vec![peer_addr], ..AddOptions::default() })
+        .await
+        .unwrap();
+    wait_for("full bitfield peer counted as seed", 10, || async {
+        let row = leech.row(&t.id).await?;
+        (row.peers == 1 && row.seeds == 1).then_some(())
+    })
+    .await;
+    fake_seed.abort();
+}

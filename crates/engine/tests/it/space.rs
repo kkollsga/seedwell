@@ -212,10 +212,10 @@ async fn downloads_that_stop_for_room_are_told_once_per_window_and_not_at_their_
     c.write_to(seeder.dir.path());
     seeder.h.add_torrent_file(b.bytes.clone(), AddOptions::default()).await.unwrap();
     seeder.h.add_torrent_file(c.bytes.clone(), AddOptions::default()).await.unwrap();
-    let window = Duration::from_secs(8);
+    let suppress_window = Duration::from_secs(60);
     let n = node(|cfg| {
         room(100_000_000)(cfg);
-        cfg.space_notice_every = window;
+        cfg.space_notice_every = suppress_window;
     })
     .await;
     let mut ev = n.h.subscribe();
@@ -259,15 +259,23 @@ async fn downloads_that_stop_for_room_are_told_once_per_window_and_not_at_their_
         wait_for("the second stop", 10, || async { n.row(&t.id).await.filter(|r| r.hold_note.is_some()) }).await;
     }
     tokio::time::sleep(Duration::from_millis(500)).await;
-    assert!(first.elapsed() < window, "the machine was too slow for the window to mean anything: {:?}", first.elapsed());
+    assert!(
+        first.elapsed() < suppress_window,
+        "the machine was too slow for the window to mean anything: {:?}",
+        first.elapsed()
+    );
     assert!(told(&mut ev).is_empty(), "a stop within the window is not told again");
 
     // Past the window, running again and stopped again: told again.
-    n.h.update_config(|c| c.smart_add.free_space_override = Some(R + 100_000_000));
+    let short_window = Duration::from_secs(1);
+    n.h.update_config(move |c| {
+        c.space_notice_every = short_window;
+        c.smart_add.free_space_override = Some(R + 100_000_000);
+    });
     for t in [&a, &b] {
         receives(&n, &t.id, "running again after the window").await;
     }
-    tokio::time::sleep(window.saturating_sub(first.elapsed())).await;
+    tokio::time::sleep(short_window.saturating_sub(first.elapsed())).await;
     n.h.update_config(|c| c.smart_add.free_space_override = Some(R));
     let end = Instant::now() + Duration::from_secs(10);
     while told(&mut ev).is_empty() {

@@ -152,6 +152,7 @@ impl Torrent {
                 last_block: now,
                 last_have: None,
                 last_unchoked: None,
+                choked_since: Some(now),
                 snubbed_at: None,
                 strikes: 0,
                 client: None,
@@ -278,6 +279,7 @@ impl Torrent {
             PeerEvent::Unchoked => {
                 if let Some(p) = self.peers.get_mut(&key) {
                     p.peer_choking = false;
+                    p.choked_since = None;
                 }
                 self.fill_requests(key);
             }
@@ -316,7 +318,9 @@ impl Torrent {
                 if let Some(p) = self.peers.get_mut(&key) {
                     p.upload_only = v;
                 }
-                self.drop_if_redundant(key);
+                if !self.drop_if_redundant(key) {
+                    self.publish_peer_counts();
+                }
             }
             PeerEvent::MetaRequest(p) => self.on_meta_request(key, p),
             PeerEvent::MetaData { piece, total, data } => self.on_meta_data(key, piece, total, &data),
@@ -331,6 +335,13 @@ impl Torrent {
     fn on_connected(&mut self, key: PeerKey, peer_id: [u8; 20], reserved: seedwell_wire::Reserved, utp: bool) {
         self.sh.net.alive();
         if self.banned.ids.contains(&peer_id) {
+            if let Some(p) = self.peers.get(&key) {
+                let addr = p.addr;
+                if self.banned.addrs.len() < MAX_BANNED {
+                    self.banned.addrs.insert(addr);
+                }
+                self.pool.forget(&addr);
+            }
             self.disconnect(key);
             return;
         }
@@ -404,7 +415,11 @@ impl Torrent {
             }
             p.peer_id = peer_id;
             p.fast = fast;
-            p.connected_at = Instant::now();
+            let now = Instant::now();
+            p.connected_at = now;
+            if p.peer_choking {
+                p.choked_since = Some(now);
+            }
         }
         if !self.send(key, PeerCmd::Welcome(Box::new(Welcome { have, allowed_fast, num_pieces: n }))) {
             self.disconnect(key);
@@ -449,20 +464,30 @@ impl Torrent {
             self.meta_offer(key);
             self.meta_request_more();
         }
-        self.drop_if_redundant(key);
+        if !self.drop_if_redundant(key) && upload_only {
+            self.publish_peer_counts();
+        }
     }
 
     fn on_choked(&mut self, key: PeerKey) {
         let Some(p) = self.peers.get_mut(&key) else { return };
         p.peer_choking = true;
+        p.choked_since.get_or_insert_with(Instant::now);
+        let mut reassigned = false;
         if !p.fast {
             // Without Fast a choke silently drops our queue.
             let lost: Vec<BlockRequest> = std::mem::take(&mut p.inflight);
-            if let Some(pk) = self.meta.as_mut().and_then(|m| m.picker.as_mut()) {
+            if !lost.is_empty()
+                && let Some(pk) = self.meta.as_mut().and_then(|m| m.picker.as_mut())
+            {
                 for r in lost {
                     pk.request_lost(r);
                 }
+                reassigned = true;
             }
+        }
+        if reassigned {
+            self.refill_all();
         }
     }
 
@@ -490,18 +515,26 @@ impl Torrent {
         if self.drop_if_redundant(key) {
             return;
         }
+        self.publish_peer_counts();
         self.update_interest(key);
         self.fill_requests(key);
     }
 
     fn on_have(&mut self, key: PeerKey, piece: u32) {
         let Some(m) = self.meta.as_mut() else { return };
-        if piece >= m.piece_count {
+        let piece_count = m.piece_count;
+        if piece >= piece_count {
             self.strike(key, 1);
             return;
         }
         let Some(p) = self.peers.get_mut(&key) else { return };
         p.last_have = Some(Instant::now());
+        let was_complete = match &p.have {
+            PeerHave::All => true,
+            PeerHave::Set(b) => b.is_complete(),
+            PeerHave::Count(n) => piece_count > 0 && *n >= piece_count,
+            PeerHave::Unknown => false,
+        };
         match (&mut p.have, m.picker.as_mut()) {
             (PeerHave::All, _) => {}
             (PeerHave::Set(b), Some(pk)) => {
@@ -515,13 +548,13 @@ impl Torrent {
                 return;
             }
             (h @ PeerHave::Unknown, Some(pk)) => {
-                let mut b = Bitfield::new(m.piece_count);
+                let mut b = Bitfield::new(piece_count);
                 b.set(piece);
                 pk.peer_have(piece);
                 *h = PeerHave::Set(b);
             }
             (h @ PeerHave::Count(_), Some(pk)) => {
-                let mut b = Bitfield::new(m.piece_count);
+                let mut b = Bitfield::new(piece_count);
                 b.set(piece);
                 pk.peer_have(piece);
                 *h = PeerHave::Set(b);
@@ -529,8 +562,17 @@ impl Torrent {
             (h @ PeerHave::Unknown, None) => *h = PeerHave::Count(1),
             (_, None) => {}
         }
+        let now_complete = match &p.have {
+            PeerHave::All => true,
+            PeerHave::Set(b) => b.is_complete(),
+            PeerHave::Count(n) => piece_count > 0 && *n >= piece_count,
+            PeerHave::Unknown => false,
+        };
         if self.drop_if_redundant(key) {
             return;
+        }
+        if !was_complete && now_complete {
+            self.publish_peer_counts();
         }
         self.update_interest(key);
         self.fill_requests(key);
@@ -567,6 +609,7 @@ impl Torrent {
         if self.drop_if_redundant(key) {
             return;
         }
+        self.publish_peer_counts();
         self.update_interest(key);
         self.fill_requests(key);
     }
@@ -658,6 +701,9 @@ impl Torrent {
         let Some(p) = self.peers.get(&key) else { return false };
         if !self.peer_redundant(p) {
             return false;
+        }
+        if !p.incoming {
+            self.pool.mark_seed(p.addr);
         }
         if let Some(a) = p.listen_addr {
             self.pool.mark_seed(a);
@@ -856,6 +902,14 @@ impl Torrent {
                 }
             }
             if accepted_new {
+                if let Some(p) = self.peers.get(&key) {
+                    if !p.incoming {
+                        self.pool.clear_fail(p.addr);
+                    }
+                    if let Some(la) = p.listen_addr {
+                        self.pool.clear_fail(la);
+                    }
+                }
                 let c = self.contrib.entry(piece).or_default();
                 if !c.contains(&key) && c.len() < 8 {
                     c.push(key);
@@ -947,21 +1001,65 @@ impl Torrent {
             self.no_redial(p.peer_id, now);
             Vec::new()
         };
+        let upload_only = self.upload_only_now();
+        let direct_dropped_for_proxy = !p.incoming
+            && self.sh.proxy.on()
+            && p.shared.route.load(Ordering::Relaxed) == crate::peer::ROUTE_DIRECT;
         match why {
             // Dialled again at once by `after_duplicate`: no strike for this close.
             _ if taken.contains(&p.addr) => {}
-            Close::Storage(_) | Close::Local => {}
-            // The tracker handed us our own address: never dial it again.
-            Close::Handshake("connected to ourselves") if !p.incoming => self.pool.forget(&p.addr),
+            // Actor shutting down: no retry bookkeeping needed.
+            _ if self.shutting_down => {}
+            // The tracker handed us our own address or wrong torrent: never dial it again.
+            Close::Handshake("connected to ourselves" | "wrong info hash") if !p.incoming => self.pool.forget(&p.addr),
             _ if self.is_banned(p.addr) => {}
+            // Local storage failure was our disk, not the peer.
+            Close::Storage(_) if !p.incoming => self.pool.requeue(p.addr),
             // An outage (SPEC 7C.4c): the dial failed because of the network, not the peer. The
             // address is kept without a strike and tried again when the network is back.
             _ if !p.incoming && !connected && self.sh.net.held() => self.pool.requeue(p.addr),
             // The proxy is not working (SPEC §7H): the same, the peer is not to blame.
             _ if !p.incoming && !connected && self.sh.proxy.held() => self.pool.requeue(p.addr),
-            _ if !connected => self.pool.retry_later(p.addr, Duration::from_secs(30), now),
-            Close::Eof | Close::Io(_) | Close::Timeout if !p.incoming => {
-                self.pool.retry_later(p.addr, Duration::from_secs(60), now)
+            // Aborted before connect (e.g. `drop_a_dial` making room for an incoming peer) or
+            // direct peer dropped because proxy was turned on: requeue without a strike.
+            Close::Local if !p.incoming && (!connected || direct_dropped_for_proxy) => self.pool.requeue(p.addr),
+            // Local disconnect (snub drop, choke swap, tier trim): keep retryable with cooldown
+            // instead of stranding the address in `known` with an empty `queue`. Intentionally
+            // dropped redundant seeds stay parked in `seeds` until we want pieces again.
+            // While upload-only, forget after MAX_ATTEMPTS so idle/evicted peers don't fill `known`.
+            Close::Local => {
+                if !p.dup_closed && !(upload_only && (self.pool.is_seed(&p.addr) || self.peer_redundant(&p))) {
+                    if !p.incoming {
+                        self.pool.retry_later(p.addr, Duration::from_secs(120), now, upload_only);
+                    } else if !upload_only
+                        && let Some(la) = p.listen_addr
+                        && !taken.contains(&la)
+                        && !self.is_banned(la)
+                    {
+                        self.pool.retry_later(la, Duration::from_secs(120), now, false);
+                    }
+                }
+            }
+            // Dial never connected: retry with backoff and forget after MAX_ATTEMPTS.
+            _ if !connected && !p.incoming => self.pool.retry_later(p.addr, Duration::from_secs(30), now, true),
+            // Connected peer closed: while downloading, keep in the pool with capped backoff
+            // (never permanently lost between long tracker intervals) and remember incoming
+            // seeders' listen ports so we can dial them back if they drop. While upload-only,
+            // forget after MAX_ATTEMPTS so silent remote seeds do not saturate `known`.
+            Close::Eof | Close::Io(_) | Close::Timeout => {
+                if !p.incoming {
+                    self.pool.retry_later(p.addr, Duration::from_secs(60), now, upload_only);
+                } else if !upload_only
+                    && let Some(la) = p.listen_addr
+                    && !taken.contains(&la)
+                    && !self.is_banned(la)
+                {
+                    self.pool.retry_later(la, Duration::from_secs(60), now, false);
+                }
+            }
+            // Unbanned protocol error after connect: cool down and eventually forget if persistent.
+            Close::Protocol(_) if !p.incoming => {
+                self.pool.retry_later(p.addr, Duration::from_secs(120), now, true);
             }
             _ => {}
         }
@@ -1166,11 +1264,21 @@ impl Torrent {
     }
 
     pub(super) fn publish_peer_counts(&self) {
+        let piece_count = self.meta.as_ref().map_or(0, |m| m.piece_count);
         let connected = self.peers.values().filter(|p| p.connected).count();
         let seeds = self
             .peers
             .values()
-            .filter(|p| p.connected && (p.upload_only || matches!(p.have, PeerHave::All)))
+            .filter(|p| {
+                p.connected
+                    && (p.upload_only
+                        || match &p.have {
+                            PeerHave::All => true,
+                            PeerHave::Set(b) => b.is_complete(),
+                            PeerHave::Count(n) => piece_count > 0 && *n >= piece_count,
+                            PeerHave::Unknown => false,
+                        })
+            })
             .count();
         self.live.peers.store(connected as u32, Ordering::Relaxed);
         self.live.seeds.store(seeds as u32, Ordering::Relaxed);
