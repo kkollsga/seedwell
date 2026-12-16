@@ -59,41 +59,45 @@ pub(crate) fn looks_like(b: &[u8]) -> bool {
 }
 
 /// The system's fonts, loaded once (text in an SVG is drawn with them).
-fn fonts() -> Arc<usvg::fontdb::Database> {
-    static FONTS: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
-    FONTS
-        .get_or_init(|| {
-            let mut db = usvg::fontdb::Database::new();
-            db.load_system_fonts();
-            Arc::new(db)
-        })
-        .clone()
+fn fonts() -> &'static usvg::FontdbResolver {
+    static FONTS: OnceLock<usvg::FontdbResolver> = OnceLock::new();
+    FONTS.get_or_init(|| {
+        let mut db = usvg::fontdb::Database::new();
+        db.load_system_fonts();
+        let db = Arc::new(db);
+        usvg::FontdbResolver::new(move || db)
+    })
 }
 
-fn options() -> usvg::Options<'static> {
-    let mut o = usvg::Options { resources_dir: None, fontdb: fonts(), ..usvg::Options::default() };
-    o.image_href_resolver = usvg::ImageHrefResolver {
-        resolve_data: Box::new(|mime: &str, data: Arc<Vec<u8>>, _: &usvg::Options| {
-            // Raster images inside the SVG only: never another SVG.
-            let kind = match mime {
-                "image/png" => Some(crate::Kind::Png),
-                "image/jpg" | "image/jpeg" => Some(crate::Kind::Jpeg),
-                "image/gif" => Some(crate::Kind::Gif),
-                "image/webp" => Some(crate::Kind::Webp),
-                _ => crate::sniff(&data).filter(|k| *k != crate::Kind::Svg),
-            };
-            match kind.filter(|k| crate::sniff(&data) == Some(*k)) {
-                Some(crate::Kind::Png) => Some(usvg::ImageKind::PNG(data)),
-                Some(crate::Kind::Jpeg) => Some(usvg::ImageKind::JPEG(data)),
-                Some(crate::Kind::Gif) => Some(usvg::ImageKind::GIF(data)),
-                Some(crate::Kind::Webp) => Some(usvg::ImageKind::WEBP(data)),
-                _ => None,
-            }
-        }),
-        // A file path or a URL: never read.
-        resolve_string: Box::new(|_: &str, _: &usvg::Options| None),
-    };
-    o
+fn options() -> usvg::Options {
+    usvg::Options { resources_dir: None, ..usvg::Options::default() }
+}
+
+fn resolvers() -> usvg::Resolvers<'static> {
+    usvg::Resolvers {
+        image_href: usvg::ImageHrefResolver {
+            resolve_data: Box::new(|mime: &str, data: Arc<Vec<u8>>, _: &usvg::Options, _: &usvg::Resolvers| {
+                // Raster images inside the SVG only: never another SVG.
+                let kind = match mime {
+                    "image/png" => Some(crate::Kind::Png),
+                    "image/jpg" | "image/jpeg" => Some(crate::Kind::Jpeg),
+                    "image/gif" => Some(crate::Kind::Gif),
+                    "image/webp" => Some(crate::Kind::Webp),
+                    _ => crate::sniff(&data).filter(|k| *k != crate::Kind::Svg),
+                };
+                match kind.filter(|k| crate::sniff(&data) == Some(*k)) {
+                    Some(crate::Kind::Png) => Some(usvg::ImageKind::PNG(data)),
+                    Some(crate::Kind::Jpeg) => Some(usvg::ImageKind::JPEG(data)),
+                    Some(crate::Kind::Gif) => Some(usvg::ImageKind::GIF(data)),
+                    Some(crate::Kind::Webp) => Some(usvg::ImageKind::WEBP(data)),
+                    _ => None,
+                }
+            }),
+            // A file path or a URL: never read.
+            resolve_string: Box::new(|_: &str, _: &usvg::Options, _: &usvg::Resolvers| None),
+        },
+        font: fonts(),
+    }
 }
 
 /// Checks the text before it is parsed.
@@ -130,7 +134,7 @@ fn draw(b: &[u8], side: u32) -> Result<(u32, u32, RgbaImage), MediaError> {
 }
 
 fn draw_now(b: &[u8], side: u32) -> Result<(u32, u32, RgbaImage), MediaError> {
-    let tree = usvg::Tree::from_data(b, &options()).map_err(|e| MediaError::Svg(e.to_string()))?;
+    let tree = usvg::Tree::from_data(b, &options(), &resolvers()).map_err(|e| MediaError::Svg(e.to_string()))?;
     let size = tree.size();
     let (w, h) = (size.width(), size.height());
     if !(w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0) {
