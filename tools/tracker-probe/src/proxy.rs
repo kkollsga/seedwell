@@ -116,6 +116,9 @@ pub fn route(path: &str) -> Option<(&str, &str)> {
     matches!(kind, "announce" | "scrape").then_some((id, kind))
 }
 
+// hyper-rustls 0.27.11 deprecated with_webpki_roots in favor of explicit CryptoProvider (aws-lc-rs);
+// Seedwell uses ring deliberately for cross-platform builds without CMake/NASM.
+#[allow(deprecated)]
 fn make_client() -> Upstream {
     let connector = HttpsConnectorBuilder::new().with_webpki_roots().https_or_http().enable_http1().build();
     Client::builder(TokioExecutor::new()).pool_idle_timeout(Duration::from_secs(30)).build(connector)

@@ -100,6 +100,9 @@ impl Net {
         http.enforce_http(false); // https is handled by the wrapping connector
         http.set_connect_timeout(Some(cfg.connect_timeout));
         http.set_nodelay(true);
+        // hyper-rustls 0.27.11 deprecated with_webpki_roots in favor of explicit CryptoProvider (aws-lc-rs);
+        // Seedwell uses ring deliberately for cross-platform builds without CMake/NASM.
+        #[allow(deprecated)]
         let https = HttpsConnectorBuilder::new()
             .with_webpki_roots()
             .https_or_http()
@@ -133,6 +136,7 @@ impl Net {
             return c.clone();
         }
         let conn = SocksConnector { proxy: Arc::new(proxy.clone()), timeout: self.cfg.connect_timeout };
+        #[allow(deprecated)]
         let https = HttpsConnectorBuilder::new().with_webpki_roots().https_or_http().enable_http1().wrap_connector(conn);
         let c = Client::builder(TokioExecutor::new())
             .pool_idle_timeout(Duration::from_secs(60))

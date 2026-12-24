@@ -79,6 +79,9 @@ pub async fn request_small(req: SmallRequest, version: &str, max_bytes: usize, t
     http.enforce_http(false);
     http.set_connect_timeout(Some(timeout));
     http.set_nodelay(true);
+    // hyper-rustls 0.27.11 deprecated with_webpki_roots in favor of explicit CryptoProvider (aws-lc-rs);
+    // Seedwell uses ring deliberately for cross-platform builds without CMake/NASM.
+    #[allow(deprecated)]
     let https = hyper_rustls::HttpsConnectorBuilder::new().with_webpki_roots().https_or_http().enable_http1().wrap_connector(http);
     let client: Client<_, Full<Bytes>> = Client::builder(TokioExecutor::new()).pool_max_idle_per_host(0).build(https);
     let version: String = version.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+')).collect();
