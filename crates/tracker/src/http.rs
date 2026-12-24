@@ -266,6 +266,9 @@ impl Service<Uri> for Dialer {
 type Conn = HttpsConnector<Dialer>;
 type HClient = Client<Conn, Empty<Bytes>>;
 
+// hyper-rustls 0.27.11 deprecated with_webpki_roots in favor of explicit CryptoProvider (aws-lc-rs);
+// Seedwell uses ring deliberately for cross-platform builds without CMake/NASM.
+#[allow(deprecated)]
 fn finish_client(cfg: &HttpConfig, dialer: Dialer) -> HClient {
     let https = HttpsConnectorBuilder::new()
         .with_webpki_roots()
