@@ -165,11 +165,10 @@ pub fn chat_topic_line(topic: SyncTopic) -> String {
     topic_line(&topic)
 }
 
-/// A private conversation's line: "End-to-end encrypted" while connected directly (the only way a private message
-/// goes), else "Not connected".
+/// A private conversation's line: "Online" while connected directly, else "Not connected".
 #[uniffi::export]
 pub fn chat_direct_line(online: bool) -> String {
-    if online { "End-to-end encrypted" } else { "Not connected" }.into()
+    if online { "Online" } else { "Not connected" }.into()
 }
 
 /// A channel's unread messages under General: its total less its topics' (the core counts the total), never below
@@ -207,6 +206,10 @@ pub(crate) mod tests {
             waiting: None,
             gone: Vec::new(),
             group: None,
+            parent_channel_id: None,
+            encrypted: true,
+            waiting_for_key: false,
+            parent_removed_members: Vec::new(),
         }
     }
 
@@ -295,7 +298,7 @@ pub(crate) mod tests {
         nameless.messages = 1;
         assert_eq!(topic_line(&nameless), "Topic by an unnamed device · 1 message");
         assert_eq!(chat_direct_line(false), "Not connected");
-        assert_eq!(chat_direct_line(true), "End-to-end encrypted");
+        assert_eq!(chat_direct_line(true), "Online");
         let topics = [topic("a", "Team", 1), topic("b", "Team", 2)];
         assert_eq!(general_unread(&channel("Team", 2, 1, 5, false), &topics), 2);
         assert_eq!(general_unread(&channel("Team", 2, 1, 1, false), &topics), 0, "never below zero while the counts catch up");

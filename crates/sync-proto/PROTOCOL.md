@@ -108,7 +108,7 @@ removal request and its answer, 35 and 36) and changed no existing encoding.
 
 | type | message | fields |
 |---|---|---|
-| 1 | Hello | `protocol` varint (highest spoken) ‖ `client` str (`Seedwell 0.1.6`, ≤ 128 B) ‖ `device_name` str (≤ 64 characters) ‖ `min_protocol` varint ‖ `features` varint. Without the last two: `min_protocol = protocol`, `features = 0`. |
+| 1 | Hello | `protocol` varint (highest spoken) ‖ `client` str (`Seedwell 0.1.6`, ≤ 128 B) ‖ `device_name` str (≤ 64 characters) ‖ `min_protocol` varint ‖ `features` varint ‖ optional `x25519` (32 B, protocol 5). Without `min_protocol`/`features`: `min_protocol = protocol`, `features = 0`. |
 | 2 | Join | records of folders, each: `folder_id` (32) ‖ proofs (count ‖ n × proof, ≤ 8) ‖ `my_index_id` varint ‖ `your_index_id` varint ‖ `your_max_seq` varint |
 | 3 | Members | `folder_id` (32) ‖ records of statements (≤ 10 000). A statement this version cannot frame (a signer kind it does not know) is left out. |
 | 4 | Index | `folder_id` (32) ‖ `index_id` varint ‖ `full` bool ‖ records of index entries (≤ 1000, about 1 MiB) ‖ `done` bool (the last batch of a full send) |
@@ -617,6 +617,7 @@ What a later version may change, and how:
    | 4 | devices: the user's own devices (DevicesJoin, type 28; the sibling proof, kind 6); only a device with it is sent either | 0.1.13 |
    | 5 | blobs: images and files of channels and private messages by hash (BlobWant, type 29; BlobData, type 30); only a device with it is asked | 0.1.15 |
    | 6 | reach: answers ReachAsk (type 33) with ReachAnswer (type 34), a dial back that tells a device whether others can reach it (SPEC §7G.3); only a device with it is asked | 0.1.20 |
+   | 7 | blind store: opaque bounded storage and relay of encrypted sub-chat invitations, sub-chat ciphertext, encrypted blobs, and opt-in offline DMs across parent-channel peers (`BlindHave` 37, `BlindWant` 38, `BlindObjects` 39) without granting room keys or membership | 0.1.29 |
 
 5. **Breaking changes** raise `PROTOCOL`, the highest version spoken. The new build keeps `MIN_PROTOCOL` one
    behind for at least one release (N-1), so devices a release apart still sync at the older version, and
@@ -628,6 +629,7 @@ What a later version may change, and how:
    | 2 | 0.1.6 | the baseline |
    | 3 | 0.1.19 | unhashed file entries; StreamRequest (31), StreamData (32); response code 5 (changed) |
    | 4 | 0.1.20 | the owners' read only statement (kind 12): while it is on, only the owners' versions count; an admin's removal request (35) and its answer (36) |
+   | 5 | 0.1.29 | owner-managed encrypted room keys (`Body::RoomKey` kind 13), creator-authenticated private sub-chats (`Body::SubChat` kind 14), member X25519 keys (`Body::MemberKey` kind 15), fail-closed `MessageKind::Encrypted` (4), purpose-tagged v2 invitations, and blind storage (`FEATURE_BLIND_STORE`, types 37–39) |
 6. **Invitations and links** never grow: a new form is a new invitation version (the first byte of an
    invitation and of a link's payload).
 7. **Signed bytes** never change for an existing type: a new signed form needs a new domain string

@@ -35,7 +35,7 @@ $Repo = Split-Path $App -Parent
 $Exe = Join-Path $App 'bin\x64\Release\net10.0-windows10.0.19041.0\win-x64\Seedwell.exe'
 $Cli = Join-Path $Repo 'target\debug\seedwell.exe'
 $Fixtures = Join-Path $Repo 'crates\metainfo\tests\fixtures'
-$All = @('render', 'handoff', 'separate', 'gate', 'selection', 'keys', 'removal', 'info', 'alert', 'trash', 'choice', 'move', 'add', 'chat', 'dialogs', 'groups', 'syncinplace', 'clisettings', 'restart', 'newchannel', 'links', 'tray', 'scheme', 'rendezvous', 'follow', 'firewall', 'proxy', 'proxysecrets', 'navpane', 'listen', 'readonly', 'adminremove', 'folders', 'deleteguard', 'chatpage', 'chatslowdisk', 'platform', 'slowstart', 'damaged', 'notices', 'settingspage', 'requests', 'files', 'chooser', 'chooserlist', 'play', 'favorites', 'rules', 'contentrules', 'cloudfiles', 'ondemand', 'ondemandfetch', 'ondemandpin', 'ondemandchanges', 'ondemandsave', 'ondemandwrites', 'ondemandstale', 'ondemandfirst', 'ondemandbusy', 'startturns', 'shotturns', 'addbigfolder', 'timeleft', 'netdrive', 'sleepwake', 'hangwatch', 'shareopening', 'shellstarts', 'addlink', 'dialogfocus', 'focuswalk', 'leaks', 'notray', 'settingskeep', 'settings', 'quit')
+$All = @('render', 'quicksend', 'handoff', 'separate', 'gate', 'selection', 'keys', 'removal', 'info', 'alert', 'trash', 'choice', 'move', 'add', 'chat', 'dialogs', 'groups', 'syncinplace', 'clisettings', 'restart', 'newchannel', 'links', 'tray', 'scheme', 'rendezvous', 'follow', 'firewall', 'proxy', 'proxysecrets', 'navpane', 'listen', 'readonly', 'adminremove', 'folders', 'deleteguard', 'chatpage', 'chatslowdisk', 'platform', 'slowstart', 'damaged', 'notices', 'settingspage', 'requests', 'files', 'chooser', 'chooserlist', 'play', 'favorites', 'rules', 'contentrules', 'cloudfiles', 'ondemand', 'ondemandfetch', 'ondemandpin', 'ondemandchanges', 'ondemandsave', 'ondemandwrites', 'ondemandstale', 'ondemandfirst', 'ondemandbusy', 'startturns', 'shotturns', 'addbigfolder', 'timeleft', 'netdrive', 'sleepwake', 'hangwatch', 'shareopening', 'shellstarts', 'addlink', 'dialogfocus', 'focuswalk', 'leaks', 'notray', 'settingskeep', 'settings', 'quit')
 
 if ($Build) {
   & powershell -NoProfile -File (Join-Path $App 'build.ps1') -CoreProfile $CoreProfile | Out-Host
@@ -522,7 +522,7 @@ $checks.render = {
     if ($p.ExitCode -ne 0) { Fail "the $theme render ended with $($p.ExitCode): $(Get-Content "$dir\error-$theme.txt" -TotalCount 1) || $((Get-Content "$dir\logs\app.log" -ErrorAction SilentlyContinue | Where-Object { $_ -like '*ui stall*' -or $_ -like '*ui stutter*' }) -join ' || ')" }
   }
   $pictures = @(Get-ChildItem $dir -Filter *.png | ForEach-Object FullName)
-  foreach ($must in 'library-files-dark', 'library-files-light', 'library-files-clear-button-dark', 'library-files-clear-button-light', 'library-files-clear-confirm-dark', 'library-files-clear-confirm-light', 'menu-files-dark', 'library-chat-notes-dark', 'library-chat-notes-light', 'library-chat-hover-light', 'library-chat-reply-dark', 'chat-images-light', 'chat-gallery-dark', 'menu-dark', 'menu-sync-hover-dark', 'menu-sync-hover-light', 'menu-sync-confirm-light', 'row-menu-dark', 'remove-light', 'library-downloads-dark', 'library-info-light', 'library-removal-dark', 'library-foldersync-light', 'library-settings-dark', 'channel-menu-light', 'tray-menu-dark', 'new-channel-light', 'new-channel-join-dark', 'dialog-new-topic-dark', 'dialog-leave-light', 'dialog-agents-dark', 'library-foldersync-dark', 'foldersync-remove-light', 'add-folder-dark', 'add-folder-shared-light', 'edit-folder-dark', 'share-light', 'library-chat-dark', 'library-direct-light', 'chat-menu-dark', 'chat-files-light', 'prompt-add-request-dark', 'prompt-location-move-light', 'prompt-backlog-dark', 'settings-general-dark', 'settings-transfers-light', 'settings-folders-dark', 'settings-network-light', 'settings-agents-dark', 'settings-advanced-light', 'file-icons-dark', 'tray-both-32') {
+  foreach ($must in 'library-files-dark', 'library-files-light', 'library-files-clear-button-dark', 'library-files-clear-button-light', 'library-files-clear-confirm-dark', 'library-files-clear-confirm-light', 'menu-files-dark', 'library-chat-notes-dark', 'library-chat-notes-light', 'library-chat-hover-light', 'library-chat-reply-dark', 'chat-images-light', 'chat-gallery-dark', 'menu-dark', 'menu-sync-hover-dark', 'menu-sync-hover-light', 'menu-sync-confirm-light', 'row-menu-dark', 'remove-light', 'library-downloads-dark', 'library-info-light', 'library-removal-dark', 'library-foldersync-light', 'library-quicksend-light', 'library-quicksend-dark', 'library-settings-dark', 'channel-menu-light', 'tray-menu-dark', 'new-channel-light', 'new-channel-join-dark', 'dialog-new-topic-dark', 'dialog-leave-light', 'dialog-agents-dark', 'library-foldersync-dark', 'foldersync-remove-light', 'add-folder-dark', 'add-folder-shared-light', 'edit-folder-dark', 'share-light', 'library-chat-dark', 'library-direct-light', 'chat-menu-dark', 'chat-files-light', 'prompt-add-request-dark', 'prompt-location-move-light', 'prompt-backlog-dark', 'settings-general-dark', 'settings-transfers-light', 'settings-folders-dark', 'settings-network-light', 'settings-agents-dark', 'settings-advanced-light', 'file-icons-dark', 'tray-both-32') {
     if (-not (Test-Path "$dir\$must.png")) { Fail "missing $must.png" }
   }
   $pictures
@@ -1009,10 +1009,11 @@ $checks.dialogs = {
 # the core; a deleted group taking its channels with it. Shots: open, closed, holding the selection.
 $checks.groups = {
   $dir = New-State 'control'
-  $p = Start-App $dir -QaControl
+  $p = Start-App $dir -QaControl -extra @($fixture.debian)
   $pictures = New-Object Collections.Generic.List[string]
   try {
     WaitForSync $dir
+    WaitFor { List $dir | Where-Object { $_ -match 'Debian' } } 10000 'the torrent for Trackers section' | Out-Null
     function GroupCli([string[]]$words) { $o = (& $Cli --socket "$dir\state\control.sock" @words 2>&1) -join ' '; if ($LASTEXITCODE -ne 0) { Fail "seedwell $($words -join ' ') failed ($LASTEXITCODE): $o" }; $o }
     function Rows { (Qa $dir @('sidebar-rows')) -replace '^.*?rows ', '' -replace '; place .*$', '' }
     # Each name drawn exactly once, at the indent given (0: the plain list, 1: under a group).
@@ -1026,25 +1027,52 @@ $checks.groups = {
     GroupCli @('chat', 'new', 'QA-Channel') | Out-Null
     GroupCli @('chat', 'new', 'QA-Other') | Out-Null
     Qa $dir @('window') | Out-Null
-    # Torrents first, then subtle divider, quiet Folder Sync, and Chats collapsed by default (no channels drawn while closed).
-    $collapsed = WaitFor { $r = Rows; if ($r -match 'Downloads \| Sharing \| .*--- \| Folder Sync \| \[chats Chats closed\]') { $r } } 5000 'the torrent-first sidebar with Chats collapsed'
+    # Collapsible sidebar subheaders: Trackers, Sharing (Folders, Direct), and Chats (ungrouped channels at indent 0).
+    $plain = WaitFor { $r = Rows; if ($r -match 'Downloads \| Sharing \| #Trackers \| .*#Sharing \| Folders \| Direct \| \[chats Chats open\]' -and $r -match '(^| \| )QA-Other( \||$)' -and $r -match '(^| \| )QA-Channel( \||$)') { $r } } 5000 'the chat-first sidebar with Trackers, Sharing, and Chats open'
+    if ($plain -match '\[group') { Fail "a group drawn before there is one: $plain" }
+    Once $plain 'QA-Channel' 0
+    # Trackers section: collapse, auto-open when selecting a tracker, holds-selection when collapsed while selected.
+    $trackersClosed = (Qa $dir @('trackers-open', 'false')) -replace '^.*?rows ', ''
+    if ($trackersClosed -notmatch '#Trackers closed \| #Sharing') { Fail "closing Trackers did not collapse it: $trackersClosed" }
+    Qa $dir @('place', 'tracker', 'debian') | Out-Null
+    $trackersReopened = Rows
+    if ($trackersReopened -match '#Trackers closed' -or $trackersReopened -notmatch '#Trackers \| ') { Fail "selecting a tracker did not auto-open Trackers: $trackersReopened" }
+    $trackersHolding = (Qa $dir @('trackers-open', 'false')) -replace '^.*?rows ', ''
+    if ($trackersHolding -notmatch '#Trackers closed holds \| #Sharing') { Fail "closed Trackers does not hold the selection: $trackersHolding" }
+    Qa $dir @('trackers-open', 'true') | Out-Null
+    # Sharing section: collapse, auto-open when selecting Folders or Direct, holds-selection when collapsed while selected.
+    $sharingClosed = (Qa $dir @('sharing-open', 'false')) -replace '^.*?rows ', ''
+    if ($sharingClosed -notmatch '#Sharing closed \| \[chats Chats open\]') { Fail "closing Sharing did not collapse it: $sharingClosed" }
+    Absent $sharingClosed 'Folders'
+    Absent $sharingClosed 'Direct'
+    Qa $dir @('place', 'foldersync') | Out-Null
+    $sharingReopened = Rows
+    if ($sharingReopened -notmatch '#Sharing \| Folders \| Direct \| \[chats Chats open\]') { Fail "selecting Folders did not auto-open Sharing: $sharingReopened" }
+    $sharingHolding = (Qa $dir @('sharing-open', 'false')) -replace '^.*?rows ', ''
+    if ($sharingHolding -notmatch '#Sharing closed holds \| \[chats Chats open\]') { Fail "closed Sharing does not hold the selection: $sharingHolding" }
+    Qa $dir @('place', 'quicksend') | Out-Null
+    $sharingReopenedDirect = Rows
+    if ($sharingReopenedDirect -notmatch '#Sharing \| Folders \| Direct \| \[chats Chats open\]') { Fail "selecting Direct did not auto-open Sharing: $sharingReopenedDirect" }
+    Qa $dir @('place', 'downloads') | Out-Null
+    # Chats section: collapse hides channels; selecting a channel auto-opens Chats.
+    $collapsed = (Qa $dir @('chats-open', 'false')) -replace '^.*?rows ', ''
+    if ($collapsed -notmatch '\[chats Chats closed\]') { Fail "closing Chats did not collapse it: $collapsed" }
     Absent $collapsed 'QA-Channel'
     Absent $collapsed 'QA-Other'
-    # Opening Chats shows ungrouped channels at indent 1; groups sit at indent 1 with their channels at indent 2.
-    Qa $dir @('chats-open', 'true') | Out-Null
-    $plain = WaitFor { $r = Rows; if ($r -match '(^| \| )\.QA-Other( \||$)' -and $r -match '(^| \| )\.QA-Channel( \||$)') { $r } } 5000 'the channels under open Chats'
-    if ($plain -match '\[group') { Fail "a group drawn before there is one: $plain" }
-    Once $plain 'QA-Channel' 1
+    Qa $dir @('place', 'chat', 'QA-Channel') | Out-Null
+    $chatsReopened = Rows
+    if ($chatsReopened -notmatch '\[chats Chats open\]') { Fail "selecting a channel did not auto-open Chats: $chatsReopened" }
+    Qa $dir @('place', 'downloads') | Out-Null
     # The CLI's group: Agents gets sparkles from its name.
     GroupCli @('chat', 'group', 'new', 'Agents') | Out-Null
     $listed = GroupCli @('chat', 'group', 'list')
     if ($listed -notmatch 'sparkles') { Fail "the CLI's Agents group has no sparkles: $listed" }
     GroupCli @('chat', 'group', 'move', 'QA-Channel', 'Agents') | Out-Null
-    $open = WaitFor { $r = Rows; if ($r -match '\[group Agents open Sparkles\]' -and $r -match '\.\.QA-Channel') { $r } } 5000 'the channel under its group'
-    Once $open 'QA-Channel' 2
-    Once $open 'QA-Other' 1
+    $open = WaitFor { $r = Rows; if ($r -match '\[group Agents open Sparkles\]' -and $r -match '(^| \| )\.QA-Channel( \||$)') { $r } } 5000 'the channel under its group'
+    Once $open 'QA-Channel' 1
+    Once $open 'QA-Other' 0
     $groupAt = [array]::IndexOf(@($open -split ' \| '), '[group Agents open Sparkles]')
-    $otherAt = [array]::IndexOf(@($open -split ' \| '), '.QA-Other')
+    $otherAt = [array]::IndexOf(@($open -split ' \| '), 'QA-Other')
     if ($groupAt -lt 0 -or $otherAt -lt $groupAt) { Fail "the groups are not drawn before the plain channels: $open" }
     Shot 'groups-open'
     # The menus: the channel's Move to Group with its group checked, and the group's own.
@@ -1073,12 +1101,12 @@ $checks.groups = {
     Qa $dir @('sidebar', 'qa-other', 'NewGroup') | Out-Null
     Qa $dir @('dialog', 'type', 'Work') | Out-Null
     Qa $dir @('dialog', 'confirm') | Out-Null
-    $work = WaitFor { $r = Rows; if ($r -match '\[group Work open Briefcase\]' -and $r -match '\.\.QA-Other') { $r } } 5000 'New Group… to make Work with the channel'
-    Once $work 'QA-Other' 2
+    $work = WaitFor { $r = Rows; if ($r -match '\[group Work open Briefcase\]' -and $r -match '(^| \| )\.QA-Other( \||$)') { $r } } 5000 'New Group… to make Work with the channel'
+    Once $work 'QA-Other' 1
     # A channel moved between groups: drawn once, under the new one (no row left in the old).
     $moved = Qa $dir @('sidebar', 'qa-channel', 'MoveToGroup', 'Work')
-    $moved = WaitFor { $r = Rows; if (($r -split ' \| ' | Where-Object { $_ -eq '..QA-Channel' }).Count -eq 1 -and $r -match '\[group Agents open Sparkles\] \| \[group Work') { $r } } 5000 "the channel under Work only ($moved)"
-    Once $moved 'QA-Channel' 2
+    $moved = WaitFor { $r = Rows; if (($r -split ' \| ' | Where-Object { $_ -eq '.QA-Channel' }).Count -eq 1 -and $r -match '\[group Agents open Sparkles\] \| \[group Work') { $r } } 5000 "the channel under Work only ($moved)"
+    Once $moved 'QA-Channel' 1
     $icon = Qa $dir @('group', 'Work', 'SetGroupIcon', 'Star')
     if ($icon -notmatch '\[group Work open Star\]') { Fail "the icon did not change: $icon" }
     $up = Qa $dir @('group', 'Work', 'MoveGroupUp')
@@ -1088,12 +1116,12 @@ $checks.groups = {
     Qa $dir @('dialog', 'confirm') | Out-Null
     WaitFor { $r = Rows; if ($r -match '\[group Projects open Star\]') { $r } } 5000 'the group renamed' | Out-Null
     Qa $dir @('sidebar', 'qa-other', 'RemoveFromGroup') | Out-Null
-    $removed = WaitFor { $r = Rows; if ($r -match '(^| \| )\.QA-Other( \||$)') { $r } } 5000 'QA-Other back in the plain list'
-    Once $removed 'QA-Other' 1
+    $removed = WaitFor { $r = Rows; if ($r -match '(^| \| )QA-Other( \||$)') { $r } } 5000 'QA-Other back in the plain list'
+    Once $removed 'QA-Other' 0
     # Deleted: its channel back in the plain list, nothing lost.
     $deleted = Qa $dir @('group', 'Projects', 'DeleteGroup')
     $deleted = WaitFor { $r = Rows; if ($r -notmatch '\[group Projects') { $r } } 5000 "the group deleted ($deleted)"
-    Once $deleted 'QA-Channel' 1
+    Once $deleted 'QA-Channel' 0
     $groups = GroupCli @('chat', 'group', 'list')
     if ($groups -match 'Projects') { Fail "the CLI still lists the deleted group: $groups" }
     if (Log $dir | Where-Object { $_ -like '*nothing to run*' -or $_ -like '*placeholder*' }) { Fail "a command ran nothing: $((Log $dir | Where-Object { $_ -like '*nothing to run*' }) -join ' | ')" }
@@ -1418,7 +1446,7 @@ $checks.tray = {
   $p = Start-App $dir -QaControl
   try {
     $menu = Qa $dir @('tray-menu')
-    foreach ($t in 'Add Torrent File', 'Add Magnet Link or URL', 'Pause All', 'Resume All', 'Limit Speed', 'Quit') {
+    foreach ($t in 'Add Torrent File', 'Add Magnet Link or URL', 'Send File', 'Receive File', 'Pause All', 'Resume All', 'Limit Speed', 'Quit') {
       if ($menu -notmatch [regex]::Escape($t)) { Fail "the tray menu has no $t`: $menu" }
     }
     Qa $dir @('app-command', 'SetLimitSpeed') | Out-Null
@@ -1487,6 +1515,50 @@ $checks.rendezvous = {
     if ($done -notmatch 'rendezvous Off') { Fail "an address that does not answer was taken: $done" }
   } finally { Stop-App $dir $p; Remove-Item -Recurse -Force $dir }
   @("$Out\rendezvous-off.png", "$Out\rendezvous-result.png")
+}
+
+# Exercise single-use links against the isolated Windows host without exposing a link in QA output.
+$checks.quicksend = {
+  $dir = New-State 'full'
+  $p = Start-App $dir -QaControl
+  try {
+    WaitForSync $dir
+    $sock = "$dir\state\control.sock"
+    $source = "$dir\sample.txt"
+    [IO.File]::WriteAllText($source, 'single use')
+    $send = (& $Cli --socket $sock send $source --copy --expires 1h --json) | ConvertFrom-Json
+    if (!$send.id -or !$send.link) { Fail 'no single-use link created' }
+    $preview = ($send.link | & $Cli --socket $sock send inspect - --json) | ConvertFrom-Json
+    if ($preview.id -ne $send.id -or $preview.expired -or $preview.size -ne 10) { Fail 'incorrect link preview' }
+    Qa $dir @('window') | Out-Null
+    Qa $dir @('place', 'quicksend') | Out-Null
+    Qa $dir @('shot', 'quicksend') | Out-Null
+    Copy-Item "$dir\state\qa\quicksend.png" "$Out\quicksend.png"
+    # Inline Quick Send card in a chat message transitions from Waiting to Unavailable when cancelled.
+    & $Cli --socket $sock chat new 'QS-Chat' | Out-Null
+    if ($LASTEXITCODE -ne 0) { Fail 'could not create QS-Chat' }
+    Qa $dir @('place', 'chat', 'QS-Chat') | Out-Null
+    Qa $dir @('chatpage', 'type', "Here is the file`n$($send.link)") | Out-Null
+    $card = Qa $dir @('chatpage', 'send')
+    if ($card -notmatch 'last quicksends 1 \[Waiting:None\]') { Fail "inline Quick Send card not Waiting: $card" }
+    & $Cli --socket $sock send cancel $send.id | Out-Null
+    if ($LASTEXITCODE -ne 0) { Fail 'cancel failed' }
+    $after = (& $Cli --socket $sock send list --json) | ConvertFrom-Json
+    if (!$after -or $after.transfers.Count -ne 0) { Fail 'transfer still active after cancellation' }
+    $gone = WaitFor { $s = Qa $dir @('chatpage'); if ($s -match 'last quicksends 1 \[Unavailable:None\]') { $s } } 5000 'inline Quick Send card to mark Unavailable after cancel'
+    # Inline Sync-via-Chat folder card (seedwell://sync/… link in chat message).
+    New-Item -ItemType Directory -Force "$dir\SharedDocs" | Out-Null
+    'hello sync' | Set-Content "$dir\SharedDocs\readme.txt"
+    & $Cli --socket $sock sync add "$dir\SharedDocs" | Out-Null
+    if ($LASTEXITCODE -ne 0) { Fail 'could not add synced folder for inline card check' }
+    $shared = (& $Cli --socket $sock sync share 'SharedDocs' --role read_write --json 2>&1) -join ''
+    $syncLink = ($shared | ConvertFrom-Json).link
+    if (-not $syncLink) { Fail "no sync invite link created: $shared" }
+    Qa $dir @('chatpage', 'type', "Folder for review`n$syncLink") | Out-Null
+    $sfCard = Qa $dir @('chatpage', 'send')
+    if ($sfCard -notmatch 'last syncfolders 1 \[(Synced|Syncing):OpenFolder\]') { Fail "inline Sync Folder card missing or wrong state: $sfCard" }
+  } finally { Stop-App $dir $p; Remove-Item -LiteralPath $dir -Recurse -Force }
+  @("$Out\quicksend.png")
 }
 
 # "On all my devices" (in a folder's Edit dialog): hidden while this PC is paired with no other device; turning it on
@@ -2376,6 +2448,23 @@ $checks.chatpage = {
     $dropped = Qa $dir @('chatpage', 'drop-over', '6', "$dir\picture.png")
     if ($dropped -notmatch 'hit 6,') { Fail "the drop's point did not hit character 6: $dropped" }
     if ($dropped -notmatch 'draft "Hello !\[Image \d+\]\(att:\d+\) ?world"') { Fail "the dropped picture's reference is not where it landed: $dropped" }
+
+    # Nested encrypted private sub-chat & owner Add Members… menu, plus opt-in offline encrypted DM toggle.
+    $parentMenu = Qa $dir @('chatpage', 'menu-text')
+    if ($parentMenu -notmatch 'New Private Chat') { Fail "parent channel menu lacks New Private Chat: $parentMenu" }
+    $sub = Qa $dir @('chatpage', 'new-subchat', 'Secret Ops')
+    if ($sub -notmatch 'subchat Secret Ops parent \S+') { Fail "could not create private sub-chat: $sub" }
+    if ($sub -match 'toolbar \[[^\]]*share') { Fail "private sub-chat toolbar should not offer Share: $sub" }
+    $subMenu = Qa $dir @('chatpage', 'menu-text')
+    if ($subMenu -notmatch 'Add Members' -or $subMenu -notmatch 'Leave Private Chat') { Fail "private sub-chat menu lacks Add Members or Leave Private Chat: $subMenu" }
+    $rows = Qa $dir @('sidebar-rows')
+    if ($rows -notmatch '(^| \| )\.Secret Ops( \||;)') { Fail "private sub-chat not nested under parent channel in sidebar: $rows" }
+
+    Qa $dir @('place', 'direct', '0000000000000000000000000000000000000000000000000000000000000001') | Out-Null
+    $dmMenuBefore = Qa $dir @('chatpage', 'menu-text')
+    if ($dmMenuBefore -notmatch 'Allow Offline Delivery' -or $dmMenuBefore -match 'Allow Offline Delivery \[x\]') { Fail "DM menu lacks unchecked Allow Offline Delivery: $dmMenuBefore" }
+    Qa $dir @('chatpage', 'menu', 'Allow Offline Delivery') | Out-Null
+    $dmMenuAfter = WaitFor { $m = Qa $dir @('chatpage', 'menu-text'); if ($m -match 'Allow Offline Delivery \[x\]') { $m } } 5000 'Allow Offline Delivery to toggle on'
   } finally { Stop-App $dir $p; Remove-Item -Recurse -Force $dir }
   $pictures.ToArray()
 }

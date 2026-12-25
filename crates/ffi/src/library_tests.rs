@@ -74,7 +74,7 @@ pub(crate) fn sync() -> SyncSnapshot {
 }
 
 pub(crate) fn inputs(snapshot: Snapshot) -> Inputs {
-    Inputs { snapshot, sync: sync(), channels: Vec::new(), groups: Vec::new(), topics: Vec::new(), directs: Vec::new(), sharing: None, tracker_seeds: Vec::new() }
+    Inputs { snapshot, sync: sync(), quick_sends: 0, channels: Vec::new(), groups: Vec::new(), topics: Vec::new(), directs: Vec::new(), sharing: None, tracker_seeds: Vec::new() }
 }
 
 pub(crate) fn state(place: LibraryPlace) -> LibraryState {
@@ -453,9 +453,9 @@ fn chats_name_the_channel_the_topic_and_the_person() {
     assert_eq!((t.title.as_str(), t.summary.as_str()), ("Team › Dinner", "2 of 3 online"));
     let gone = model(&i, &state(LibraryPlace::Chat { channel_id: "Team".into(), topic_id: Some("Old".into()) }));
     assert_eq!((gone.page, gone.missing.as_deref(), gone.title.as_str()), (LibraryPage::Missing, Some("This topic is no longer in the channel"), "Team"));
-    i.directs = vec![SyncDirect { device_id: "d1".into(), name: "Studio iMac".into(), user: "Kari".into(), online: true, unread: 2, last_message_s: None }];
+    i.directs = vec![SyncDirect { device_id: "d1".into(), name: "Studio iMac".into(), user: "Kari".into(), online: true, can_send_offline: false, unread: 2, last_message_s: None }];
     let d = model(&i, &state(LibraryPlace::Direct { device_id: "d1".into() }));
-    assert_eq!((d.page, d.title.as_str(), d.summary.as_str()), (LibraryPage::Conversation, "Kari (Studio iMac)", "End-to-end encrypted"));
+    assert_eq!((d.page, d.title.as_str(), d.summary.as_str()), (LibraryPage::Conversation, "Kari (Studio iMac)", "Online"));
     let mut st = state(LibraryPlace::Direct { device_id: "new".into() });
     assert_eq!(model(&i, &st).title, "Unnamed device");
     st.direct_names.insert("new".into(), "Kari's iPhone".into());
@@ -475,7 +475,7 @@ fn the_mac_says_mac_finder_and_its_shortcuts() {
     let mut i = inputs(snap());
     i.sync.device_name = "Studio iMac".into();
     let fs = model(&i, &state(LibraryPlace::FolderSync));
-    assert_eq!((fs.page, fs.title.as_str(), fs.summary.as_str()), (LibraryPage::FolderSync, "Folder Sync", "No folders · This Mac: Studio iMac"));
+    assert_eq!((fs.page, fs.title.as_str(), fs.summary.as_str()), (LibraryPage::FolderSync, "Folders", "No folders · This Mac: Studio iMac"));
     let gone = model(&i, &state(LibraryPlace::Chat { channel_id: "x".into(), topic_id: None }));
     assert_eq!((gone.title.as_str(), gone.summary.as_str()), ("Channel", "No longer on this Mac"));
     assert_eq!((gone.page, gone.missing.as_deref()), (LibraryPage::Missing, Some("This channel is no longer on this Mac")));
@@ -515,15 +515,25 @@ fn the_sidebar_places_count_and_explain_themselves() {
     assert_eq!(p.iter().map(|x| x.help.as_str()).collect::<Vec<_>>(), ["Torrents that are downloading or waiting", "Torrents you are seeding"]);
     assert_eq!(p[0].flag.as_ref().map(|f| (f.help.as_str(), f.accessibility.as_str())), Some(("A new download started", "New download")));
     assert_eq!(p.iter().map(|x| x.place.clone()).collect::<Vec<_>>(), [LibraryPlace::Downloads, LibraryPlace::Sharing]);
-    // Folder Sync sits separately below torrents with a quiet plain count instead of a system badge.
-    let fs0 = &m.sidebar.folder_sync;
-    assert_eq!((fs0.place.clone(), fs0.title.as_str(), fs0.badge, fs0.count), (LibraryPlace::FolderSync, "Folder Sync", 0, None));
+    // Sharing subheader below torrents holds Folders (Folder Sync) and Direct (Quick Send) with plain counts.
+    assert_eq!((m.sidebar.sharing.title.as_str(), m.sidebar.sharing.open, m.sidebar.sharing.holds_selection), ("Sharing", true, false));
+    let fs0 = &m.sidebar.sharing.items[0];
+    assert_eq!((fs0.place.clone(), fs0.title.as_str(), fs0.badge, fs0.count), (LibraryPlace::FolderSync, "Folders", 0, None));
     assert_eq!(fs0.help, "Folders kept the same on your devices");
+    let qs0 = &m.sidebar.sharing.items[1];
+    assert_eq!((qs0.place.clone(), qs0.title.as_str(), qs0.badge, qs0.count), (LibraryPlace::QuickSend, "Direct", 0, None));
     let (core, _d) = mock();
     let expected = core.sync_snapshot().folders.len() as u32;
     assert!(expected > 0);
-    let fs = library(&core).model(NOW_MS).sidebar.folder_sync;
+    let lib = library(&core);
+    let fs = &lib.model(NOW_MS).sidebar.sharing.items[0];
     assert_eq!((fs.badge, fs.count), (0, Some(expected)));
+    lib.set_sharing_open(false);
+    assert!(!lib.model(NOW_MS).sidebar.sharing.open);
+    lib.select_place(LibraryPlace::QuickSend);
+    assert!(lib.model(NOW_MS).sidebar.sharing.open, "selecting Direct opens the Sharing subheader");
+    lib.set_sharing_open(false);
+    assert!(lib.model(NOW_MS).sidebar.sharing.holds_selection, "closed Sharing holds selection when viewing Direct");
 }
 
 #[test]
@@ -571,35 +581,32 @@ fn chats_starts_collapsed_with_combined_unread_count_and_opens_when_selected() {
         channel("Quiet", 2, 1, 9, true),
     ];
     i.topics = vec![vec![topic("Mac", "Bridge", 1)], vec![topic("Dinner", "Team", 2)], vec![]];
-    i.directs = vec![SyncDirect { device_id: "d1".into(), name: "Studio iMac".into(), user: "Kari".into(), online: true, unread: 4, last_message_s: None }];
+    i.directs = vec![SyncDirect { device_id: "d1".into(), name: "Studio iMac".into(), user: "Kari".into(), online: true, can_send_offline: false, unread: 4, last_message_s: None }];
 
-    // Default state: Chats is collapsed, showing total unread across unmuted channels (3 + 5) and DMs (4) = 12.
+    // Default state: Chats starts open as a first-class citizen, showing per-row unread counts.
     let mut st = state(LibraryPlace::Downloads);
+    let opened = model(&i, &st).sidebar;
+    assert!(opened.chats.open, "Chats starts open by default");
+    assert_eq!(opened.chats.unread, 0);
+    assert!(!opened.chats.holds_selection);
+    assert_eq!(opened.chats.help, "Chats: 3 channels, 1 direct message");
+
+    // Collapsed: shows total unread across unmuted channels (3 + 5) and DMs (4) = 12, and holds_selection when viewing a chat/DM.
+    st.chats_open = false;
     let closed = model(&i, &st).sidebar;
-    assert!(!closed.chats.open, "Chats starts collapsed by default");
+    assert!(!closed.chats.open);
     assert_eq!(closed.chats.unread, 12, "Bridge (3) + Team (5) + DM (4); muted Quiet (9) excluded");
     assert!(!closed.chats.holds_selection);
-    assert_eq!(closed.chats.help, "Chats: 3 channels, 1 direct message");
+    assert_ne!(opened.signature, closed.signature);
 
-    // Collapsed while viewing a chat or DM: holds_selection is set so the icon shows the accent mark.
     st.place = LibraryPlace::Direct { device_id: "d1".into() };
     assert!(model(&i, &st).sidebar.chats.holds_selection);
     st.place = LibraryPlace::Chat { channel_id: "Bridge".into(), topic_id: Some("Mac".into()) };
     assert!(model(&i, &st).sidebar.chats.holds_selection);
 
-    // Expanded: combined unread drops to 0 (each row shows its own), holds_selection clears, signature changes.
-    st.chats_open = true;
-    let opened = model(&i, &st).sidebar;
-    assert!(opened.chats.open);
-    assert_eq!(opened.chats.unread, 0);
-    assert!(!opened.chats.holds_selection);
-    assert_ne!(opened.signature, closed.signature);
-
-    // Through Library: starts collapsed, set_chats_open toggles it, selecting a chat/DM auto-opens it.
+    // Through Library: starts open, set_chats_open toggles it, selecting a chat/DM auto-opens it.
     let (core, _d) = mock();
     let lib = library(&core);
-    assert!(!lib.model(NOW_MS).sidebar.chats.open);
-    lib.set_chats_open(true);
     assert!(lib.model(NOW_MS).sidebar.chats.open);
     lib.set_chats_open(false);
     assert!(!lib.model(NOW_MS).sidebar.chats.open);
@@ -648,7 +655,11 @@ fn the_sidebar_lists_the_trackers_with_torrents_in_their_order() {
     ];
     let m = model(&inputs(s.clone()), &state(LibraryPlace::Downloads));
     let t = m.sidebar.trackers.unwrap();
-    assert_eq!(t.title, "Trackers");
+    assert_eq!((t.title.as_str(), t.open, t.holds_selection), ("Trackers", true, false));
+    let mut collapsed_t = state(LibraryPlace::Tracker { tracker_id: "big.org".into() });
+    collapsed_t.trackers_open = false;
+    let tc = model(&inputs(s.clone()), &collapsed_t).sidebar.trackers.unwrap();
+    assert!(!tc.open && tc.holds_selection, "closed Trackers marks holds_selection when viewing a tracker");
     assert_eq!(t.items.iter().map(|x| x.title.as_str()).collect::<Vec<_>>(), ["Zeta", "big.org", "small.org", "other-private", "public"]);
     assert_eq!(t.items.iter().map(|x| x.icon).collect::<Vec<_>>()[..2], [SidebarIcon::FavoriteTracker, SidebarIcon::Tracker]);
     assert_eq!(t.items.last().map(|x| x.icon), Some(SidebarIcon::PublicTracker));
@@ -742,23 +753,23 @@ fn the_sidebar_menus_offer_what_each_item_can_do() {
     assert_eq!(titles(tracker_menu(&tracker("auto.org", 1, false))), ["Info", "Save as Favorite"]);
     assert!(tracker_menu(&tracker("public", 1, false)).is_empty() && tracker_menu(&tracker("other-private", 1, false)).is_empty());
     let alone = follow_line_new(&[], true);
-    assert_eq!(titles(channel_menu(&channel("Team", 2, 1, 0, false), &alone, &[])), ["Share…", "New Topic…", "Mute", "Agents: No…", "Rename…", "Move to Group ▸", "-", "Leave Channel…"]);
+    assert_eq!(titles(channel_menu(&channel("Team", 2, 1, 0, false), &alone, &[])), ["Share…", "New Topic…", "New Private Chat…", "Mute", "Agents: No…", "Rename…", "Move to Group ▸", "-", "Leave Channel…"]);
     let mut c = channel("News", 2, 1, 0, true);
     c.role = SyncRole::ReadWrite;
-    assert_eq!(titles(channel_menu(&c, &alone, &[])), ["New Topic…", "Unmute", "Rename…", "Move to Group ▸", "-", "Leave Channel…"]);
+    assert_eq!(titles(channel_menu(&c, &alone, &[])), ["New Topic…", "New Private Chat…", "Unmute", "Rename…", "Move to Group ▸", "-", "Leave Channel…"]);
     c.role = SyncRole::ReadOnly;
-    assert_eq!(titles(channel_menu(&c, &alone, &[])), ["Unmute", "Rename…", "Move to Group ▸", "-", "Leave Channel…"]);
-    assert!(matches!(channel_menu(&c, &alone, &[])[0], SidebarMenuEntry::Item { command: SidebarCommand::Unmute, .. }));
+    assert_eq!(titles(channel_menu(&c, &alone, &[])), ["New Private Chat…", "Unmute", "Rename…", "Move to Group ▸", "-", "Leave Channel…"]);
+    assert!(matches!(channel_menu(&c, &alone, &[])[1], SidebarMenuEntry::Item { command: SidebarCommand::Unmute, .. }));
     // Paired with other devices: On All My Devices, checked while on, switching it the other way.
     let paired = follow_line_new(&["MacBook".into()], true);
     let menu = channel_menu(&channel("Team", 2, 1, 0, false), &paired, &[]);
-    assert_eq!(titles(menu.clone()), ["Share…", "New Topic…", "Mute", "Agents: No…", "On All My Devices", "Rename…", "Move to Group ▸", "-", "Leave Channel…"]);
-    let SidebarMenuEntry::Item { command, checked, enabled, help, .. } = &menu[4] else { panic!() };
+    assert_eq!(titles(menu.clone()), ["Share…", "New Topic…", "New Private Chat…", "Mute", "Agents: No…", "On All My Devices", "Rename…", "Move to Group ▸", "-", "Leave Channel…"]);
+    let SidebarMenuEntry::Item { command, checked, enabled, help, .. } = &menu[5] else { panic!() };
     assert_eq!((command.clone(), *checked, *enabled), (SidebarCommand::SetFollow { on: false }, true, true));
     assert_eq!(help, &paired.line);
     let off = FollowLine { on: false, enabled: false, ..paired };
     let menu = channel_menu(&channel("Team", 2, 1, 0, false), &off, &[]);
-    assert!(matches!(menu[4], SidebarMenuEntry::Item { command: SidebarCommand::SetFollow { on: true }, checked: false, enabled: false, .. }));
+    assert!(matches!(menu[5], SidebarMenuEntry::Item { command: SidebarCommand::SetFollow { on: true }, checked: false, enabled: false, .. }));
     assert!(off.help.starts_with("Put it on every device paired with this "), "{}", off.help);
 }
 

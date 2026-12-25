@@ -46,6 +46,8 @@ pub enum HostWindow {
     /// A host without it is offered no group and no group command, and lists every channel in the plain list, so a
     /// channel an agent put in a group never vanishes from a sidebar that cannot draw groups.
     ChatGroups,
+    /// Quick single-use file transfers (Quick Send page and Send / Receive sheets).
+    QuickSend,
 }
 
 /// Every window: what the Mac passes.
@@ -69,6 +71,7 @@ pub fn host_windows_all() -> Vec<HostWindow> {
         HostWindow::FolderShare,
         HostWindow::TrackerLog,
         HostWindow::ChatGroups,
+        HostWindow::QuickSend,
     ]
 }
 
@@ -122,6 +125,7 @@ pub(crate) fn sidebar_command_window(command: &SidebarCommand) -> Option<HostWin
         SidebarCommand::RenameTracker | SidebarCommand::RemoveFavorite => Some(HostWindow::FavoriteEditing),
         SidebarCommand::ShareChannel => Some(HostWindow::ChannelShare),
         SidebarCommand::NewTopic
+        | SidebarCommand::NewPrivateChat
         | SidebarCommand::RenameChannel
         | SidebarCommand::LeaveChannel => Some(HostWindow::ChatDialogs),
         // A host that draws groups has the chat dialogs too (New Group… and Rename Group… ask through them).
@@ -204,7 +208,7 @@ mod tests {
         let all = host_windows_all();
         let unique: std::collections::HashSet<_> = all.iter().collect();
         assert_eq!(unique.len(), all.len());
-        assert_eq!(all.len(), 17, "a new HostWindow belongs in host_windows_all");
+        assert_eq!(all.len(), 18, "a new HostWindow belongs in host_windows_all");
         assert_eq!(host_features_all().len(), 3, "a new HostFeature belongs in host_features_all");
     }
 

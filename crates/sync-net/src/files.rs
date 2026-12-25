@@ -297,6 +297,8 @@ pub(crate) struct Files {
     state: Mutex<State>,
     /// Taken for a save's whole write, never by a read.
     saving: Mutex<Saving>,
+    /// Notified whenever a download finishes, fails, or is marked gone.
+    pub(crate) changed: tokio::sync::Notify,
     /// **Tests:** what [`Files::test_gap`] runs.
     #[cfg(test)]
     gap: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -329,6 +331,7 @@ impl Files {
             seal,
             state: Mutex::new(st),
             saving: Mutex::new(Saving::default()),
+            changed: tokio::sync::Notify::new(),
             #[cfg(test)]
             gap: Mutex::new(None),
         }
@@ -1048,6 +1051,7 @@ fn finish(files: &Files, h: [u8; 32], stop: &Arc<AtomicBool>, end: End) {
         }
     }
     let _ = files.save(st);
+    files.changed.notify_waiters();
 }
 
 /// Puts a finished partial file in place: marked as downloaded, under its name (a free one like it when another file

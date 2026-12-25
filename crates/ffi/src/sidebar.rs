@@ -26,9 +26,12 @@ pub enum SidebarIcon {
     Downloads,
     Sharing,
     FolderSync,
+    QuickSend,
     Channel,
     /// A muted channel.
     MutedChannel,
+    /// A private encrypted sub-chat nested under a parent channel.
+    PrivateChat,
     Topic,
     /// A private conversation with a device.
     Person,
@@ -83,16 +86,22 @@ pub struct SidebarAdd {
     pub help: String,
 }
 
-/// A channel: its General as the item, its topics under it while it is open.
+/// A channel: its General as the item, its topics and private sub-chats under it while it is open.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Record)]
 pub struct SidebarChannel {
-    /// The channel's General. Open, its unread count is General's own; closed, the channel's total.
+    /// The channel's General. Open, its unread count is General's own; closed, the channel's total (including sub-chats).
     pub item: SidebarItem,
-    /// Its topics are shown (`Library::set_channel_open`).
+    /// Its topics and private sub-chats are shown (`Library::set_channel_open`).
     pub open: bool,
     pub topics: Vec<SidebarItem>,
+    /// Private encrypted sub-chats nested under this channel.
+    #[uniffi(default = [])]
+    pub sub_chats: Vec<SidebarItem>,
     /// Under the topics, unless this computer may only read the channel or the host has no chat dialogs.
     pub new_topic: Option<SidebarAdd>,
+    /// "New Private Chat…", under this channel when it is a top-level channel and the host supports chat dialogs.
+    #[uniffi(default = None)]
+    pub new_sub_chat: Option<SidebarAdd>,
 }
 
 /// A group of channels (SPEC §7G.7 *Groups*): a row with its icon and name that opens like a channel's disclosure,
@@ -145,10 +154,14 @@ pub struct SidebarChats {
     pub add: Option<SidebarAdd>,
 }
 
-/// A titled section of plain items.
+/// A collapsible titled section of plain items (Trackers, Sharing).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Record)]
 pub struct SidebarSection {
     pub title: String,
+    /// Its items are shown (`Library::set_trackers_open`, `Library::set_sharing_open`).
+    pub open: bool,
+    /// Closed while one of its items is selected: the header marks that it holds the selection.
+    pub holds_selection: bool,
     pub items: Vec<SidebarItem>,
 }
 
@@ -186,11 +199,11 @@ pub struct SidebarFooter {
 pub struct SidebarModel {
     /// Downloads, Sharing (torrents first, full visual weight).
     pub places: Vec<SidebarItem>,
-    /// "Trackers", right below Downloads and Sharing, only while one has torrents (or is shown).
+    /// "Trackers", collapsible subheader right below Downloads and Sharing, only while one has torrents (or is shown).
     pub trackers: Option<SidebarSection>,
-    /// Folder Sync, drawn below torrents in a quieter style with a plain folder count.
-    pub folder_sync: SidebarItem,
-    /// Chats (channels, groups and direct messages), collapsed by default below Folder Sync.
+    /// "Sharing", collapsible subheader (same styling as Trackers) containing Folders (Folder Sync) and Direct (Quick Send).
+    pub sharing: SidebarSection,
+    /// "Chats", collapsible subheader (same styling as Trackers) with groups, channels and direct messages.
     pub chats: SidebarChats,
     pub footer: SidebarFooter,
     /// Which items there are, in what order, open or not. While it stays the same the host may update the items in
@@ -214,6 +227,8 @@ pub enum SidebarCommand {
     /// The channel's Share dialog.
     ShareChannel,
     NewTopic,
+    /// Start a private encrypted sub-chat inside this channel.
+    NewPrivateChat,
     Mute,
     Unmute,
     RenameChannel,
@@ -351,10 +366,15 @@ pub fn tracker_order(trackers: Vec<TrackerSummary>, selected: Option<String>) ->
 pub(crate) struct SidebarInputs<'a> {
     pub snapshot: &'a Snapshot,
     pub folders: usize,
+    pub quick_sends: usize,
     pub channels: &'a [SyncChannel],
     pub topics: &'a dyn Fn(&str) -> &'a [SyncTopic],
     pub open: &'a dyn Fn(&str) -> bool,
-    /// Whether the top-level Chats disclosure is expanded (false by default).
+    /// Whether the Trackers subheader is expanded (true by default).
+    pub trackers_open: bool,
+    /// Whether the Sharing subheader (Folders, Direct) is expanded (true by default).
+    pub sharing_open: bool,
+    /// Whether the Chats subheader is expanded (true by default).
     pub chats_open: bool,
     /// The groups of channels, in the user's order, and whether each is open.
     pub groups: &'a [SyncChatGroup],
@@ -387,8 +407,24 @@ fn places(i: &SidebarInputs) -> Vec<SidebarItem> {
 fn folder_sync(i: &SidebarInputs) -> SidebarItem {
     SidebarItem {
         count: (i.folders > 0).then_some(i.folders as u32),
-        ..item(LibraryPlace::FolderSync, "Folder Sync", SidebarIcon::FolderSync, "Folders kept the same on your devices")
+        ..item(LibraryPlace::FolderSync, "Folders", SidebarIcon::FolderSync, "Folders kept the same on your devices")
     }
+}
+
+fn quick_send_item(i: &SidebarInputs) -> Option<SidebarItem> {
+    has(i.host, Some(HostWindow::QuickSend)).then(|| SidebarItem {
+        count: (i.quick_sends > 0).then_some(i.quick_sends as u32),
+        ..item(LibraryPlace::QuickSend, "Direct", SidebarIcon::QuickSend, "Send or receive a single-use file transfer")
+    })
+}
+
+fn sharing_section(i: &SidebarInputs) -> SidebarSection {
+    let mut items = vec![folder_sync(i)];
+    if let Some(qs) = quick_send_item(i) {
+        items.push(qs);
+    }
+    let holds_selection = !i.sharing_open && matches!(i.place, LibraryPlace::FolderSync | LibraryPlace::QuickSend);
+    SidebarSection { title: "Sharing".into(), open: i.sharing_open, holds_selection, items }
 }
 
 fn chats_help(channels: usize, directs: usize) -> String {
@@ -404,10 +440,37 @@ fn chats_help(channels: usize, directs: usize) -> String {
     }
 }
 
-fn channel(c: &SyncChannel, topics: &[SyncTopic], open: bool, dialogs: bool) -> SidebarChannel {
+fn channel(c: &SyncChannel, topics: &[SyncTopic], children: &[&SyncChannel], open: bool, dialogs: bool) -> SidebarChannel {
     let general = LibraryPlace::Chat { channel_id: c.id.clone(), topic_id: None };
-    let unread = if c.muted { 0 } else if open { general_unread(c, topics) } else { c.unread };
-    let icon = if c.muted { SidebarIcon::MutedChannel } else { SidebarIcon::Channel };
+    let is_sub = c.parent_channel_id.is_some();
+    let sub_unread: u32 = children.iter().filter(|sc| !sc.muted).map(|sc| sc.unread).sum();
+    let unread = if c.muted {
+        if open { 0 } else { sub_unread }
+    } else if open {
+        general_unread(c, topics)
+    } else {
+        c.unread.saturating_add(sub_unread)
+    };
+    let icon = if is_sub {
+        SidebarIcon::PrivateChat
+    } else if c.muted {
+        SidebarIcon::MutedChannel
+    } else {
+        SidebarIcon::Channel
+    };
+    let sub_chats = children
+        .iter()
+        .map(|sc| SidebarItem {
+            unread: if sc.muted { 0 } else { sc.unread },
+            tag: agent_tag(sc),
+            ..item(
+                LibraryPlace::Chat { channel_id: sc.id.clone(), topic_id: None },
+                sc.name.clone(),
+                SidebarIcon::PrivateChat,
+                format!("{}: {}", sc.name, subtitle(sc)),
+            )
+        })
+        .collect();
     SidebarChannel {
         item: SidebarItem { unread, tag: agent_tag(c), ..item(general, c.name.clone(), icon, format!("{}: {}", c.name, subtitle(c))) },
         open,
@@ -423,9 +486,14 @@ fn channel(c: &SyncChannel, topics: &[SyncTopic], open: bool, dialogs: bool) -> 
                 )
             })
             .collect(),
-        new_topic: (dialogs && c.role != SyncRole::ReadOnly).then(|| SidebarAdd {
+        sub_chats,
+        new_topic: (dialogs && c.role != SyncRole::ReadOnly && !c.waiting_for_key).then(|| SidebarAdd {
             title: "New Topic…".into(),
             help: format!("Start a topic in {}: a conversation of its own, apart from General", c.name),
+        }),
+        new_sub_chat: (dialogs && !is_sub).then(|| SidebarAdd {
+            title: "New Private Chat…".into(),
+            help: format!("Start a private chat with chosen members of {}", c.name),
         }),
     }
 }
@@ -433,7 +501,10 @@ fn channel(c: &SyncChannel, topics: &[SyncTopic], open: bool, dialogs: bool) -> 
 /// A group with `channels` (its own, drawn already): closed, it counts their unread messages (a muted one shows none).
 fn group(g: &SyncChatGroup, channels: Vec<Counted>, open: bool, place: &LibraryPlace) -> SidebarChatGroup {
     let shown = match place {
-        LibraryPlace::Chat { channel_id, .. } => channels.iter().any(|c| matches!(&c.channel.item.place, LibraryPlace::Chat { channel_id: id, .. } if id == channel_id)),
+        LibraryPlace::Chat { channel_id, .. } => channels.iter().any(|c| {
+            matches!(&c.channel.item.place, LibraryPlace::Chat { channel_id: id, .. } if id == channel_id)
+                || c.channel.sub_chats.iter().any(|sc| matches!(&sc.place, LibraryPlace::Chat { channel_id: id, .. } if id == channel_id))
+        }),
         _ => false,
     };
     let n = channels.len();
@@ -522,17 +593,23 @@ fn signature(m: &SidebarModel) -> String {
         s.push_str(&format!("{:?}{},", p.place, p.flag.is_some() as u8));
     }
     if let Some(sec) = &m.trackers {
-        s.push_str(&format!("|{}:", sec.title));
+        s.push_str(&format!("|{}{}{}:", sec.title, sec.open as u8, sec.holds_selection as u8));
         for i in &sec.items {
             s.push_str(&format!("{:?},", i.place));
         }
     }
-    s.push_str(&format!("|FS{:?}", m.folder_sync.count));
+    s.push_str(&format!("|SH{}{}:", m.sharing.open as u8, m.sharing.holds_selection as u8));
+    for i in &m.sharing.items {
+        s.push_str(&format!("{:?}{:?},", i.place, i.count));
+    }
     s.push_str(&format!("|C{}{}", m.chats.open as u8, m.chats.holds_selection as u8));
     let channel = |s: &mut String, c: &SidebarChannel| {
-        s.push_str(&format!("|{}{}{}{}:", c.item.title, c.open as u8, c.new_topic.is_some() as u8, c.item.tag.as_ref().map_or("", |t| t.help.as_str())));
+        s.push_str(&format!("|{}{}{}{}{}:", c.item.title, c.open as u8, c.new_topic.is_some() as u8, c.new_sub_chat.is_some() as u8, c.item.tag.as_ref().map_or("", |t| t.help.as_str())));
         for t in &c.topics {
             s.push_str(&format!("{:?},", t.place));
+        }
+        for sc in &c.sub_chats {
+            s.push_str(&format!("S{:?},", sc.place));
         }
     };
     for g in &m.chats.groups {
@@ -563,24 +640,39 @@ pub(crate) fn sidebar(i: &SidebarInputs) -> SidebarModel {
     };
     let trackers: Vec<SidebarItem> = visible_trackers(&i.snapshot.trackers, selected).into_iter().map(tracker).collect();
     let dialogs = has(i.host, Some(HostWindow::ChatDialogs));
-    let counted = |c: &SyncChannel| Counted {
-        channel: channel(c, (i.topics)(&c.id), (i.open)(&c.id), dialogs),
-        total_unread: if c.muted { 0 } else { c.unread },
+    // Separate top-level channels from private sub-chats whose parent channel is present here.
+    let parent_ids: std::collections::HashSet<&str> = i.channels.iter().map(|c| c.id.as_str()).collect();
+    let is_nested = |c: &SyncChannel| c.parent_channel_id.as_deref().is_some_and(|pid| parent_ids.contains(pid));
+    let top_channels: Vec<&SyncChannel> = i.channels.iter().filter(|c| !is_nested(c)).collect();
+    let counted = |c: &SyncChannel| {
+        let children: Vec<&SyncChannel> = i.channels.iter().filter(|sc| sc.parent_channel_id.as_deref() == Some(c.id.as_str())).collect();
+        let sub_unread: u32 = children.iter().filter(|sc| !sc.muted).map(|sc| sc.unread).sum();
+        let own_unread = if c.muted { 0 } else { c.unread };
+        Counted {
+            channel: channel(c, (i.topics)(&c.id), &children, (i.open)(&c.id), dialogs),
+            total_unread: own_unread.saturating_add(sub_unread),
+        }
     };
     let in_group = |c: &SyncChannel| group_of(c, i.groups).map(str::to_owned);
     let groups = i
         .groups
         .iter()
-        .map(|g| group(g, i.channels.iter().filter(|c| in_group(c).as_deref() == Some(g.id.as_str())).map(counted).collect(), (i.group_open)(&g.id), i.place))
+        .map(|g| group(g, top_channels.iter().copied().filter(|c| in_group(c).as_deref() == Some(g.id.as_str())).map(counted).collect(), (i.group_open)(&g.id), i.place))
         .collect();
     let channel_unread: u32 = i.channels.iter().filter(|c| !c.muted).map(|c| c.unread).sum();
     let direct_unread: u32 = i.directs.iter().map(|d| d.unread).sum();
     let chats_unread = if i.chats_open { 0 } else { channel_unread.saturating_add(direct_unread) };
     let chats_holds_selection = !i.chats_open && matches!(i.place, LibraryPlace::Chat { .. } | LibraryPlace::Direct { .. });
+    let trackers_holds_selection = !i.trackers_open && matches!(i.place, LibraryPlace::Tracker { .. });
     let mut m = SidebarModel {
         places: places(i),
-        trackers: (!trackers.is_empty()).then(|| SidebarSection { title: "Trackers".into(), items: trackers }),
-        folder_sync: folder_sync(i),
+        trackers: (!trackers.is_empty()).then(|| SidebarSection {
+            title: "Trackers".into(),
+            open: i.trackers_open,
+            holds_selection: trackers_holds_selection,
+            items: trackers,
+        }),
+        sharing: sharing_section(i),
         chats: SidebarChats {
             title: "Chats".into(),
             open: i.chats_open,
@@ -588,7 +680,7 @@ pub(crate) fn sidebar(i: &SidebarInputs) -> SidebarModel {
             holds_selection: chats_holds_selection,
             help: chats_help(i.channels.len(), i.directs.len()),
             groups,
-            channels: i.channels.iter().filter(|c| in_group(c).is_none()).map(|c| counted(c).channel).collect(),
+            channels: top_channels.iter().copied().filter(|c| in_group(c).is_none()).map(|c| counted(c).channel).collect(),
             directs_title: "Direct Messages".into(),
             directs: i.directs.iter().map(direct).collect(),
             add: has(i.host, Some(HostWindow::NewChannel)).then(|| SidebarAdd {
@@ -699,18 +791,22 @@ pub(crate) fn group_menu(g: &SyncChatGroup, index: usize, count: usize) -> Vec<S
 /// Move to Group ▸ and Leave Channel….
 pub(crate) fn channel_menu(c: &SyncChannel, follow: &FollowLine, groups: &[SyncChatGroup]) -> Vec<SidebarMenuEntry> {
     let mut v = Vec::new();
-    if sync_can_share(c.role) {
+    let is_sub = c.parent_channel_id.is_some();
+    if !is_sub && sync_can_share(c.role) {
         v.push(entry("Share…", SidebarCommand::ShareChannel));
     }
-    if c.role != SyncRole::ReadOnly {
+    if c.role != SyncRole::ReadOnly && !c.waiting_for_key {
         v.push(entry("New Topic…", SidebarCommand::NewTopic));
+    }
+    if !is_sub {
+        v.push(entry("New Private Chat…", SidebarCommand::NewPrivateChat));
     }
     v.push(if c.muted { entry("Unmute", SidebarCommand::Unmute) } else { entry("Mute", SidebarCommand::Mute) });
     let agents = crate::chat_text::agents_menu(c);
     if agents.can_change {
         v.push(entry(&format!("{}…", agents.title), SidebarCommand::ChannelAgents));
     }
-    if follow.shown {
+    if !is_sub && follow.shown {
         v.push(SidebarMenuEntry::Item {
             title: follow.menu_title.clone(),
             command: SidebarCommand::SetFollow { on: !follow.on },
@@ -721,8 +817,10 @@ pub(crate) fn channel_menu(c: &SyncChannel, follow: &FollowLine, groups: &[SyncC
         });
     }
     v.push(entry("Rename…", SidebarCommand::RenameChannel));
-    v.push(move_to_group_menu(c, groups));
+    if !is_sub {
+        v.push(move_to_group_menu(c, groups));
+    }
     v.push(SidebarMenuEntry::Separator);
-    v.push(entry("Leave Channel…", SidebarCommand::LeaveChannel));
+    v.push(entry(if is_sub { "Leave Private Chat…" } else { "Leave Channel…" }, SidebarCommand::LeaveChannel));
     v
 }

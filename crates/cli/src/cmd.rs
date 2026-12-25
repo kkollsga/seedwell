@@ -7,7 +7,7 @@ use seedwell_control::proto::{AtGoalParam, FilePriorityParam, KindFilter, ListFi
 
 use crate::args::{Opts, Usage, parse_duration, parse_index_list, parse_rate};
 use crate::select::{Selection, parse_state};
-use crate::{agents, awake, chat, debug, mail, proxy, restart, sim, skill, sync, update};
+use crate::{agents, awake, chat, debug, mail, proxy, restart, send, sim, skill, sync, update};
 
 /// What `start` does with the files.
 #[derive(Clone, Debug, PartialEq)]
@@ -220,6 +220,8 @@ pub enum Cmd {
     Restart(restart::Restart),
     /// `proxy …` (the torrent proxy)
     Proxy(proxy::Cmd),
+    /// `send …` / `receive …` (quick single-use file transfers)
+    Send(send::Cmd),
     /// `relay [--port N] [--bind ADDR] [--key-file PATH]`
     Relay(sync::RelayArgs),
     /// `help [x]`
@@ -573,6 +575,8 @@ pub fn parse(args: Vec<String>) -> Result<Cmd, Usage> {
         "update" => Cmd::Update(update::parse(rest)?),
         "restart" => Cmd::Restart(restart::parse(rest)?),
         "proxy" => Cmd::Proxy(proxy::parse(rest)?),
+        "send" => Cmd::Send(send::parse_send(rest)?),
+        "receive" => Cmd::Send(send::parse_receive(rest)?),
         "relay" => Cmd::Relay(sync::parse_relay(rest)?),
         "help" => {
             // Options an agent passes everywhere (`--as kglite`, `--channel C`) change nothing here.

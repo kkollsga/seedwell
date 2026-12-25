@@ -1144,6 +1144,9 @@ impl SyncHandle {
         let ctx = self.inner.ctx.clone();
         let g = my_group(&ctx).ok_or_else(|| invalid(concat!("pair this ", seedwell_platform::computer!(), " with your other devices first (Settings › Devices)")))?;
         let f = ctx.registry.user_space(id).ok_or(SyncError::NotFound)?;
+        if on && f.kind == SpaceKind::Channel && f.membership.read().unwrap_or_else(|e| e.into_inner()).sub_chat().is_some() {
+            return Err(invalid("private sub-chats are shared with chosen members of the parent channel, not synced automatically to all devices"));
+        }
         if on && !f.role_of(ctx.key.public_key()).is_some_and(Role::admits) {
             return Err(invalid(format!("only an owner or admin of this {} can put it on all your devices", crate::roles::noun(&f))));
         }

@@ -90,6 +90,69 @@ import SwiftUI
 
     func setDirectAgents(_ access: SyncAgentAccess) { core.chatSetDirectAgents(access: access) }
 
+    func setDirectOffline(_ on: Bool) {
+        let core = core
+        CoreCalls.inOrder({ await catching { try await core.chatSetDirectOffline(on: on) } }) { [weak self] r in
+            if case .failure(let error) = r { self?.sync.alert("Couldn't update offline delivery", SyncText.message(error)) }
+            self?.changed()
+        }
+    }
+
+    /// Opens a modal window to start a private encrypted sub-chat inside `c`, picking members directly from `c`.
+    func newPrivateChat(_ c: SyncChannel) {
+        let win = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 420, height: 380),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        win.title = chatNewSubchatTexts(parentName: c.name).title
+        let view = ChatNewSubchatSheet(
+            core: core,
+            parent: c,
+            onCreated: { [weak self, weak win] sub in
+                win?.close()
+                self?.changed()
+                self?.show(.chat(channelId: sub.id, topicId: nil))
+            },
+            onCancel: { [weak win] in win?.close() }
+        )
+        win.contentViewController = NSHostingController(rootView: view)
+        win.center()
+        win.isReleasedWhenClosed = false
+        NSApp.activate()
+        win.makeKeyAndOrderFront(nil)
+    }
+
+    /// Opens a modal window to add parent-channel members to an existing private encrypted sub-chat `c`.
+    func addSubchatMembers(_ c: SyncChannel) {
+        guard let parentId = c.parentChannelId else { return }
+        let parentName = core.chatChannels().first { $0.id == parentId }?.name ?? "Channel"
+        let win = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 400, height: 340),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        win.title = chatAddSubchatMemberTexts(chatName: c.name, parentName: parentName).title
+        let view = ChatAddSubchatMemberSheet(
+            core: core,
+            sub: c,
+            parentId: parentId,
+            parentName: parentName,
+            onAdded: { [weak self, weak win] in
+                win?.close()
+                self?.changed()
+            },
+            onCancel: { [weak win] in win?.close() }
+        )
+        win.contentViewController = NSHostingController(rootView: view)
+        win.center()
+        win.isReleasedWhenClosed = false
+        NSApp.activate()
+        win.makeKeyAndOrderFront(nil)
+    }
+
     /// Draws one of the core's chat dialogs as an alert: its title, message and field, the action and Cancel at the
     /// bottom right. What the action runs with (`chatDialogCheck` of the field), or nil when it was cancelled.
     private func ask(_ d: ChatDialog) -> ChatDialogInput? {
@@ -129,9 +192,12 @@ import SwiftUI
         case .setFollow(let on): if let c = channel { setFollow(c, on) }
         case .wakeCommand: if let c = channel { askWakeCommand(c, dialog) }
         case .newTopic: if let c = channel { newTopic(c, dialog) }
+        case .newPrivateChat: if let c = channel { newPrivateChat(c) }
+        case .addSubchatMember: if let c = channel { addSubchatMembers(c) }
         case .rename: if let c = channel { rename(c, dialog) }
         case .leave: if let c = channel { leave(c, dialog) }
         case .setDirectAgents(let access): setDirectAgents(access)
+        case .setDirectOffline(let on): setDirectOffline(on)
         case .deleteConversation: if case .direct(let device) = place { deleteDirect(device, name: model.view.title, dialog) }
         case .setRole(let device, let role):
             if let c = channel { sync.setRole(c.id, device: device, deviceName: deviceName(device), role) { [model] in model.loadChatMembers() } }

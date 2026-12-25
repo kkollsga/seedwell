@@ -1790,7 +1790,7 @@ fn a_save_by_replace_and_the_finders_replace_take_the_name() {
     assert_eq!(made["name"].as_str(), Some("a.txt"), "{made}");
     assert_eq!(std::fs::read(place.join("a.txt")).unwrap(), b"saved anew");
     // Replace: a.txt goes, b.txt takes its name.
-    assert!(ask(&h, json!({"op":"delete","item":a["id"],"base":made["content_version"]})).is_ok());
+    assert!(ask(&h, json!({"op":"delete","item":made["id"],"base":made["content_version"]})).is_ok());
     let moved = ok(&h, json!({"op":"modify","item":b["id"],"name":"a.txt"}))["item"].clone();
     assert_eq!((moved["name"].as_str(), moved["id"].clone()), (Some("a.txt"), b["id"].clone()));
     assert_eq!(std::fs::read(place.join("a.txt")).unwrap(), b"bravo");

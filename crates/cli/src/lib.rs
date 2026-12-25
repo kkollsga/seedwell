@@ -21,6 +21,7 @@ pub mod debug;
 pub mod help;
 pub mod render;
 pub mod select;
+pub mod send;
 pub mod sim;
 pub mod skill;
 pub mod tags;

@@ -187,18 +187,40 @@ fn refusal(ctx: &Ctx, f: &Space, peer: &PeerHandle, req: &RemoveRequest) -> Opti
 /// is an admin of the folder now and the device a user there; answered either way. A device without the folder key
 /// (it cannot sign) leaves it to another owner device.
 pub(crate) async fn on_request(ctx: &Arc<Ctx>, peer: &Arc<PeerHandle>, f: Arc<Space>, req: RemoveRequest) {
-    if f.role_of(ctx.key.public_key()) != Some(Role::Owner) || f.secret.read().unwrap_or_else(|e| e.into_inner()).is_none() {
+    let me = *ctx.key.public_key();
+    if f.role_of(&me) != Some(Role::Owner) || f.secret.read().unwrap_or_else(|e| e.into_inner()).is_none() {
+        return;
+    }
+    let is_encrypted_channel = f.kind == crate::shared::SpaceKind::Channel
+        && ctx.registry.channel(&f.id).is_some_and(|c| lock(&c.quick_send).is_none());
+    // For encrypted channels, only the single designated signing authority may carry out removals so rotation is atomic.
+    if is_encrypted_channel
+        && f.membership.read().unwrap_or_else(|e| e.into_inner()).signing_authority() != Some(me)
+    {
         return;
     }
     let refused = refusal(ctx, &f, peer, &req);
     if refused.is_none() {
         let (device, known) = (req.device, req.seen);
-        // Decided again under the membership's lock: still a user, and no owner statement about it since the request.
-        let make = |m: &seedwell_sync_proto::members::Membership, serials: &mut crate::roles::Serials| {
-            let current = m.role(&device).is_some_and(|r| !r.admits()) && m.owner_serial(&device).unwrap_or(0) <= known;
-            if current { vec![Body::Remove { device, serial: serials.next(), at_s: crate::roles::now_s() }] } else { Vec::new() }
+        let changed = if is_encrypted_channel {
+            let current = {
+                let m = f.membership.read().unwrap_or_else(|e| e.into_inner());
+                m.role(&device).is_some_and(|r| !r.admits()) && m.owner_serial(&device).unwrap_or(0) <= known
+            };
+            if current {
+                crate::roles::remove_and_rotate(ctx, &f, device).unwrap_or(false)
+            } else {
+                false
+            }
+        } else {
+            // Decided again under the membership's lock: still a user, and no owner statement about it since the request.
+            let make = |m: &seedwell_sync_proto::members::Membership, serials: &mut crate::roles::Serials| {
+                let current = m.role(&device).is_some_and(|r| !r.admits()) && m.owner_serial(&device).unwrap_or(0) <= known;
+                if current { vec![Body::Remove { device, serial: serials.next(), at_s: crate::roles::now_s() }] } else { Vec::new() }
+            };
+            crate::roles::add_by_owner(&f, make) == Some(true)
         };
-        if crate::roles::add_by_owner(&f, make) == Some(true) {
+        if changed {
             crate::roles::changed(ctx, &f).await;
         }
     }

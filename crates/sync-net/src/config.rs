@@ -196,6 +196,9 @@ pub struct DirectEntry {
     /// (read once, moved into the conversations).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub read: Vec<String>,
+    /// Opt-in offline encrypted DM relay through shared channels' blind storage (`false`: direct sessions only).
+    #[serde(default)]
+    pub offline_dm: bool,
 }
 
 /// One private conversation on this device (`[[conversation]]`): the other device, as this one knows it. Deleting
@@ -253,6 +256,33 @@ pub struct ChannelEntry {
     /// own, like `muted`: never signed into the channel or sent to another device.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub group: String,
+    /// When `Some`, this channel is a hidden single-use quick-send file transfer tunnel (never shown in Chats).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quick_send: Option<QuickSendEntry>,
+}
+
+/// Persisted metadata for a hidden single-use quick-send channel (never shown in Chats).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QuickSendEntry {
+    /// `"sending"` or `"receiving"`.
+    pub direction: String,
+    /// Sanitized file name.
+    pub file_name: String,
+    /// Exact byte size.
+    pub size: u64,
+    /// Source file path (sending) or chosen destination folder (receiving).
+    pub path: PathBuf,
+    /// Temporary copy path staged inside Seedwell's state folder (sending with `--copy` only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temp_copy: Option<PathBuf>,
+    /// Creation time (Unix seconds).
+    pub created_s: u64,
+    /// Expiry time (Unix seconds; `0` = no expiry).
+    pub expires_s: u64,
+    /// Remote peer name, if known (e.g. from LinkReach).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub peer_name: String,
 }
 
 /// A group of channels in this device's sidebar (`[[chat_group]]`, in the user's order): a name and an icon the
@@ -379,6 +409,11 @@ pub struct SyncConfig {
     /// The user's own devices (0.1.13), once this device is in such a group.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub my_devices: Option<MyDevicesEntry>,
+    /// Private sub-chats this device explicitly left (`sub_channel_id -> highest owner grant serial for this device`
+    /// when leaving). Old blind-stored invitations with no newer grant are ignored; re-adding the device with a higher
+    /// owner grant serial supersedes the leave marker.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub left_subchats: std::collections::BTreeMap<String, u64>,
     /// The device list of 0.1.8 and earlier (read only; see [`DeviceEntry`]).
     #[serde(rename = "device", skip_serializing)]
     pub devices: Vec<DeviceEntry>,
@@ -399,6 +434,7 @@ impl Default for SyncConfig {
             chat_groups: Vec::new(),
             conversations: Vec::new(),
             my_devices: None,
+            left_subchats: std::collections::BTreeMap::new(),
             devices: Vec::new(),
             upgraded: false,
         }

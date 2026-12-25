@@ -11,9 +11,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use seedwell_sync_proto::codec::{Reader, put_bytes, put_varint};
-use seedwell_sync_proto::ids::{DeviceId, ShortId};
+use seedwell_sync_proto::ids::{DeviceId, FolderId, ShortId};
 use seedwell_sync_proto::keys::{Access, FolderSecret, Proof};
-use seedwell_sync_proto::members::{Body, INVITE_VERSION, Membership, Role, Statement, check_redeem, redeem_proof};
+use seedwell_sync_proto::members::{Body, INVITE_VERSION, Membership, Role, Signer, Statement, check_redeem, redeem_proof};
 use seedwell_sync_proto::msg::{Members, Message, OwnerKey};
 
 use crate::shared::{Ctx, Space, SpaceKind, lock};
@@ -103,12 +103,40 @@ fn bytes(m: &Membership) -> Vec<u8> {
     out
 }
 
-/// Writes a membership's [`bytes`] to `path` atomically.
+/// Writes a membership's [`bytes`] to `path` atomically and durably (`sync_all` before rename).
 pub(crate) fn write_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write as _;
     let tmp = path.with_extension("members.tmp");
-    std::fs::write(&tmp, bytes)?;
+    {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
     crate::shared::slow_disk();
     std::fs::rename(&tmp, path)
+}
+
+/// SecretStore key name for locally persisted room encryption epoch keys (survives >8 rotations across restarts).
+pub(crate) fn room_keys_name(id: &FolderId) -> String {
+    format!("room-keys-{id}")
+}
+
+/// Persists `ring` for channel `id` into `secrets` so old epoch keys remain readable after membership prunes old grants.
+pub(crate) fn save_room_keys(secrets: &dyn crate::secrets::SecretStore, id: &FolderId, ring: &seedwell_sync_proto::room_crypto::RoomKeyRing) {
+    let bytes = ring.to_bytes();
+    if let Err(e) = secrets.put(&room_keys_name(id), &bytes) {
+        eprintln!("seedwell chat: could not persist room keys for {id}: {e}");
+    }
+}
+
+/// Loads locally persisted room epoch keys for channel `id` from `secrets`.
+pub(crate) fn load_room_keys(secrets: &dyn crate::secrets::SecretStore, id: &FolderId) -> seedwell_sync_proto::room_crypto::RoomKeyRing {
+    secrets
+        .get(&room_keys_name(id))
+        .ok()
+        .flatten()
+        .and_then(|b| seedwell_sync_proto::room_crypto::RoomKeyRing::from_bytes(&b))
+        .unwrap_or_default()
 }
 
 /// "folder" or "channel", for messages.
@@ -120,17 +148,23 @@ pub(crate) fn noun(f: &Space) -> &'static str {
     }
 }
 
-/// Adds statements to a membership and keeps it on disk. True when roles or invitations changed (call [`changed`]
-/// then).
+/// Adds statements to a membership and keeps it on disk, serialized under `f.saving` so concurrent writers
+/// (admission, removal, rotation, MemberKey publication) can never overwrite each other's updates.
 pub(crate) fn add(f: &Space, statements: impl IntoIterator<Item = Statement>) -> bool {
-    {
+    let _turn = lock(&f.saving);
+    let data = {
         let mut m = f.membership.write().unwrap_or_else(|e| e.into_inner());
         let ended = m.set_now(now_s());
         if !m.add(statements) {
             return ended;
         }
+        bytes(&m)
+    };
+    if let Err(e) = write_bytes(&f.members_path, &data) {
+        f.problem(format!("the {}'s roles could not be saved: {e}", noun(f)));
+    } else {
+        f.clear_problem();
     }
-    keep(f);
     true
 }
 
@@ -166,7 +200,8 @@ pub(crate) fn add_by_owner(f: &Space, make: impl FnOnce(&Membership, &mut Serial
 /// lost: it saw the earlier one's "before" and said nothing). `make` takes no lock (the membership's is held; read
 /// another space's membership before, never inside); the file is saved after, outside it. As [`add`].
 pub(crate) fn add_decided(f: &Space, make: impl FnOnce(&Membership) -> Vec<Statement>) -> bool {
-    {
+    let _turn = lock(&f.saving);
+    let data = {
         let mut m = f.membership.write().unwrap_or_else(|e| e.into_inner());
         let ended = m.set_now(now_s());
         let statements = make(&m);
@@ -177,8 +212,13 @@ pub(crate) fn add_decided(f: &Space, make: impl FnOnce(&Membership) -> Vec<State
         if !m.add(statements) {
             return ended;
         }
+        bytes(&m)
+    };
+    if let Err(e) = write_bytes(&f.members_path, &data) {
+        f.problem(format!("the {}'s roles could not be saved: {e}", noun(f)));
+    } else {
+        f.clear_problem();
     }
-    keep(f);
     true
 }
 
@@ -213,18 +253,6 @@ fn decided(id: &seedwell_sync_proto::ids::FolderId) {
     }
 }
 
-/// Writes a space's membership to its file. The membership is locked only while its bytes are made, never for the
-/// write: the app's calls read it, and a disk may take long to save (a virus scanner reads each new file first). The
-/// saves take turns ([`Space::saving`]), and each writes the membership as it is at its turn, so the file never goes
-/// back to an older one.
-pub(crate) fn keep(f: &Space) {
-    let _turn = lock(&f.saving);
-    let b = bytes(&f.membership.read().unwrap_or_else(|e| e.into_inner()));
-    if let Err(e) = write_bytes(&f.members_path, &b) {
-        f.problem(format!("the {}'s membership could not be saved: {e}", noun(f)));
-    }
-}
-
 /// The sharing ended (or counts again) since the last look: true then (call [`changed`]).
 pub(crate) fn tick(f: &Space) -> bool {
     f.membership.write().unwrap_or_else(|e| e.into_inner()).set_now(now_s())
@@ -241,26 +269,401 @@ pub(crate) fn by_owner(f: &Space, body: Body) -> Option<Statement> {
 /// it published (or it published none): every member then shows them, also one that never met this device. True
 /// when it added one (call [`changed`] then, so the sessions get it).
 pub(crate) fn publish_profile(ctx: &Ctx, f: &Space) -> bool {
+    use seedwell_sync_proto::direct::{public_of, secret_of};
     use seedwell_sync_proto::members::profile_name_ok;
     let me = *ctx.key.public_key();
     let name = lock(&ctx.device_name).clone();
     let user = lock(&ctx.user_name).clone();
-    if !profile_name_ok(&name, false) || !profile_name_ok(&user, true) {
-        return false;
-    }
+    let mut changed = false;
     // Not into a devices group the device moved on from.
     if f.kind == SpaceKind::Devices && ctx.registry.devices().map(|g| g.id) != Some(f.id) {
         return false;
     }
-    let serial = {
-        let m = f.membership.read().unwrap_or_else(|e| e.into_inner());
-        if m.role(&me).is_none() || m.profile(&me) == Some((name.as_str(), user.as_str())) {
-            return false;
+    if profile_name_ok(&name, false) && profile_name_ok(&user, true) {
+        let serial = {
+            let m = f.membership.read().unwrap_or_else(|e| e.into_inner());
+            if m.role(&me).is_some() && m.profile(&me) != Some((name.as_str(), user.as_str())) {
+                Some(m.next_profile_serial(&me))
+            } else {
+                None
+            }
+        };
+        if let Some(serial) = serial {
+            let st = Statement::by_device(&ctx.key, &f.id, Body::Profile { device_name: name, user_name: user, serial, at_s: now_s() });
+            changed |= add(f, [st]);
         }
-        m.next_profile_serial(&me)
+    }
+    // Every member of a channel publishes its X25519 key so room owners and sub-chat creators can wrap room
+    // encryption keys for approved members (even across relays or while offline).
+    if f.kind == SpaceKind::Channel {
+        let my_xpk = public_of(&secret_of(&ctx.key));
+        let serial = {
+            let m = f.membership.read().unwrap_or_else(|e| e.into_inner());
+            if m.role(&me).is_some() && m.member_x25519(&me) != Some(my_xpk) {
+                Some(m.next_member_key_serial(&me))
+            } else {
+                None
+            }
+        };
+        if let Some(serial) = serial {
+            let st = Statement::by_device(&ctx.key, &f.id, Body::MemberKey { x25519: my_xpk, serial, at_s: now_s() });
+            changed |= add(f, [st]);
+        }
+    }
+    changed
+}
+
+/// Atomically removes `target_pk` from a folder or channel and (for encrypted channels) rotates its room encryption
+/// key to `next_epoch` under global lock order `order -> saving -> membership -> key_ring`, persisting durably before
+/// activating the new key in memory and refreshing blind-hosted sub-chat envelopes for surviving members.
+pub(crate) fn remove_and_rotate(ctx: &Arc<Ctx>, f: &Space, target_pk: [u8; 32]) -> Result<bool, crate::service::SyncError> {
+    use seedwell_sync_proto::direct::{public_of, secret_of};
+    use seedwell_sync_proto::random::array;
+    use seedwell_sync_proto::room_crypto::EncryptedChatBody;
+
+    let ch = if f.kind == SpaceKind::Channel { ctx.registry.channel(&f.id) } else { None };
+    let is_encrypted_channel = ch.as_ref().is_some_and(|c| lock(&c.quick_send).is_none());
+    // Global lock order: order -> saving -> membership -> settings -> store -> key_ring.
+    // Snapshot parent channel member X25519 keys BEFORE locking `ch.order` so we never nest locks across two channels.
+    let parent_member_keys: std::collections::BTreeMap<[u8; 32], [u8; 32]> = {
+        let parent_id = f.membership.read().unwrap_or_else(|e| e.into_inner()).sub_chat().map(|sc| FolderId::of_public_key(&sc.parent_pk));
+        parent_id
+            .and_then(|pid| ctx.registry.channel(&pid))
+            .map(|pch| pch.membership.read().unwrap_or_else(|e| e.into_inner()).approved_member_keys().into_iter().collect())
+            .unwrap_or_default()
     };
-    let st = Statement::by_device(&ctx.key, &f.id, Body::Profile { device_name: name, user_name: user, serial, at_s: now_s() });
-    add(f, [st])
+    let _order = ch.as_ref().map(|c| lock(&c.order));
+    let _turn = lock(&f.saving);
+    let Some(secret) = f.secret.read().unwrap_or_else(|e| e.into_inner()).clone() else {
+        return Err(crate::service::invalid("missing owner key"));
+    };
+    let me = *ctx.key.public_key();
+    let mut next = f.membership.read().unwrap_or_else(|e| e.into_inner()).clone();
+    if is_encrypted_channel && next.signing_authority() != Some(me) {
+        return Err(crate::service::invalid("only the channel's primary owner can remove members and rotate the encryption key"));
+    }
+    let serial = next.next_serial();
+    let remove_st = Statement::by_owner(&secret, Body::Remove { device: target_pk, serial, at_s: now_s() });
+    let mut changed = next.add([remove_st]);
+
+    type SubchatRefresh = (FolderId, [u8; 32], Vec<Statement>, Vec<([u8; 32], [u8; 32])>);
+    let mut rotated_key: Option<(u32, seedwell_sync_proto::room_crypto::RoomKey)> = None;
+    let mut subchat_refresh: Option<SubchatRefresh> = None;
+    if let Some(ch) = &ch
+        && is_encrypted_channel
+        && next.signing_authority() == Some(me)
+    {
+        let my_xpk = public_of(&secret_of(&ctx.key));
+        let mut keys: std::collections::BTreeMap<[u8; 32], [u8; 32]> = next.approved_member_keys().into_iter().collect();
+        if next.role(&me).is_some() {
+            keys.insert(me, my_xpk);
+        }
+        for (&pk, &xpk) in &parent_member_keys {
+            if next.role(&pk).is_some() && !keys.contains_key(&pk) && seedwell_sync_proto::room_crypto::is_valid_x25519(&xpk) {
+                keys.insert(pk, xpk);
+            }
+        }
+        // Also carry forward each surviving active member's previously wrapped X25519 key from prior RoomKey grants
+        // (essential when a sub-chat member was offline since creation and never connected directly to this sub-chat).
+        for st in next.statements() {
+            if let (Body::RoomKey { member, member_x25519, .. }, Signer::Folder) = (&st.body, st.signer)
+                && next.role(member).is_some()
+                && !keys.contains_key(member)
+                && seedwell_sync_proto::room_crypto::is_valid_x25519(member_x25519)
+            {
+                keys.insert(*member, *member_x25519);
+            }
+        }
+        for p in ctx.registry.peers() {
+            if next.role(&p.device_pk).is_some()
+                && !keys.contains_key(&p.device_pk)
+                && let Some(dk) = *lock(&p.direct_key)
+                && dk.device == p.device_pk
+                && seedwell_sync_proto::room_crypto::is_valid_x25519(&dk.x25519)
+            {
+                keys.insert(p.device_pk, dk.x25519);
+            }
+        }
+        for (&pk, &xpk) in lock(&ctx.peer_x25519).iter() {
+            if next.role(&pk).is_some() && !keys.contains_key(&pk) && seedwell_sync_proto::room_crypto::is_valid_x25519(&xpk) {
+                keys.insert(pk, xpk);
+            }
+        }
+        let approved: Vec<([u8; 32], [u8; 32])> = keys.into_iter().collect();
+        let mut rng = ring::rand::SystemRandom::new();
+        let (next_ep, new_key, mut stmts) = {
+            let ring = lock(&ch.key_ring);
+            ring.prepare_rotation(&secret, next.latest_room_key_epoch(), &approved, &mut rng)
+                .map_err(|e| crate::service::invalid(format!("room key rotation failed: {e}")))?
+        };
+        // If this is a private sub-chat, re-seal its title under the new active epoch so surviving/later members can read it.
+        let parent_id = next.sub_chat().map(|sc| FolderId::of_public_key(&sc.parent_pk));
+        if let Some(sc) = next.sub_chat() {
+            let pid = FolderId::of_public_key(&sc.parent_pk);
+            let title = lock(&ch.name).clone();
+            let salt: [u8; 12] = array(&mut rng).map_err(io::Error::other)?;
+            let encrypted_title = EncryptedChatBody::seal_title(&f.id, &pid, next_ep, &new_key, salt, &title).to_bytes();
+            stmts.push(Statement::by_owner(
+                &secret,
+                Body::SubChat {
+                    parent_pk: sc.parent_pk,
+                    creator: sc.creator,
+                    creator_sig: sc.creator_sig,
+                    epoch: next_ep,
+                    encrypted_title,
+                },
+            ));
+        }
+        changed |= next.add(stmts);
+        rotated_key = Some((next_ep, new_key));
+        if let Some(pid) = parent_id {
+            subchat_refresh = Some((pid, *secret.public_key(), next.statements().cloned().collect(), approved));
+        }
+    }
+
+    if !changed {
+        return Ok(false);
+    }
+    save(&f.members_path, &next)?;
+    *f.membership.write().unwrap_or_else(|e| e.into_inner()) = next;
+    let ring_to_save = if let (Some(ch), Some((ep, key))) = (&ch, rotated_key) {
+        let mut ring = lock(&ch.key_ring);
+        ring.insert(ep, key);
+        Some(ring.clone())
+    } else {
+        None
+    };
+    f.clear_problem();
+    drop(_turn);
+    drop(_order);
+    if let Some(ring) = ring_to_save {
+        save_room_keys(&*ctx.secrets, &f.id, &ring);
+    }
+    if let Some((pid, sub_pk, stmts, approved)) = subchat_refresh {
+        let _ = crate::blind::deposit_subchat_invites(ctx, pid, sub_pk, &stmts, &approved);
+    }
+    Ok(true)
+}
+
+/// Synchronises a channel's owner-managed [`seedwell_sync_proto::room_crypto::RoomKeyRing`] with its membership:
+/// - Unwraps owner-signed epoch keys addressed to this device and decrypts any previously locked messages (returning
+///   those newly decrypted messages so callers replay delivery events exactly once).
+/// - On the room's single designated signing authority (`signing_authority() == Some(me)`): rotates atomically when
+///   any previously keyed member is no longer active (removed or expired), or wraps the current epoch for newly
+///   approved members / rotated X25519 keys. Persists durably before activating any new key in memory.
+pub(crate) fn sync_room_keys(ctx: &Arc<Ctx>, f: &Space) -> (bool, Vec<seedwell_sync_proto::chat::ChatMessage>) {
+    use seedwell_sync_proto::direct::{public_of, secret_of};
+    use seedwell_sync_proto::ids::FolderId;
+    use seedwell_sync_proto::members::Signer;
+    use seedwell_sync_proto::random::array;
+    use seedwell_sync_proto::room_crypto::{EncryptedChatBody, wrap_room_key};
+
+    if f.kind != SpaceKind::Channel {
+        return (false, Vec::new());
+    }
+    let Some(ch) = ctx.registry.channel(&f.id) else {
+        return (false, Vec::new());
+    };
+    if lock(&ch.quick_send).is_some() {
+        return (false, Vec::new());
+    }
+    let me = *ctx.key.public_key();
+    let my_xsec = secret_of(&ctx.key);
+    let my_xpk = public_of(&my_xsec);
+
+    // 1. Unwrap any owner-signed epoch keys addressed to this device.
+    // Snapshot membership BEFORE locking `store` / `key_ring` to avoid any RwLock/Mutex lock-order cycle.
+    let m_snapshot = f.membership.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut newly_unlocked = Vec::new();
+    let mut has_attachments = false;
+    let ring_to_save = {
+        let mut store = lock(&ch.store);
+        let mut ring = lock(&ch.key_ring);
+        let added = ring.sync_from_membership(&f.id, &m_snapshot, &me, &my_xsec);
+        if added {
+            let (msgs, att) = store.decrypt_all(&ring);
+            newly_unlocked = msgs;
+            has_attachments = att;
+            if let Some(sc) = m_snapshot.sub_chat() {
+                let parent_id = FolderId::of_public_key(&sc.parent_pk);
+                if let Ok(env) = EncryptedChatBody::from_bytes(sc.encrypted_title)
+                    && let Some(title) = env.open_title(&f.id, &parent_id, &ring)
+                {
+                    *lock(&ch.name) = title;
+                }
+            }
+            Some(ring.clone())
+        } else {
+            None
+        }
+    };
+    if let Some(ring) = ring_to_save {
+        save_room_keys(&*ctx.secrets, &f.id, &ring);
+    }
+    if !newly_unlocked.is_empty() {
+        ch.flush_store();
+    }
+    if has_attachments {
+        crate::blind::try_unwrap_missing_blobs(ctx, &ch);
+        let room: Arc<dyn crate::room::Room> = ch.clone();
+        crate::blobs::kick(ctx, &room);
+    }
+
+    // 2. Single-writer designated owner duties under `order -> saving`: rotate if any keyed member became inactive
+    // (removed or expired), or wrap the current epoch key for active members lacking a grant for their current X25519 key.
+    let parent_member_keys: std::collections::BTreeMap<[u8; 32], [u8; 32]> = m_snapshot
+        .sub_chat()
+        .map(|sc| FolderId::of_public_key(&sc.parent_pk))
+        .and_then(|pid| ctx.registry.channel(&pid))
+        .map(|pch| pch.membership.read().unwrap_or_else(|e| e.into_inner()).approved_member_keys().into_iter().collect())
+        .unwrap_or_default();
+    let _order = lock(&ch.order);
+    let _turn = lock(&f.saving);
+    let Some(secret) = f.secret.read().unwrap_or_else(|e| e.into_inner()).clone() else {
+        return (false, newly_unlocked);
+    };
+    let mut next = f.membership.read().unwrap_or_else(|e| e.into_inner()).clone();
+    if next.signing_authority() != Some(me) || !next.encrypted_room() {
+        return (false, newly_unlocked);
+    }
+    let latest_epoch = next.latest_room_key_epoch();
+    let mut keys: std::collections::BTreeMap<[u8; 32], [u8; 32]> = next.approved_member_keys().into_iter().collect();
+    if next.role(&me).is_some() {
+        keys.insert(me, my_xpk);
+    }
+    for (&pk, &xpk) in &parent_member_keys {
+        if next.role(&pk).is_some() && !keys.contains_key(&pk) && seedwell_sync_proto::room_crypto::is_valid_x25519(&xpk) {
+            keys.insert(pk, xpk);
+        }
+    }
+    for st in next.statements() {
+        if let (Body::RoomKey { member, member_x25519, .. }, Signer::Folder) = (&st.body, st.signer)
+            && next.role(member).is_some()
+            && !keys.contains_key(member)
+            && seedwell_sync_proto::room_crypto::is_valid_x25519(member_x25519)
+        {
+            keys.insert(*member, *member_x25519);
+        }
+    }
+    for p in ctx.registry.peers() {
+        if next.role(&p.device_pk).is_some()
+            && !keys.contains_key(&p.device_pk)
+            && let Some(dk) = *lock(&p.direct_key)
+            && dk.device == p.device_pk
+            && seedwell_sync_proto::room_crypto::is_valid_x25519(&dk.x25519)
+        {
+            keys.insert(p.device_pk, dk.x25519);
+        }
+    }
+    for (&pk, &xpk) in lock(&ctx.peer_x25519).iter() {
+        if next.role(&pk).is_some() && !keys.contains_key(&pk) && seedwell_sync_proto::room_crypto::is_valid_x25519(&xpk) {
+            keys.insert(pk, xpk);
+        }
+    }
+    let mut keyed_at_latest: std::collections::BTreeSet<([u8; 32], [u8; 32])> = std::collections::BTreeSet::new();
+    let mut inactive_was_keyed = false;
+    for st in next.statements() {
+        if let (Body::RoomKey { epoch, member, member_x25519, .. }, Signer::Folder) = (&st.body, st.signer)
+            && *epoch == latest_epoch
+        {
+            keyed_at_latest.insert((*member, *member_x25519));
+            if next.role(member).is_none() {
+                inactive_was_keyed = true;
+            }
+        }
+    }
+
+    let approved: Vec<([u8; 32], [u8; 32])> = keys.into_iter().collect();
+    let mut rng = ring::rand::SystemRandom::new();
+    if inactive_was_keyed {
+        let prep = {
+            let ring = lock(&ch.key_ring);
+            ring.prepare_rotation(&secret, latest_epoch, &approved, &mut rng)
+        };
+        let Ok((next_ep, new_key, mut stmts)) = prep else {
+            f.problem("the channel's encryption key could not be rotated".into());
+            return (false, newly_unlocked);
+        };
+        let parent_id = next.sub_chat().map(|sc| FolderId::of_public_key(&sc.parent_pk));
+        if let Some(sc) = next.sub_chat() {
+            let pid = FolderId::of_public_key(&sc.parent_pk);
+            let title = lock(&ch.name).clone();
+            if let Ok(salt) = array::<12>(&mut rng) {
+                let encrypted_title = EncryptedChatBody::seal_title(&f.id, &pid, next_ep, &new_key, salt, &title).to_bytes();
+                stmts.push(Statement::by_owner(
+                    &secret,
+                    Body::SubChat {
+                        parent_pk: sc.parent_pk,
+                        creator: sc.creator,
+                        creator_sig: sc.creator_sig,
+                        epoch: next_ep,
+                        encrypted_title,
+                    },
+                ));
+            }
+        }
+        if !next.add(stmts) {
+            return (false, newly_unlocked);
+        }
+        if let Err(e) = save(&f.members_path, &next) {
+            f.problem(format!("the channel's rotated keys could not be saved: {e}"));
+            return (false, newly_unlocked);
+        }
+        let stmts_snapshot: Vec<Statement> = next.statements().cloned().collect();
+        *f.membership.write().unwrap_or_else(|e| e.into_inner()) = next;
+        let ring_to_save = {
+            let mut ring = lock(&ch.key_ring);
+            ring.insert(next_ep, new_key);
+            ring.clone()
+        };
+        f.clear_problem();
+        drop(_turn);
+        drop(_order);
+        save_room_keys(&*ctx.secrets, &f.id, &ring_to_save);
+        if let Some(pid) = parent_id {
+            let _ = crate::blind::deposit_subchat_invites(ctx, pid, *secret.public_key(), &stmts_snapshot, &approved);
+        }
+        return (true, newly_unlocked);
+    }
+
+    let current_key = lock(&ch.key_ring).key_for(latest_epoch).cloned();
+    let Some(current_key) = current_key else {
+        return (false, newly_unlocked);
+    };
+    let mut grants = Vec::new();
+    for (member_pk, member_xpk) in approved {
+        if keyed_at_latest.contains(&(member_pk, member_xpk)) {
+            continue;
+        }
+        let Ok(eph_secret) = array::<32>(&mut rng) else { continue };
+        match wrap_room_key(&f.id, latest_epoch, &current_key, &member_pk, &member_xpk, eph_secret) {
+            Ok((ephemeral, wrapped)) => {
+                grants.push(Statement::by_owner(
+                    &secret,
+                    Body::RoomKey {
+                        epoch: latest_epoch,
+                        member: member_pk,
+                        member_x25519: member_xpk,
+                        ephemeral,
+                        wrapped,
+                    },
+                ));
+            }
+            Err(e) => {
+                f.problem(format!("could not wrap encryption key for a member: {e}"));
+            }
+        }
+    }
+    if grants.is_empty() || !next.add(grants) {
+        return (false, newly_unlocked);
+    }
+    if let Err(e) = save(&f.members_path, &next) {
+        f.problem(format!("the channel's encryption keys could not be saved: {e}"));
+        return (false, newly_unlocked);
+    }
+    *f.membership.write().unwrap_or_else(|e| e.into_inner()) = next;
+    f.clear_problem();
+    (true, newly_unlocked)
 }
 
 /// The membership changed: bring a folder's core, the sessions and this device's duties in line.
@@ -343,9 +746,15 @@ fn send_members(ctx: &Arc<Ctx>, f: &Space, p: &Arc<crate::shared::PeerHandle>, s
 
 pub(crate) async fn changed(ctx: &Arc<Ctx>, f: &Arc<Space>) {
     let me = *ctx.key.public_key();
-    // Admitted (or not named here yet): the others learn this device's name with the statements below.
+    // Admitted (or not named here yet): the others learn this device's name and X25519 key with the statements below.
     publish_profile(ctx, f);
     confirm_admitted(ctx, f);
+    let (_, newly_unlocked) = sync_room_keys(ctx, f);
+    if !newly_unlocked.is_empty()
+        && let Some(ch) = ctx.registry.channel(&f.id)
+    {
+        crate::chat::announce_unlocked(ctx, &ch, &newly_unlocked).await;
+    }
     // Removals this device asked for that the owners carried out are done.
     crate::removals::settle(f);
     // The folder is Read only (its owners' setting) and this device is not an owner: it holds its changes back.

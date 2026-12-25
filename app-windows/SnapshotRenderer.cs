@@ -174,6 +174,7 @@ sealed class SnapshotRenderer(App app, FlyoutWindow flyout, string dir, string t
             throw new InvalidOperationException($"library-sharing: {drawnRows} of {allRows} rows drawn, for the few in view");
         }
         await Place(new LibraryPlace.FolderSync(), "library-foldersync");
+        await Place(new LibraryPlace.QuickSend(), "library-quicksend");
         // Settings: Updates, Devices and Folder Sync's Cloudflare rendezvous (off: the guide).
         await Place(new LibraryPlace.Settings(), "library-settings");
         // Every tab of Settings (W5), as its tab button shows it.

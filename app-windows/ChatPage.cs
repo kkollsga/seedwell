@@ -118,7 +118,7 @@ sealed class ChatPage
         };
         root.Drop += async (_, e) =>
         {
-            if (!e.DataView.Contains(Windows.ApplicationModel.DataTransfer.StandardDataFormats.StorageItems)) return;
+            if (model?.Composer is not { CanPost: true, Attach: true } || !e.DataView.Contains(Windows.ApplicationModel.DataTransfer.StandardDataFormats.StorageItems)) return;
             // Dropped onto the field's text: the images' references go where they land (the core places them).
             var point = e.GetPosition(draft);
             uint? at = draft.Text.Length > 0 && point.X >= 0 && point.Y >= 0 && point.X <= draft.ActualWidth && point.Y <= draft.ActualHeight
@@ -374,6 +374,8 @@ sealed class ChatPage
         if (c.ReplyQuote is ChatQuote q) content.Children.Add(Quote(q, false));
         var gallery = AddImages(content, c, ColumnWidth(false) - Edge - 2 * BlockPadX, HorizontalAlignment.Center);
         if (Body(c.Body, ink) is UIElement body) content.Children.Add(body);
+        foreach (var card in c.QuickSends) content.Children.Add(QuickSendPage.Card(app, attachments, card, Redraw));
+        foreach (var card in c.SyncFolders) content.Children.Add(SyncFolderCard(card));
         if (c.Files.Length > 0) content.Children.Add(attachments.Files(c.Place, c.Files, Redraw));
         if (Tags(c) is UIElement tags) content.Children.Add(tags);
         var top = c.StartsRun ? 6 : 0;
@@ -454,6 +456,18 @@ sealed class ChatPage
             };
             bubble = new Border { Child = text, Padding = new Thickness(12, 7, 12, 7), CornerRadius = new CornerRadius(Theme.BubbleRadius), Background = rest, MaxWidth = BubbleMax, HorizontalAlignment = side };
             stack.Children.Add(bubble);
+        }
+        foreach (var card in c.QuickSends)
+        {
+            var view = QuickSendPage.Card(app, attachments, card, Redraw);
+            view.HorizontalAlignment = side;
+            stack.Children.Add(view);
+        }
+        foreach (var card in c.SyncFolders)
+        {
+            var view = SyncFolderCard(card);
+            view.HorizontalAlignment = side;
+            stack.Children.Add(view);
         }
         if (c.Files.Length > 0)
         {
@@ -784,7 +798,22 @@ sealed class ChatPage
             attach.Margin = new Thickness(0, 0, 0, 2);
             Help(attach, attachments.Texts.AttachHelp);
             Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(attach, attachments.Texts.Attach);
-            attach.Click += (_, _) => PickAttachments();
+            var menu = new MenuFlyout();
+            var file = new MenuFlyoutItem { Text = attachments.Texts.AttachFileMenu };
+            file.Click += (_, _) => PickAttachments();
+            var quick = new MenuFlyoutItem { Text = attachments.Texts.AttachQuickSendMenu };
+            quick.Click += (_, _) => QuickSendPage.Send(app, null, link =>
+            {
+                draft.Text = SeedwellFfiMethods.QuickSendInsertLink(draft.Text, link);
+                draft.SelectionStart = draft.Text.Length;
+                draft.Focus(FocusState.Programmatic);
+            });
+            var shareFolder = new MenuFlyoutItem { Text = attachments.Texts.AttachShareFolderMenu };
+            shareFolder.Click += (_, _) => ShowShareFolderDialog();
+            menu.Items.Add(file);
+            menu.Items.Add(quick);
+            menu.Items.Add(shareFolder);
+            attach.Flyout = menu;
             row.Children.Add(attach);
         }
         if (attach is not null) attach.Visibility = c.Attach ? Visibility.Visible : Visibility.Collapsed;
@@ -1009,6 +1038,15 @@ sealed class ChatPage
             case ChatPageCommand.SetDirectAgents access:
                 call = Call(() => Task.Run(() => app.Core.ChatSetDirectAgents(access.Access)), e => new SyncAlert(e, ""));
                 break;
+            case ChatPageCommand.SetDirectOffline offline:
+                call = Call(() => app.Core.ChatSetDirectOffline(offline.On), e => new SyncAlert(e, ""));
+                break;
+            case ChatPageCommand.NewPrivateChat when channel is not null:
+                ShowNewSubchatDialog(app, channel);
+                return Task.CompletedTask;
+            case ChatPageCommand.AddSubchatMember when channel is not null:
+                ShowAddSubchatMemberDialog(app, channel);
+                return Task.CompletedTask;
             case ChatPageCommand.SetRole sr when channel is not null:
                 var who = members.FirstOrDefault(m => m.DeviceId == sr.DeviceId)?.Name ?? "";
                 call = Call(() => app.Core.SyncSetRole(channel.Id, sr.DeviceId, sr.Role), e => SeedwellFfiMethods.SyncSetRoleFailed(who, e), () => LoadMembers(false));
@@ -1091,6 +1129,245 @@ sealed class ChatPage
         {
             _ = Windows.System.Launcher.LaunchUriAsync(uri);
         }
+    }
+
+    static (Brush Fill, Brush Border, Brush IconTint, Brush StatusInk) SyncFolderToneStyle(ChatSyncFolderTone tone) => tone switch
+    {
+        ChatSyncFolderTone.Accent => (Theme.Brush(Theme.Accent, 0.06), Theme.Brush(Theme.Accent, 0.26), Theme.Brush(Theme.Accent), Res("TextFillColorSecondaryBrush")),
+        ChatSyncFolderTone.Success => (Theme.Brush(Theme.Color("SystemFillColorSuccessBrush"), 0.06), Theme.Brush(Theme.Color("SystemFillColorSuccessBrush"), 0.28), Res("SystemFillColorSuccessBrush"), Res("TextFillColorSecondaryBrush")),
+        ChatSyncFolderTone.Danger => (Theme.Brush(Theme.Color("SystemFillColorCriticalBrush"), 0.06), Theme.Brush(Theme.Color("SystemFillColorCriticalBrush"), 0.30), Res("SystemFillColorCriticalBrush"), Res("SystemFillColorCriticalBrush")),
+        _ => (Theme.Faint(0.045), Theme.Faint(0.12), Res("TextFillColorSecondaryBrush"), Res("TextFillColorSecondaryBrush")),
+    };
+
+    FrameworkElement SyncFolderCard(ChatSyncFolderCard card)
+    {
+        var (fill, border, iconTint, statusInk) = SyncFolderToneStyle(card.Tone);
+        var box = new StackPanel
+        {
+            Spacing = 6,
+            Padding = new Thickness(12, 10, 12, 10),
+            CornerRadius = new CornerRadius(8),
+            MaxWidth = 420,
+            Background = fill,
+            BorderThickness = new Thickness(1),
+            BorderBrush = border,
+        };
+        ToolTipService.SetToolTip(box, card.HelpText);
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(box, card.AccessibilityLabel);
+        var head = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        head.Children.Add(new FontIcon { Glyph = "\uE8B7", FontSize = 16, Foreground = iconTint, VerticalAlignment = VerticalAlignment.Center });
+        var title = new TextBlock { Text = card.FolderName, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center };
+        if (card.State == ChatSyncFolderState.Expired) title.Foreground = Res("TextFillColorSecondaryBrush");
+        head.Children.Add(title);
+        box.Children.Add(head);
+        box.Children.Add(new TextBlock { Text = card.StatusText, TextWrapping = TextWrapping.Wrap, Foreground = statusInk });
+        if (card.ShowProgress)
+            box.Children.Add(new ProgressBar { Minimum = 0, Maximum = 1, Value = card.Progress });
+        void TriggerPrimary()
+        {
+            if (card.PrimaryAction == ChatSyncFolderAction.Join)
+                app.Open([app.Core.RouteLink(card.Link)]);
+            else if (card.PrimaryAction == ChatSyncFolderAction.OpenFolder && card.LocalPath is string p && !Quiet.On)
+                Shell.Start(new System.Diagnostics.ProcessStartInfo(p) { UseShellExecute = true });
+            else if (card.PrimaryAction == ChatSyncFolderAction.OpenSyncPage)
+            {
+                app.ShowPlace(new LibraryPlace.FolderSync());
+                app.LibraryWindowIfCreated?.Pane.SyncPage?.Choose(card.FolderId);
+            }
+        }
+        var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        if (!string.IsNullOrEmpty(card.ActionLabel) && card.PrimaryAction != ChatSyncFolderAction.None)
+        {
+            var primary = new Button { Content = card.ActionLabel };
+            primary.Tapped += (_, e) => e.Handled = true;
+            primary.Click += (_, _) => TriggerPrimary();
+            actions.Children.Add(primary);
+        }
+        if (card.CanReveal && card.LocalPath is string revealPath)
+        {
+            var show = new Button { Content = QuickSendPage.Texts.ShowInFolder };
+            show.Tapped += (_, e) => e.Handled = true;
+            show.Click += (_, _) =>
+            {
+                if (!Quiet.On) Shell.Start(new System.Diagnostics.ProcessStartInfo("explorer.exe", $"/select,\"{revealPath}\"") { UseShellExecute = true });
+            };
+            actions.Children.Add(show);
+        }
+        if (actions.Children.Count > 0) box.Children.Add(actions);
+        if (card.PrimaryAction != ChatSyncFolderAction.None) box.Tapped += (_, _) => TriggerPrimary();
+        return box;
+    }
+
+    async void ShowShareFolderDialog()
+    {
+        var texts = SeedwellFfiMethods.ChatShareFolderTexts();
+        try
+        {
+            var root = app.LibraryWindowIfCreated?.Content?.XamlRoot;
+            if (root is null) return;
+            var folders = await Task.Run(() => app.Core.SyncSnapshot().Folders);
+            var choices = SeedwellFfiMethods.ChatShareFolderChoices(folders);
+            var body = new StackPanel { Spacing = 12 };
+            var combo = new ComboBox { Header = texts.FolderLabel, HorizontalAlignment = HorizontalAlignment.Stretch };
+            foreach (var c in choices) combo.Items.Add(new ComboBoxItem { Content = $"{c.Name} ({c.Detail})", Tag = c.FolderId });
+            if (combo.Items.Count > 0) combo.SelectedIndex = 0;
+            var roleBox = new ComboBox { Header = texts.AccessLabel, HorizontalAlignment = HorizontalAlignment.Stretch };
+            roleBox.Items.Add(new ComboBoxItem { Content = texts.ReadWriteLabel, Tag = SyncRole.ReadWrite });
+            roleBox.Items.Add(new ComboBoxItem { Content = texts.ReadOnlyLabel, Tag = SyncRole.ReadOnly });
+            roleBox.SelectedIndex = choices.Length > 0 && choices[0].DefaultRole == SyncRole.ReadOnly ? 1 : 0;
+            combo.SelectionChanged += (_, _) =>
+            {
+                if (combo.SelectedIndex >= 0 && combo.SelectedIndex < choices.Length)
+                    roleBox.SelectedIndex = choices[combo.SelectedIndex].DefaultRole == SyncRole.ReadOnly ? 1 : 0;
+            };
+            if (choices.Length == 0)
+                body.Children.Add(new TextBlock { Text = texts.EmptyMessage, TextWrapping = TextWrapping.Wrap });
+            else
+            {
+                body.Children.Add(combo);
+                body.Children.Add(roleBox);
+            }
+            var dlg = new ContentDialog
+            {
+                XamlRoot = root,
+                Title = texts.Title,
+                PrimaryButtonText = texts.InsertButton,
+                CloseButtonText = texts.CancelButton,
+                DefaultButton = ContentDialogButton.Primary,
+                IsPrimaryButtonEnabled = choices.Length > 0,
+                Content = body,
+            };
+            if (await dlg.ShowAsync() == ContentDialogResult.Primary && combo.SelectedItem is ComboBoxItem sel && sel.Tag is string fid)
+            {
+                var role = (roleBox.SelectedItem as ComboBoxItem)?.Tag is SyncRole r ? r : SyncRole.ReadWrite;
+                var invite = await app.Core.SyncCreateInvite(fid, role, texts.DefaultMaxUses, texts.DefaultValidDays, null);
+                draft.Text = SeedwellFfiMethods.ChatInsertSyncLink(draft.Text, invite.Link);
+                draft.SelectionStart = draft.Text.Length;
+                draft.Focus(FocusState.Programmatic);
+            }
+        }
+        catch (Exception e) { app.Alert(new SyncAlert(texts.FailureTitle, CoreCalls.Message(e))); }
+    }
+
+    static CheckBox MemberCheckBox(SyncMember m)
+    {
+        var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, VerticalAlignment = VerticalAlignment.Center };
+        row.Children.Add(new Microsoft.UI.Xaml.Shapes.Ellipse
+        {
+            Width = 7,
+            Height = 7,
+            VerticalAlignment = VerticalAlignment.Center,
+            Fill = m.Online ? Res("SystemFillColorSuccessBrush") : Res("TextFillColorTertiaryBrush"),
+        });
+        var label = string.IsNullOrEmpty(m.User) ? m.Name : $"{m.User} ({m.Name})";
+        row.Children.Add(new TextBlock { Text = label, VerticalAlignment = VerticalAlignment.Center });
+        return new CheckBox { Content = row };
+    }
+
+    internal static async void ShowAddSubchatMemberDialog(App app, SyncChannel sub)
+    {
+        if (sub.ParentChannelId is not string parentId) return;
+        string? failureTitle = null;
+        try
+        {
+            var root = app.LibraryWindowIfCreated?.Content?.XamlRoot;
+            if (root is null) return;
+            var parentName = (await Task.Run(() => app.Core.ChatChannels())).FirstOrDefault(c => c.Id == parentId)?.Name ?? "";
+            var texts = SeedwellFfiMethods.ChatAddSubchatMemberTexts(sub.Name, parentName);
+            failureTitle = texts.FailureTitle;
+            var existing = (await Task.Run(() => app.Core.SyncMembers(sub.Id))).Select(m => m.DeviceId).ToHashSet();
+            var candidates = (await Task.Run(() => app.Core.SyncMembers(parentId))).Where(m => !m.IsMe && !existing.Contains(m.DeviceId)).ToArray();
+            var body = new StackPanel { Spacing = 10 };
+            body.Children.Add(new TextBlock { Text = texts.Subtitle, Foreground = Res("TextFillColorSecondaryBrush") });
+            var checks = new List<(string DeviceId, CheckBox Box)>();
+            if (candidates.Length == 0)
+                body.Children.Add(new TextBlock { Text = texts.EmptyMembers, TextWrapping = TextWrapping.Wrap, Foreground = Res("TextFillColorSecondaryBrush") });
+            else
+            {
+                var list = new StackPanel { Spacing = 4 };
+                foreach (var m in candidates)
+                {
+                    var cb = MemberCheckBox(m);
+                    checks.Add((m.DeviceId, cb));
+                    list.Children.Add(cb);
+                }
+                body.Children.Add(new ScrollViewer { Content = list, MaxHeight = 180 });
+            }
+            var dlg = new ContentDialog
+            {
+                XamlRoot = root,
+                Title = texts.Title,
+                PrimaryButtonText = texts.AddButton,
+                CloseButtonText = texts.CancelButton,
+                DefaultButton = ContentDialogButton.Primary,
+                IsPrimaryButtonEnabled = false,
+                Content = body,
+            };
+            foreach (var (_, box) in checks)
+            {
+                box.Checked += (_, _) => dlg.IsPrimaryButtonEnabled = checks.Any(c => c.Box.IsChecked == true);
+                box.Unchecked += (_, _) => dlg.IsPrimaryButtonEnabled = checks.Any(c => c.Box.IsChecked == true);
+            }
+            if (await dlg.ShowAsync() == ContentDialogResult.Primary)
+            {
+                foreach (var id in checks.Where(c => c.Box.IsChecked == true).Select(c => c.DeviceId))
+                {
+                    await app.Core.ChatSubchatAddMember(sub.Id, id);
+                }
+                app.LibraryWindowIfCreated?.Pane.Refresh();
+                app.LibraryWindowIfCreated?.Pane.ChatPageShown?.Update();
+            }
+        }
+        catch (Exception e) { app.Alert(new SyncAlert(failureTitle ?? sub.Name, CoreCalls.Message(e))); }
+    }
+
+    internal static async void ShowNewSubchatDialog(App app, SyncChannel parent)
+    {
+        var texts = SeedwellFfiMethods.ChatNewSubchatTexts(parent.Name);
+        try
+        {
+            var root = app.LibraryWindowIfCreated?.Content?.XamlRoot;
+            if (root is null) return;
+            var peers = (await Task.Run(() => app.Core.SyncMembers(parent.Id))).Where(m => !m.IsMe).ToArray();
+            var body = new StackPanel { Spacing = 10 };
+            body.Children.Add(new TextBlock { Text = texts.Subtitle, Foreground = Res("TextFillColorSecondaryBrush") });
+            var nameBox = new TextBox { Header = texts.NameLabel, PlaceholderText = texts.NamePlaceholder };
+            body.Children.Add(nameBox);
+            body.Children.Add(new TextBlock { Text = texts.MembersLabel, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold });
+            var checks = new List<(string DeviceId, CheckBox Box)>();
+            if (peers.Length == 0)
+                body.Children.Add(new TextBlock { Text = texts.EmptyMembers, TextWrapping = TextWrapping.Wrap, Foreground = Res("TextFillColorSecondaryBrush") });
+            else
+            {
+                var list = new StackPanel { Spacing = 4 };
+                foreach (var m in peers)
+                {
+                    var cb = MemberCheckBox(m);
+                    checks.Add((m.DeviceId, cb));
+                    list.Children.Add(cb);
+                }
+                body.Children.Add(new ScrollViewer { Content = list, MaxHeight = 160 });
+            }
+            var dlg = new ContentDialog
+            {
+                XamlRoot = root,
+                Title = texts.Title,
+                PrimaryButtonText = texts.CreateButton,
+                CloseButtonText = texts.CancelButton,
+                DefaultButton = ContentDialogButton.Primary,
+                IsPrimaryButtonEnabled = false,
+                Content = body,
+            };
+            nameBox.TextChanged += (_, _) => dlg.IsPrimaryButtonEnabled = !string.IsNullOrWhiteSpace(nameBox.Text);
+            if (await dlg.ShowAsync() == ContentDialogResult.Primary)
+            {
+                var selected = checks.Where(c => c.Box.IsChecked == true).Select(c => c.DeviceId).ToArray();
+                var sub = await app.Core.ChatNewSubchat(parent.Id, nameBox.Text.Trim(), selected, false);
+                app.LibraryWindowIfCreated?.Pane.Refresh();
+                app.ShowPlace(new LibraryPlace.Chat(sub.Id, null));
+            }
+        }
+        catch (Exception e) { app.Alert(new SyncAlert(texts.Title, CoreCalls.Message(e))); }
     }
 
     // ----------------------------------------------------------------------------------------------- composer

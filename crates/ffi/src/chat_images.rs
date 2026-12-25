@@ -119,6 +119,12 @@ pub struct ChatImageTexts {
     pub attach: String,
     /// Its tooltip.
     pub attach_help: String,
+    /// Menu item for attaching a regular file or image in the composer's attach menu.
+    pub attach_file_menu: String,
+    /// Menu item for inserting a Quick Send single-use link in the composer's attach menu.
+    pub attach_quick_send_menu: String,
+    /// Menu item for sharing a synced folder via chat in the composer's attach menu.
+    pub attach_share_folder_menu: String,
     /// Shown over the composer while images are dragged onto it.
     pub drop_hint: String,
     /// A chip's remove button (accessibility label).
@@ -197,6 +203,9 @@ pub(crate) fn texts() -> ChatImageTexts {
     ChatImageTexts {
         attach: "Attach Files…".into(),
         attach_help: "Attach files of any kind and size, also by pasting or dragging them here. Images are shown in the conversation; other files are shared from where they are, and others download them when they choose.".into(),
+        attach_file_menu: "Attach File or Image…".into(),
+        attach_quick_send_menu: "Quick Send (Single-Use Link)…".into(),
+        attach_share_folder_menu: "Share Folder…".into(),
         drop_hint: "Drop files to attach them".into(),
         remove: "Remove".into(),
         save_as: "Save As…".into(),
@@ -610,6 +619,7 @@ mod tests {
         assert_eq!((later.kind, later.status.as_str()), (ChatImageKind::Other, "This image needs a newer Seedwell"));
         let t = texts();
         assert_eq!((t.max_images, t.too_many.as_str(), t.extensions.len()), (10, "A message can have at most 10 attachments.", 0));
+        assert_eq!((t.attach_file_menu.as_str(), t.attach_quick_send_menu.as_str()), ("Attach File or Image…", "Quick Send (Single-Use Link)…"));
     }
 
     #[test]

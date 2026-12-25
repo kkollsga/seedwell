@@ -95,6 +95,7 @@ pub enum LibraryPlace {
     Downloads,
     Sharing,
     FolderSync,
+    QuickSend,
     Settings,
     /// A tracker's tab: every torrent of it, downloads and seeds.
     Tracker { tracker_id: String },
@@ -112,6 +113,7 @@ pub enum LibraryPage {
     /// A tracker's Info page (the sidebar item stays selected).
     TrackerInfo,
     FolderSync,
+    QuickSend,
     /// A channel's or a private conversation's messages.
     Conversation,
     Settings,
@@ -177,7 +179,11 @@ pub(crate) struct LibraryState {
     /// How many rows of a Sharing group are fetched ([`PAGE`] when not set).
     pub shown: HashMap<SeedGroup, u32>,
     pub visible: bool,
-    /// Whether the top-level Chats disclosure in the sidebar is open (starts collapsed so torrents stay the focus).
+    /// Whether the Trackers subheader in the sidebar is open.
+    pub trackers_open: bool,
+    /// Whether the Sharing subheader (Folders, Direct) in the sidebar is open.
+    pub sharing_open: bool,
+    /// Whether the Chats subheader in the sidebar is open.
     pub chats_open: bool,
     /// The channels whose topics the sidebar shows.
     pub open_channels: HashSet<String>,
@@ -221,7 +227,9 @@ impl LibraryState {
             folded: folded.into_iter().collect(),
             shown: HashMap::new(),
             visible: false,
-            chats_open: false,
+            trackers_open: true,
+            sharing_open: true,
+            chats_open: true,
             open_channels: HashSet::new(),
             closed_groups: HashSet::new(),
             downloads_flag: false,
@@ -275,6 +283,7 @@ impl LibraryState {
             LibraryPlace::Sharing => "sharing",
             LibraryPlace::Tracker { .. } => "tracker",
             LibraryPlace::FolderSync => "folderSync",
+            LibraryPlace::QuickSend => "quickSend",
             LibraryPlace::Settings => "settings",
             LibraryPlace::Chat { .. } => "chat",
             LibraryPlace::Direct { .. } => "direct",
@@ -298,6 +307,7 @@ impl LibraryState {
 pub(crate) struct Inputs {
     pub snapshot: Snapshot,
     pub sync: SyncSnapshot,
+    pub quick_sends: usize,
     pub channels: Vec<SyncChannel>,
     /// The sidebar's groups of channels, in the user's order.
     pub groups: Vec<SyncChatGroup>,
@@ -361,7 +371,7 @@ fn direct_rows(i: &Inputs, st: &LibraryState) -> Vec<SyncDirect> {
         && !v.iter().any(|d| &d.device_id == device_id)
     {
         let name = st.direct_names.get(device_id).cloned().unwrap_or_else(|| UNNAMED_DEVICE.into());
-        v.insert(0, SyncDirect { device_id: device_id.clone(), name, user: String::new(), online: false, unread: 0, last_message_s: None });
+        v.insert(0, SyncDirect { device_id: device_id.clone(), name, user: String::new(), online: false, can_send_offline: false, unread: 0, last_message_s: None });
     }
     v
 }
@@ -407,8 +417,9 @@ pub(crate) fn build(i: &Inputs, st: &LibraryState, now_ms: u64, clock: &dyn Loca
         LibraryPlace::Sharing => ("Sharing".to_owned(), format!("{} · {}", seedwell_control::display::count(u64::from(s.sharing_total), "torrent"), rates(s))),
         LibraryPlace::FolderSync => {
             let me = if i.sync.device_name.is_empty() { String::new() } else { format!(concat!(" · This ", computer!(), ": {}"), i.sync.device_name) };
-            ("Folder Sync".to_owned(), sync_summary_of(&i.sync) + &me)
+            ("Folders".to_owned(), sync_summary_of(&i.sync) + &me)
         }
+        LibraryPlace::QuickSend => ("Direct".to_owned(), crate::quick_send::quick_send_summary(i.quick_sends)),
         // The page's own tabs say where in Settings it is: no line under the title.
         LibraryPlace::Settings => ("Settings".to_owned(), String::new()),
         LibraryPlace::Tracker { tracker_id } => match tracker {
@@ -439,6 +450,7 @@ pub(crate) fn build(i: &Inputs, st: &LibraryState, now_ms: u64, clock: &dyn Loca
         LibraryPlace::Tracker { .. } if st.tracker_info && tracker.is_some() => LibraryPage::TrackerInfo,
         LibraryPlace::Tracker { .. } => LibraryPage::List,
         LibraryPlace::FolderSync => LibraryPage::FolderSync,
+        LibraryPlace::QuickSend => LibraryPage::QuickSend,
         LibraryPlace::Settings => LibraryPage::Settings,
         LibraryPlace::Direct { .. } => LibraryPage::Conversation,
         LibraryPlace::Chat { topic_id, .. } => match chat {
@@ -467,9 +479,12 @@ pub(crate) fn build(i: &Inputs, st: &LibraryState, now_ms: u64, clock: &dyn Loca
     let sidebar = sidebar(&SidebarInputs {
         snapshot: s,
         folders: i.sync.folders.len(),
+        quick_sends: i.quick_sends,
         channels: &i.channels,
         topics: &topics,
         open: &open,
+        trackers_open: st.trackers_open,
+        sharing_open: st.sharing_open,
         chats_open: st.chats_open,
         // A host that cannot draw groups lists every channel plainly.
         groups: if has(&st.host, Some(HostWindow::ChatGroups)) { &i.groups } else { &[] },
@@ -561,11 +576,18 @@ impl Library {
         let sync = b.sync();
         let channels = sync.chat_channels();
         if let LibraryPlace::Chat { channel_id, topic_id } = &st.place {
-            if !channels.iter().any(|c| &c.id == channel_id) {
+            if let Some(ch) = channels.iter().find(|c| &c.id == channel_id) {
+                if topic_id.is_some() {
+                    st.open_channels.insert(channel_id.clone());
+                }
+                if let Some(pid) = &ch.parent_channel_id {
+                    st.open_channels.insert(pid.clone());
+                    if let Some(pg) = channels.iter().find(|c| &c.id == pid).and_then(|c| c.group.as_ref()) {
+                        st.closed_groups.remove(pg);
+                    }
+                }
+            } else {
                 st.select(LibraryPlace::Downloads);
-            } else if topic_id.is_some() {
-                let id = channel_id.clone();
-                st.open_channels.insert(id);
             }
         }
         if let Some(id) = st.tracker_id()
@@ -582,7 +604,8 @@ impl Library {
             }
             None => Vec::new(),
         };
-        Inputs { snapshot, sync: sync.snapshot(), channels, groups: sync.chat_groups(), topics, directs: sync.chat_directs(), sharing, tracker_seeds }
+        let quick_sends = sync.service().map_or(0, |(h, _)| h.quick_send_list().len());
+        Inputs { snapshot, sync: sync.snapshot(), quick_sends, channels, groups: sync.chat_groups(), topics, directs: sync.chat_directs(), sharing, tracker_seeds }
     }
 
     /// The Sharing groups of a list of seeds: counts, and a page of rows of each group on screen.
@@ -668,15 +691,37 @@ impl Library {
     /// Shows a place: on its torrents (not a tracker's Info), unfiltered, its Sharing groups on their first page; the
     /// Downloads flag goes when Downloads is shown.
     pub fn select_place(&self, place: LibraryPlace) {
-        // A channel or direct message shown from elsewhere (a notification, a link): open Chats and its group to show it.
-        let group = match (&place, lock(&self.last).as_ref()) {
-            (LibraryPlace::Chat { channel_id, .. }, Some(i)) => i.channels.iter().find(|c| &c.id == channel_id).and_then(|c| c.group.clone()),
-            _ => None,
+        // A channel, nested private sub-chat, or direct message shown from elsewhere (a notification, a link, creation):
+        // open Chats, its parent channel (if any), and its group (or parent's group) so the row is visible in the sidebar.
+        let (group, parent_channel) = match (&place, lock(&self.last).as_ref()) {
+            (LibraryPlace::Chat { channel_id, .. }, Some(i)) => match i.channels.iter().find(|c| &c.id == channel_id) {
+                Some(ch) => {
+                    let parent = ch.parent_channel_id.clone();
+                    let grp = ch
+                        .group
+                        .clone()
+                        .or_else(|| parent.as_ref().and_then(|pid| i.channels.iter().find(|c| &c.id == pid).and_then(|p| p.group.clone())));
+                    (grp, parent)
+                }
+                None => (None, None),
+            },
+            _ => (None, None),
         };
+        let open_trackers = matches!(place, LibraryPlace::Tracker { .. });
+        let open_sharing = matches!(place, LibraryPlace::FolderSync | LibraryPlace::QuickSend);
         let open_chats = matches!(place, LibraryPlace::Chat { .. } | LibraryPlace::Direct { .. });
         self.with_state(|st| {
+            if open_trackers {
+                st.trackers_open = true;
+            }
+            if open_sharing {
+                st.sharing_open = true;
+            }
             if open_chats {
                 st.chats_open = true;
+            }
+            if let Some(pid) = parent_channel {
+                st.open_channels.insert(pid);
             }
             if let Some(g) = group {
                 st.closed_groups.remove(&g);
@@ -722,7 +767,17 @@ impl Library {
         self.with_state(|st| st.visible = visible);
     }
 
-    /// Opens or closes the top-level Chats section in the sidebar (starts collapsed).
+    /// Opens or closes the Trackers subheader in the sidebar.
+    pub fn set_trackers_open(&self, open: bool) {
+        self.with_state(|st| st.trackers_open = open);
+    }
+
+    /// Opens or closes the Sharing subheader (Folders, Direct) in the sidebar.
+    pub fn set_sharing_open(&self, open: bool) {
+        self.with_state(|st| st.sharing_open = open);
+    }
+
+    /// Opens or closes the Chats subheader in the sidebar.
     pub fn set_chats_open(&self, open: bool) {
         self.with_state(|st| st.chats_open = open);
     }

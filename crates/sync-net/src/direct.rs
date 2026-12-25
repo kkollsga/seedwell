@@ -64,6 +64,8 @@ pub struct DirectStatus {
     pub user: String,
     /// A direct session with it is open now, so it can be written to.
     pub online: bool,
+    /// Opt-in offline encrypted DM delivery via shared channels is available when not directly online.
+    pub can_send_offline: bool,
     /// Its messages since the last read.
     pub unread: u32,
     /// When the newest message was written.
@@ -269,6 +271,8 @@ fn own_copy(s: &Stored, me: &[u8; 32]) -> Stored {
 pub(crate) struct Settings {
     pub(crate) agents: AgentAccess,
     pub(crate) seq: u64,
+    /// Opt-in offline encrypted DM relay through shared channels' blind storage (`false`: direct sessions only).
+    pub(crate) offline: bool,
 }
 
 /// One conversation: what this device knows of the other one, and their messages.
@@ -350,6 +354,9 @@ pub struct Direct {
     mine: DirectKey,
     dir: PathBuf,
     secrets: Arc<dyn SecretStore>,
+    /// Serializes first-time conversation creation (`start_with` / `start_offline`) so concurrent first-message
+    /// deliveries never open competing stores and overwrite each other.
+    init_lock: Mutex<()>,
     conversations: Mutex<BTreeMap<[u8; 32], Conversation>>,
     pub(crate) settings: Mutex<Settings>,
 }
@@ -366,8 +373,13 @@ impl Direct {
             mine: DirectKey::of(key, now_ms()),
             dir: dir.to_path_buf(),
             secrets,
+            init_lock: Mutex::new(()),
             conversations: Mutex::new(BTreeMap::new()),
-            settings: Mutex::new(Settings { agents: AgentAccess::parse(&cfg.direct.agents).unwrap_or_default(), seq: cfg.direct.seq }),
+            settings: Mutex::new(Settings {
+                agents: AgentAccess::parse(&cfg.direct.agents).unwrap_or_default(),
+                seq: cfg.direct.seq,
+                offline: cfg.direct.offline_dm,
+            }),
         };
         let mut all = BTreeMap::new();
         for e in &cfg.conversations {
@@ -501,6 +513,10 @@ impl Direct {
         if self.has(&peer.device_pk) {
             return Ok(false);
         }
+        let _init = lock(&self.init_lock);
+        if self.has(&peer.device_pk) {
+            return Ok(false);
+        }
         let entry = ConversationEntry {
             device: peer.device.to_string(),
             device_pk: hex(&peer.device_pk),
@@ -511,6 +527,30 @@ impl Direct {
         };
         let c = self.open_one(peer.device_pk, entry)?;
         lock(&self.conversations).insert(peer.device_pk, c);
+        Ok(true)
+    }
+
+    /// Starts a conversation with an offline peer identified by `pk` (using names known from shared channels),
+    /// when there is none yet.
+    fn start_offline(&self, pk: [u8; 32], name: String, user: String) -> io::Result<bool> {
+        if self.has(&pk) {
+            return Ok(false);
+        }
+        let _init = lock(&self.init_lock);
+        if self.has(&pk) {
+            return Ok(false);
+        }
+        let device = DeviceId::of_public_key(&pk);
+        let entry = ConversationEntry {
+            device: device.to_string(),
+            device_pk: hex(&pk),
+            name,
+            user,
+            addresses: Vec::new(),
+            read: String::new(),
+        };
+        let c = self.open_one(pk, entry)?;
+        lock(&self.conversations).insert(pk, c);
         Ok(true)
     }
 
@@ -619,12 +659,39 @@ pub(crate) fn on_join(ctx: &Ctx, peer: &PeerHandle, j: DirectJoin) {
 }
 
 /// Key records from a peer: only its own counts, and only over a direct session.
-pub(crate) fn on_keys(peer: &PeerHandle, records: Vec<DirectKey>) {
+pub(crate) async fn on_keys(ctx: &Arc<Ctx>, peer: &PeerHandle, records: Vec<DirectKey>) {
     if !direct_ok(peer) {
         return;
     }
-    if let Some(k) = records.into_iter().find(|k| k.device == peer.device_pk && k.verify()) {
-        *lock(&peer.direct_key) = Some(k);
+    let Some(k) = records.into_iter().find(|k| k.device == peer.device_pk && k.verify()) else {
+        return;
+    };
+    let changed_key = {
+        let mut slot = lock(&peer.direct_key);
+        let prev = slot.map(|x| x.x25519);
+        *slot = Some(k);
+        prev != Some(k.x25519)
+    };
+    // If this device is the designated signing authority of any encrypted channel this peer is a member of,
+    // wrap the current epoch key for it now.
+    if changed_key {
+        let me = *ctx.key.public_key();
+        let channels = ctx.registry.channels();
+        for ch in channels {
+            let is_authority = {
+                let m = ch.membership.read().unwrap_or_else(|e| e.into_inner());
+                m.role(&peer.device_pk).is_some() && m.signing_authority() == Some(me)
+            };
+            if is_authority {
+                let (changed, unlocked) = crate::roles::sync_room_keys(ctx, &ch.space);
+                if !unlocked.is_empty() {
+                    crate::chat::announce_unlocked(ctx, &ch, &unlocked).await;
+                }
+                if changed {
+                    crate::roles::changed(ctx, &ch.space).await;
+                }
+            }
+        }
     }
 }
 
@@ -690,6 +757,62 @@ pub(crate) async fn on_messages(ctx: &Arc<Ctx>, peer: &PeerHandle, msgs: Vec<Dir
         }
     }
     tell(ctx, &new);
+}
+
+/// Receives an E2E-encrypted [`DirectMessage`] delivered via a shared channel's blind storage (opt-in offline DM).
+/// Deduplicates identically with direct-session delivery by message id and `(author, seq)`.
+pub(crate) fn on_offline_message(ctx: &Arc<Ctx>, m: DirectMessage) {
+    let d = &ctx.direct;
+    if m.author == d.me || m.recipient != d.me || !m.verify() {
+        return;
+    }
+    let Some(body) = m.open(&d.secret) else { return };
+    if !d.has(&m.author) {
+        if !in_a_channel(ctx, &m.author) {
+            return;
+        }
+        let dev = DeviceId::of_public_key(&m.author);
+        let names = crate::chat::seen_names(ctx);
+        let n = names.get(&dev).cloned().unwrap_or_default();
+        match d.start_offline(m.author, n.device, n.user) {
+            Ok(_) => changed(ctx),
+            Err(e) => {
+                eprintln!("seedwell chat: an offline private conversation could not be started: {e}");
+                return;
+            }
+        }
+    }
+    let stored = Stored { msg: m.clone(), received_ms: now_ms(), body: Some(body) };
+    if let Some(Ok(true)) = d.keep(&m.author, stored) {
+        tell(ctx, &[m]);
+    }
+}
+
+/// Finds `(recipient_pk, recipient_x25519, shared_channels)` for opt-in offline DM delivery when `device` is not
+/// directly connected. Requires at least one shared channel where both devices are active members and `device`
+/// published a verified X25519 key (`Body::MemberKey`).
+fn offline_target(ctx: &Ctx, device: &DeviceId) -> Option<([u8; 32], [u8; 32], Vec<seedwell_sync_proto::ids::FolderId>)> {
+    let me = ctx.direct.me;
+    let mut recipient_pk = None;
+    let mut recipient_xpk = None;
+    let mut scopes = Vec::new();
+    for ch in ctx.registry.channels() {
+        if lock(&ch.quick_send).is_some() {
+            continue;
+        }
+        let m = ch.membership.read().unwrap_or_else(|e| e.into_inner());
+        if m.role(&me).is_none() {
+            continue;
+        }
+        if let Some((&pk, _)) = m.members().find(|(pk, _)| DeviceId::of_public_key(pk) == *device) {
+            recipient_pk = Some(pk);
+            if recipient_xpk.is_none() {
+                recipient_xpk = m.member_x25519(&pk);
+            }
+            scopes.push(ch.id);
+        }
+    }
+    Some((recipient_pk?, recipient_xpk?, scopes)).filter(|(_, _, s)| !s.is_empty())
 }
 
 /// Tells watchers about new messages to or from this device.
@@ -771,16 +894,20 @@ impl SyncHandle {
     pub fn chat_directs(&self) -> Vec<DirectStatus> {
         let d = &self.inner.ctx.direct;
         let names = self.names();
+        let offline_enabled = lock(&d.settings).offline;
         let mut out: Vec<DirectStatus> = lock(&d.conversations)
             .values()
             .map(|c| {
                 let device = DeviceId::of_public_key(&c.pk);
                 let unread = c.store.msgs.range((std::ops::Bound::Excluded(c.read), std::ops::Bound::Unbounded)).filter(|(_, s)| s.msg.author != d.me).count() as u32;
+                let online = self.inner.ctx.registry.peer(&device).is_some_and(|p| direct_ok(&p));
+                let can_send_offline = !online && offline_enabled && offline_target(&self.inner.ctx, &device).is_some();
                 DirectStatus {
                     device,
                     name: names.get(&device).map(|n| n.device.clone()).unwrap_or_default(),
                     user: names.get(&device).map(|n| n.user.clone()).unwrap_or_default(),
-                    online: self.inner.ctx.registry.peer(&device).is_some_and(|p| direct_ok(&p)),
+                    online,
+                    can_send_offline,
                     unread,
                     last_message_s: c.store.msgs.keys().next_back().map(|k| k.0 / 1000),
                 }
@@ -814,7 +941,7 @@ impl SyncHandle {
 
     /// Whether a private message to `device` can be written now (the reason when not), before anything slow is done
     /// for it (reading the files it names).
-    pub(crate) fn direct_ready(&self, device: &DeviceId) -> Result<(), SyncError> {
+    pub(crate) fn direct_ready(&self, device: &DeviceId, has_attachments: bool) -> Result<(), SyncError> {
         let ctx = &self.inner.ctx;
         let d = &ctx.direct;
         if *device == ctx.me {
@@ -822,15 +949,24 @@ impl SyncHandle {
         }
         let peer = ctx.registry.peer(device);
         let known = peer.as_ref().is_some_and(|p| d.has(&p.device_pk) || in_a_channel(ctx, &p.device_pk))
-            || lock(&d.conversations).values().any(|c| DeviceId::of_public_key(&c.pk) == *device);
+            || lock(&d.conversations).values().any(|c| DeviceId::of_public_key(&c.pk) == *device)
+            || offline_target(ctx, device).is_some();
         if !known {
             return Err(invalid(concat!("this ", seedwell_platform::computer!(), " has no conversation with that device and shares no channel with it, so it cannot write to it privately")));
         }
-        let peer = peer.filter(|p| direct_ok(p)).ok_or_else(|| not_direct(ctx, device))?;
-        if d.start_with(&peer)? {
-            self.save_conversations()?;
+        if let Some(peer) = peer.filter(|p| direct_ok(p)) {
+            if d.start_with(&peer)? {
+                self.save_conversations()?;
+            }
+            return Ok(());
         }
-        Ok(())
+        if lock(&d.settings).offline && offline_target(ctx, device).is_some() {
+            if has_attachments {
+                return Err(invalid("attachments in private messages require a direct connection"));
+            }
+            return Ok(());
+        }
+        Err(not_direct(ctx, device))
     }
 
     /// The preview a private message carries for an image (empty: none).
@@ -855,22 +991,43 @@ impl SyncHandle {
         }
         let peer = ctx.registry.peer(device);
         let known = peer.as_ref().is_some_and(|p| d.has(&p.device_pk) || in_a_channel(ctx, &p.device_pk))
-            || lock(&d.conversations).values().any(|c| DeviceId::of_public_key(&c.pk) == *device);
+            || lock(&d.conversations).values().any(|c| DeviceId::of_public_key(&c.pk) == *device)
+            || offline_target(ctx, device).is_some();
         if !known {
             return Err(invalid(concat!("this ", seedwell_platform::computer!(), " has no conversation with that device and shares no channel with it, so it cannot write to it privately")));
         }
-        let peer = peer.filter(|p| direct_ok(p)).ok_or_else(|| not_direct(ctx, device))?;
-        let key = lock(&peer.direct_key).ok_or_else(|| invalid("the connection with that device is just starting; try again in a moment"))?;
+        let peer_direct = peer.filter(|p| direct_ok(p));
+        let (target_pk, target_xpk, offline_scopes) = if let Some(ref peer) = peer_direct {
+            let key = lock(&peer.direct_key).ok_or_else(|| invalid("the connection with that device is just starting; try again in a moment"))?;
+            if d.start_with(peer)? {
+                self.save_conversations()?;
+            }
+            if !extra.is_empty() && peer.agreed.features & seedwell_sync_proto::msg::FEATURE_BLOBS == 0 {
+                return Err(invalid("that device runs an older Seedwell: update it to send it files"));
+            }
+            (peer.device_pk, key.x25519, Vec::new())
+        } else if lock(&d.settings).offline
+            && let Some((pk, xpk, scopes)) = offline_target(ctx, device)
+        {
+            if !extra.is_empty() {
+                return Err(invalid("attachments in private messages require a direct connection"));
+            }
+            let names = self.names();
+            let n = names.get(device).cloned().unwrap_or_default();
+            if d.start_offline(pk, n.device, n.user)? {
+                self.save_conversations()?;
+            }
+            (pk, xpk, scopes)
+        } else {
+            return Err(not_direct(ctx, device));
+        };
         if kind == MessageKind::Json && serde_json::from_str::<serde_json::Value>(body).is_err() {
             return Err(invalid("the message is not JSON"));
-        }
-        if d.start_with(&peer)? {
-            self.save_conversations()?;
         }
         let reply_to = match reply_to {
             Some(r) => {
                 let id = seedwell_sync_proto::members::invite_id_from_hex(r);
-                let known = id.is_some_and(|id| lock(&d.conversations).get(&peer.device_pk).is_some_and(|c| c.store.ids.contains_key(&id)));
+                let known = id.is_some_and(|id| lock(&d.conversations).get(&target_pk).is_some_and(|c| c.store.ids.contains_key(&id)));
                 Some(id.filter(|_| known).ok_or_else(|| invalid("no such message to reply to"))?)
             }
             None => None,
@@ -880,21 +1037,18 @@ impl SyncHandle {
         if !extra.is_empty() && kind != MessageKind::Text {
             return Err(invalid("attachments go with a text message"));
         }
-        if !extra.is_empty() && peer.agreed.features & seedwell_sync_proto::msg::FEATURE_BLOBS == 0 {
-            return Err(invalid("that device runs an older Seedwell: update it to send it files"));
-        }
         let plain = DirectBody { reply_to, agent: agent.map(str::to_string), kind, body: body.as_bytes().to_vec(), extra };
         let msg = {
             let mut s = lock(&d.settings);
             let highest = lock(&d.conversations).values().map(|c| c.store.highest(&d.me)).max().unwrap_or(0);
             let seq = s.seq.max(highest) + 1;
             let draft = DirectDraft { id: random_id(), seq, at_ms: now_ms(), body: plain.clone(), ephemeral_secret: eph };
-            let msg = DirectMessage::seal(&ctx.key, &peer.device_pk, &key.x25519, draft).map_err(|e| invalid(e.to_string()))?;
+            let msg = DirectMessage::seal(&ctx.key, &target_pk, &target_xpk, draft).map_err(|e| invalid(e.to_string()))?;
             s.seq = seq;
             msg
         };
         let stored = Stored { msg: msg.clone(), received_ms: now_ms(), body: Some(plain) };
-        let kept = d.keep(&peer.device_pk, stored).transpose()?;
+        let kept = d.keep(&target_pk, stored).transpose()?;
         if kept != Some(true) {
             return Err(invalid("the message could not be kept"));
         }
@@ -903,9 +1057,29 @@ impl SyncHandle {
         let names = self.names();
         let out = {
             let all = lock(&d.conversations);
-            all.get(&peer.device_pk).and_then(|c| c.store.ids.get(&msg.id).and_then(|k| c.store.msgs.get(k)).and_then(|s| info(ctx, c, s, &names)))
+            all.get(&target_pk).and_then(|c| c.store.ids.get(&msg.id).and_then(|k| c.store.msgs.get(k)).and_then(|s| info(ctx, c, s, &names)))
         };
-        let _ = peer.control.send(Message::DirectMessages(DirectMessages { messages: vec![msg.clone()] })).await;
+        if let Some(peer) = peer_direct {
+            let _ = peer.control.send(Message::DirectMessages(DirectMessages { messages: vec![msg.clone()] })).await;
+        } else {
+            let now = crate::roles::now_s();
+            let raw = msg.to_bytes();
+            for scope in offline_scopes {
+                let tag = seedwell_sync_proto::blind::recipient_tag(&scope, &target_pk);
+                if let Ok(obj) = seedwell_sync_proto::blind::BlindObject::sign(
+                    &ctx.key,
+                    scope,
+                    seedwell_sync_proto::blind::BlindKind::OfflineDirect,
+                    tag,
+                    now,
+                    now.saturating_add(seedwell_sync_proto::blind::DEFAULT_BLIND_TTL_S),
+                    raw.clone(),
+                ) && let Err(e) = crate::blind::deposit_and_broadcast(ctx, obj)
+                {
+                    eprintln!("seedwell blind: could not store offline direct message: {e}");
+                }
+            }
+        }
         tell(ctx, std::slice::from_ref(&msg));
         out.ok_or(SyncError::NotFound)
     }
@@ -975,6 +1149,19 @@ impl SyncHandle {
     pub fn chat_set_direct_agents(&self, access: AgentAccess) -> Result<(), SyncError> {
         lock(&self.inner.ctx.direct.settings).agents = access;
         lock(&self.inner.cfg).direct.agents = access.name().into();
+        self.save_config()?;
+        Ok(())
+    }
+
+    /// Whether opt-in offline encrypted DMs through shared channels' blind storage are enabled on this device.
+    pub fn chat_direct_offline(&self) -> bool {
+        lock(&self.inner.ctx.direct.settings).offline
+    }
+
+    /// Enables or disables opt-in offline encrypted DMs through shared channels' blind storage.
+    pub fn chat_set_direct_offline(&self, on: bool) -> Result<(), SyncError> {
+        lock(&self.inner.ctx.direct.settings).offline = on;
+        lock(&self.inner.cfg).direct.offline_dm = on;
         self.save_config()?;
         Ok(())
     }

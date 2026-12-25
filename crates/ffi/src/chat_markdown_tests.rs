@@ -117,6 +117,20 @@ fn show(text: &str) -> Vec<String> {
 }
 
 #[test]
+fn bare_seedwell_links_are_routed_links() {
+    assert_eq!(
+        show("Grab it: seedwell://send/ABC123?size=42."),
+        ["[]Grab it: ", "[R=seedwell://send/ABC123?size=42]seedwell://send/ABC123?size=42", "[]."]
+    );
+    assert_eq!(
+        show("(seedwell://chat/XYZ)"),
+        ["[](", "[R=seedwell://chat/XYZ]seedwell://chat/XYZ", "[])"]
+    );
+    // Plain words starting with s/S stay single plain text runs.
+    assert_eq!(show("send something simple"), ["[]send something simple"]);
+}
+
+#[test]
 fn messages_are_markdown_blocks() {
     let text = "# Status ##\nBuilt and tested.\nTwo lines stay two.\n\n1. Install it\n2) Check Finder\n  with a second line\n- one\n  - nested\n> a quote\n---\n```sh\nseedwell chat send Team -\n# not a heading\n\n```\n## C#";
     assert_eq!(

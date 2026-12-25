@@ -24,7 +24,7 @@ enum ChatFileLayout {
     }
 
     /// The widest a card is drawn, in points.
-    static let width: CGFloat = 360
+    static let width: CGFloat = 420
 }
 
 /// A message's files, one card under the other.
@@ -42,41 +42,266 @@ struct ChatFilesView: View {
     }
 }
 
-/// One file: its icon, name, size and state, a progress bar while it downloads, and its buttons.
+/// One file: its icon, name, size and state, a progress bar while it downloads, and a clean download link that
+/// becomes a local link to the downloaded file once complete.
 struct ChatFileCardView: View {
     let core: Core
     let place: String
     let card: ChatFileCard
+    @State private var hovered = false
+
+    private var primaryAction: ChatFileActionKind? {
+        switch card.state {
+        case .available: return .download
+        case .downloaded: return .open
+        case .shared: return card.path != nil ? .showInFolder : nil
+        case .failed: return .retry
+        case .downloading, .paused, .gone, .unshared: return nil
+        }
+    }
 
     var body: some View {
-        HStack(alignment: .top, spacing: Theme.Space.m - 2) {
-            Image(systemName: ChatFileLayout.symbol(card.icon)).font(.system(size: Theme.Icon.large)).foregroundStyle(.secondary)
-                .frame(width: 34, height: 34)
-                .background(RoundedRectangle(cornerRadius: Theme.Radius.small + 1, style: .continuous).fill(Color.primary.opacity(0.06)))
-            VStack(alignment: .leading, spacing: Theme.Space.hair) {
-                Text(card.name).font(Theme.body.weight(.medium)).lineLimit(1).truncationMode(.middle)
-                Text(card.status).font(Theme.caption).foregroundStyle(card.state == .failed || card.state == .gone ? .red : .secondary)
-                    .lineLimit(2).fixedSize(horizontal: false, vertical: true)
-                if let p = card.progress { ProgressView(value: p).controlSize(.small).padding(.top, Theme.Space.hair) }
-                if !card.actions.isEmpty {
-                    HStack(spacing: Theme.Space.s - 2) {
-                        ForEach(Array(card.actions.enumerated()), id: \.offset) { n, a in
-                            Button(a.label) { run(a.kind) }.controlSize(.small)
-                                .buttonStyle(.bordered).tint(n == 0 ? .accentColor : nil)
-                        }
+        HStack(spacing: Theme.Space.m - 2) {
+            badge
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 5) {
+                    Text(card.name)
+                        .font(Theme.body.weight(.medium))
+                        .foregroundStyle(titleColor)
+                        .underline(hovered && primaryAction != nil)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    if card.state == .downloaded {
+                        Image(systemName: "arrow.up.forward")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(hovered ? Color.accentColor : Color.secondary.opacity(0.75))
                     }
-                    .padding(.top, Theme.Space.xs)
+                }
+                Text(card.status)
+                    .font(Theme.caption)
+                    .foregroundStyle(card.state == .failed || card.state == .gone ? .red : .secondary)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let p = card.progress {
+                    ProgressView(value: p)
+                        .controlSize(.small)
+                        .padding(.top, 3)
                 }
             }
-            Spacer(minLength: 0)
+            Spacer(minLength: 6)
+            trailing
         }
-        .padding(Theme.Space.s + 2)
+        .padding(.horizontal, Theme.Space.m - 2)
+        .padding(.vertical, Theme.Space.s + 1)
         .frame(maxWidth: ChatFileLayout.width, alignment: .leading)
-        .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: Theme.Radius.medium + 2, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: Theme.Radius.medium + 2, style: .continuous).strokeBorder(Color.primary.opacity(0.08)))
+        .background(cardFill, in: RoundedRectangle(cornerRadius: Theme.Radius.medium + 3, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: Theme.Radius.medium + 3, style: .continuous)
+                .strokeBorder(cardStroke, lineWidth: 1)
+        )
+        .contentShape(RoundedRectangle(cornerRadius: Theme.Radius.medium + 3, style: .continuous))
+        .onTapGesture {
+            if let action = primaryAction { run(action) }
+        }
+        .onHover { isOver in
+            withAnimation(.easeOut(duration: 0.12)) { hovered = isOver }
+            if primaryAction != nil {
+                if isOver { NSCursor.pointingHand.push() } else { NSCursor.pop() }
+            }
+        }
         .help(card.status)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("\(card.name), \(card.status)")
+    }
+
+    private var titleColor: Color {
+        switch card.state {
+        case .available, .downloaded:
+            return hovered ? .accentColor : .primary
+        case .gone, .unshared:
+            return .secondary
+        default:
+            return .primary
+        }
+    }
+
+    private var cardFill: Color {
+        switch card.state {
+        case .available:
+            return hovered ? Color.accentColor.opacity(0.09) : Color.primary.opacity(0.038)
+        case .downloaded:
+            return hovered ? Color.green.opacity(0.085) : Color.green.opacity(0.045)
+        case .failed, .gone:
+            return Color.red.opacity(0.045)
+        default:
+            return Color.primary.opacity(0.035)
+        }
+    }
+
+    private var cardStroke: Color {
+        switch card.state {
+        case .available:
+            return Color.accentColor.opacity(hovered ? 0.42 : 0.22)
+        case .downloaded:
+            return Color.green.opacity(hovered ? 0.45 : 0.26)
+        case .failed, .gone:
+            return Color.red.opacity(0.26)
+        default:
+            return Color.primary.opacity(0.09)
+        }
+    }
+
+    private var badge: some View {
+        let iconTint: Color = switch card.state {
+        case .available, .downloading: .accentColor
+        case .downloaded: .green
+        case .failed, .gone: .red
+        case .paused, .shared, .unshared: .secondary
+        }
+        let bgTint: Color = switch card.state {
+        case .available, .downloading: Color.accentColor.opacity(0.12)
+        case .downloaded: Color.green.opacity(0.13)
+        case .failed, .gone: Color.red.opacity(0.12)
+        case .paused, .shared, .unshared: Color.primary.opacity(0.06)
+        }
+        return ZStack(alignment: .bottomTrailing) {
+            Image(systemName: ChatFileLayout.symbol(card.icon))
+                .font(.system(size: Theme.Icon.large))
+                .foregroundStyle(iconTint)
+                .frame(width: 36, height: 36)
+                .background(RoundedRectangle(cornerRadius: Theme.Radius.small + 2, style: .continuous).fill(bgTint))
+            if card.state == .available {
+                Image(systemName: "arrow.down.circle.fill")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Color.accentColor)
+                    .background(Circle().fill(Color(nsColor: .windowBackgroundColor)).padding(-1))
+                    .offset(x: 3, y: 3)
+            } else if card.state == .downloaded {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Color.green)
+                    .background(Circle().fill(Color(nsColor: .windowBackgroundColor)).padding(-1))
+                    .offset(x: 3, y: 3)
+            }
+        }
+    }
+
+    @ViewBuilder private var trailing: some View {
+        switch card.state {
+        case .available:
+            HStack(spacing: 4) {
+                if let dl = card.actions.first(where: { $0.kind == .download }) {
+                    Button { run(.download) } label: {
+                        Label(dl.label, systemImage: "arrow.down")
+                            .font(Theme.caption.weight(.semibold))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .foregroundStyle(.white)
+                            .background(Capsule().fill(Color.accentColor))
+                    }
+                    .buttonStyle(.plain)
+                    .help(dl.label)
+                }
+                if let saveAs = card.actions.first(where: { $0.kind == .saveAs }) {
+                    Button { run(.saveAs) } label: {
+                        Image(systemName: "folder.badge.plus")
+                            .font(.system(size: Theme.Icon.regular))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 26, height: 26)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(saveAs.label)
+                    .accessibilityLabel(saveAs.label)
+                }
+            }
+
+        case .downloaded:
+            if let show = card.actions.first(where: { $0.kind == .showInFolder }) {
+                Button { run(.showInFolder) } label: {
+                    Image(systemName: "folder")
+                        .font(.system(size: Theme.Icon.regular))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 26, height: 26)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(show.label)
+                .accessibilityLabel(show.label)
+            }
+
+        case .shared:
+            HStack(spacing: 2) {
+                if let show = card.actions.first(where: { $0.kind == .showInFolder }) {
+                    Button { run(.showInFolder) } label: {
+                        Image(systemName: "folder")
+                            .font(.system(size: Theme.Icon.regular))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 26, height: 26)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(show.label)
+                    .accessibilityLabel(show.label)
+                }
+                if let stop = card.actions.first(where: { $0.kind == .stopSharing }) {
+                    Button { run(.stopSharing) } label: {
+                        Image(systemName: "xmark.circle")
+                            .font(.system(size: Theme.Icon.regular))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 26, height: 26)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(stop.label)
+                    .accessibilityLabel(stop.label)
+                }
+            }
+
+        case .downloading, .paused:
+            if let cancel = card.actions.first(where: { $0.kind == .cancel }) {
+                Button { run(.cancel) } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: Theme.Icon.regular + 1))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 26, height: 26)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(cancel.label)
+                .accessibilityLabel(cancel.label)
+            }
+
+        case .failed:
+            HStack(spacing: 4) {
+                if let retry = card.actions.first(where: { $0.kind == .retry }) {
+                    Button { run(.retry) } label: {
+                        Text(retry.label)
+                            .font(Theme.caption.weight(.semibold))
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .foregroundStyle(.white)
+                            .background(Capsule().fill(Color.accentColor))
+                    }
+                    .buttonStyle(.plain)
+                }
+                if let cancel = card.actions.first(where: { $0.kind == .cancel }) {
+                    Button { run(.cancel) } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: Theme.Icon.regular + 1))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 26, height: 26)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(cancel.label)
+                    .accessibilityLabel(cancel.label)
+                }
+            }
+
+        case .gone, .unshared:
+            EmptyView()
+        }
     }
 
     private func run(_ kind: ChatFileActionKind) {

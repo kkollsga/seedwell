@@ -452,7 +452,7 @@ sealed class ChatAttachments
     internal static bool QaOpenAnswer { get; set; }
 
     /// <summary>The core's question before opening an app or a script: Open first, Cancel the default.</summary>
-    async Task<bool> Confirm(ChatFileConfirm ask)
+    internal async Task<bool> Confirm(ChatFileConfirm ask)
     {
         Asked = ask.Title;
         AppLog.Write($"chat file asks: {ask.Title}");

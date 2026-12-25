@@ -39,8 +39,8 @@ pub const MAX_JSON: usize = 64 * 1024;
 pub const MAX_AGENT: usize = 64;
 /// Longest topic title, in characters.
 pub const MAX_TITLE: usize = 200;
-/// Longest fields of one message on the wire.
-pub const MAX_FIELDS: usize = MAX_JSON + 1024;
+/// Longest fields of one message on the wire (accommodates maximum-size encrypted JSON + attachments + outer headers).
+pub const MAX_FIELDS: usize = crate::room_crypto::MAX_ENCRYPTED_PAYLOAD + 1024;
 /// Ranges one author's summary may have.
 pub const MAX_RANGES: usize = 4096;
 /// Authors in one summary.
@@ -55,6 +55,9 @@ pub enum MessageKind {
     Json,
     /// A new topic (3): the body is its title, the message's id the topic's.
     Topic,
+    /// An end-to-end encrypted room message (4): the body is an [`crate::room_crypto::EncryptedChatBody`] sealed
+    /// with the room's epoch key, readable only by approved members.
+    Encrypted,
     /// A kind of a later version (reactions, edits): kept and passed on, not shown.
     Unknown(u8),
 }
@@ -66,6 +69,7 @@ impl MessageKind {
             MessageKind::Text => 1,
             MessageKind::Json => 2,
             MessageKind::Topic => 3,
+            MessageKind::Encrypted => 4,
             MessageKind::Unknown(b) => b,
         }
     }
@@ -76,6 +80,7 @@ impl MessageKind {
             1 => MessageKind::Text,
             2 => MessageKind::Json,
             3 => MessageKind::Topic,
+            4 => MessageKind::Encrypted,
             b => MessageKind::Unknown(b),
         }
     }
@@ -85,6 +90,7 @@ impl MessageKind {
         match self {
             MessageKind::Text => MAX_TEXT,
             MessageKind::Topic => MAX_TITLE * 4,
+            MessageKind::Encrypted => crate::room_crypto::MAX_ENCRYPTED_PAYLOAD,
             _ => MAX_JSON,
         }
     }
@@ -297,7 +303,7 @@ impl ChatMessage {
             return Err(DecodeError::Invalid("agent"));
         }
         let kind = MessageKind::from_byte(f.u8("message kind")?);
-        let body = f.bytes(MAX_JSON, "message body")?.to_vec();
+        let body = f.bytes(kind.max_body(), "message body")?.to_vec();
         if check_body(kind, &body).is_err() {
             return Err(DecodeError::Invalid("message body"));
         }
@@ -314,7 +320,7 @@ impl ChatMessage {
     pub fn text(&self) -> Option<&str> {
         match self.kind {
             MessageKind::Text | MessageKind::Json | MessageKind::Topic => std::str::from_utf8(&self.body).ok(),
-            MessageKind::Unknown(_) => None,
+            MessageKind::Encrypted | MessageKind::Unknown(_) => None,
         }
     }
 }

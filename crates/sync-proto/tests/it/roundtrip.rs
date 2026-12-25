@@ -76,7 +76,7 @@ prop_compose! {
 fn hello() -> impl Strategy<Value = Message> {
     (any::<u32>(), text(30), text(MAX_DEVICE_NAME), any::<u32>(), any::<u64>()).prop_map(
         |(protocol, client, device_name, min_protocol, features)| {
-            Message::Hello(Hello { protocol, client, device_name, min_protocol, features })
+            Message::Hello(Hello { protocol, client, device_name, min_protocol, features, x25519: None })
         },
     )
 }
@@ -148,7 +148,13 @@ fn addresses() -> impl Strategy<Value = Message> {
 }
 
 fn chat() -> impl Strategy<Value = Message> {
-    let kind = prop_oneof![Just(MessageKind::Text), Just(MessageKind::Json), Just(MessageKind::Topic), (4..255u8).prop_map(MessageKind::Unknown)];
+    let kind = prop_oneof![
+        Just(MessageKind::Text),
+        Just(MessageKind::Json),
+        Just(MessageKind::Topic),
+        Just(MessageKind::Encrypted),
+        (5..255u8).prop_map(MessageKind::Unknown),
+    ];
     let agent = proptest::option::of("[a-z][a-z-]{0,20}");
     let ids = (proptest::option::of(bytes::<16>()), proptest::option::of(bytes::<16>()));
     let msg = (bytes::<16>(), bytes::<32>(), any::<u64>(), any::<u64>(), ids, agent, kind, text(40), bytes::<64>())

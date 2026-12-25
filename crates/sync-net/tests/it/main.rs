@@ -15,6 +15,7 @@ mod lazy;
 mod lan;
 mod limits;
 mod ondemand;
+mod quick_send;
 mod reach;
 mod read_only;
 mod relay;

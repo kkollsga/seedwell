@@ -46,6 +46,8 @@ indirect enum MenuEntry {
     let arrivals = DownloadWatcher()
     /// Folder sync (SPEC 7G): its commands and the modals.
     let sync: SyncActions
+    /// Quick single-use file transfers (`seedwell://send/…`).
+    let quickSend: QuickSendActions
     /// Channels (SPEC 7G.7): their commands, the New Channel window and notifications.
     let chat: ChatActions
     /// The torrent proxy (SPEC §7H): the shield in the menu and Settings, and the "SOCKS5 proxy" window.
@@ -55,6 +57,7 @@ indirect enum MenuEntry {
     init(core: Core) {
         self.core = core
         sync = SyncActions(core: core)
+        quickSend = QuickSendActions(core: core)
         chat = ChatActions(core: core, sync: sync)
         proxy = ProxyCenter(core: core)
         favorites = FavoriteEditing(core: core)
@@ -84,6 +87,7 @@ indirect enum MenuEntry {
         case .addFolder(let link): sync.showAdd(link)
         case .joinChannel(let link): chat.showNew(prefill: link)
         case .pairDevice(let link): pairDevice(link)
+        case .receiveFile(let link): quickSend.openReceive(link: link)
         case .sharePath(let path): sync.share(path: path)
         case .showFolder(let id): sync.showFolder(id, false)
         case .shareFolder(let id): sync.showShare(id)

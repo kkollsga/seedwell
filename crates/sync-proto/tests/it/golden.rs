@@ -123,7 +123,7 @@ fn messages() -> Vec<(&'static str, Message)> {
     // The statements 0.1.6 had (the message is frozen with them).
     let st = statements().into_iter().take(6).map(|(_, s)| s).collect::<Vec<_>>();
     vec![
-        ("message 1 hello", Message::Hello(Hello { protocol: 2, client: "Seedwell 0.1.6".into(), device_name: "Kari's MacBook".into(), min_protocol: 2, features: 0 })),
+        ("message 1 hello", Message::Hello(Hello { protocol: 2, client: "Seedwell 0.1.6".into(), device_name: "Kari's MacBook".into(), min_protocol: 2, features: 0, x25519: None })),
         (
             "message 2 join",
             Message::Join(Join {
@@ -688,7 +688,8 @@ fn links_and_invitations_of_a_later_version_say_update() {
     let text = link().format();
     let body = text.strip_prefix("seedwell://sync/").unwrap().split('?').next().unwrap();
     let mut bytes = seedwell_sync_proto::base32::decode(body).unwrap();
-    bytes[0] = 2;
+    // Versions 1 and 2 are spoken by this build; version 3 is a future version.
+    bytes[0] = 3;
     // A good check over the new bytes, as a newer Seedwell would write it.
     let n = bytes.len() - 2;
     let d = ring::digest::digest(&ring::digest::SHA256, &[b"seedwell-sync/v2/link".as_slice(), &bytes[..n]].concat());
@@ -698,14 +699,14 @@ fn links_and_invitations_of_a_later_version_say_update() {
     assert!(KeyError::Newer.to_string().contains("newer Seedwell"));
     // An invitation of a later version inside a proof is not read.
     let mut proof = redeem();
-    proof[0] = 2;
+    proof[0] = 3;
     assert_eq!(check_redeem(&proof, dev(9).public_key(), &[0xee; 32]), None);
     assert!(Invite::read(&mut Reader::new(&proof)).is_err());
 }
 
 #[test]
 fn a_peer_with_a_newer_protocol_and_features_is_spoken_to_at_ours() {
-    let theirs = Hello { protocol: PROTOCOL + 4, client: "Seedwell 9.0.0".into(), device_name: "Future Mac".into(), min_protocol: PROTOCOL, features: u64::MAX };
+    let theirs = Hello { protocol: PROTOCOL + 4, client: "Seedwell 9.0.0".into(), device_name: "Future Mac".into(), min_protocol: PROTOCOL, features: u64::MAX, x25519: None };
     let mut payload = Vec::new();
     Message::Hello(theirs.clone()).encode_payload(&mut payload);
     payload.extend_from_slice(b"\x05later fields");

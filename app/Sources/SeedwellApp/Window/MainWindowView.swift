@@ -40,51 +40,59 @@ struct SidebarView: View {
                     .help(p.help)
                     .tag(p.place)
             }
-            // Torrents first: Downloads, Sharing, then Trackers right below them.
+            // Torrents first: Downloads, Sharing, then collapsible Trackers right below them.
             if let trackers = sb.trackers {
-                Section(trackers.title) {
+                Section(isExpanded: Binding(get: { trackers.open }, set: { model.setTrackersOpen($0) })) {
                     ForEach(trackers.items, id: \.place) { t in
                         TrackerRow(item: t, editing: commands.favorites)
                             .tag(t.place)
                             .help(t.help)
                             .contextMenu { MenuEntriesView(entries: SidebarMenus.entries(for: t.place, model: model, commands: commands)) }
                     }
+                } header: {
+                    SidebarSectionHeader(title: trackers.title, holdsSelection: trackers.holdsSelection) {
+                        model.setTrackersOpen(!trackers.open)
+                    }
                 }
             }
-            // Secondary area below torrents: Folder Sync and collapsible Chats (channels, groups and direct messages),
-            // toned down so torrents remain the visual focus.
-            Section {
-                SidebarQuietPlaceRow(item: sb.folderSync)
-                    .tag(sb.folderSync.place)
-                    .help(sb.folderSync.help)
-                DisclosureGroup(isExpanded: Binding(get: { sb.chats.open }, set: { model.setChatsOpen($0) })) {
-                    ForEach(sb.chats.groups, id: \.id) { g in
-                        DisclosureGroup(isExpanded: Binding(get: { g.open }, set: { model.setGroupOpen(g.id, $0) })) {
-                            ForEach(g.channels, id: \.item.place) { c in ChannelDisclosure(c: c, model: model, commands: commands) }
-                        } label: {
-                            ChatSidebarRow(icon: SidebarSymbols.group(g.icon), name: g.title, unread: g.unread, iconLabel: g.iconLabel,
-                                           iconAccent: g.holdsSelection)
-                                .contentShape(Rectangle())
-                                .onTapGesture { model.setGroupOpen(g.id, !g.open) }
-                                .help(g.help)
-                                .contextMenu { MenuEntriesView(entries: SidebarMenus.groupEntries(g.id, model: model, commands: commands)) }
-                        }
+            // Collapsible Sharing subheader (same styling as Trackers): Folders & Direct.
+            Section(isExpanded: Binding(get: { sb.sharing.open }, set: { model.setSharingOpen($0) })) {
+                ForEach(sb.sharing.items, id: \.place) { item in
+                    SidebarQuietPlaceRow(item: item)
+                        .tag(item.place)
+                        .help(item.help)
+                }
+            } header: {
+                SidebarSectionHeader(title: sb.sharing.title, holdsSelection: sb.sharing.holdsSelection) {
+                    model.setSharingOpen(!sb.sharing.open)
+                }
+            }
+            // Collapsible Chats subheader (same styling as Trackers & Sharing): groups, channels, DMs, and New Channel….
+            Section(isExpanded: Binding(get: { sb.chats.open }, set: { model.setChatsOpen($0) })) {
+                ForEach(sb.chats.groups, id: \.id) { g in
+                    DisclosureGroup(isExpanded: Binding(get: { g.open }, set: { model.setGroupOpen(g.id, $0) })) {
+                        ForEach(g.channels, id: \.item.place) { c in ChannelDisclosure(c: c, model: model, commands: commands) }
+                    } label: {
+                        ChatSidebarRow(icon: SidebarSymbols.group(g.icon), name: g.title, unread: g.unread, iconLabel: g.iconLabel,
+                                       iconAccent: g.holdsSelection)
+                            .contentShape(Rectangle())
+                            .onTapGesture { model.setGroupOpen(g.id, !g.open) }
+                            .help(g.help)
+                            .contextMenu { MenuEntriesView(entries: SidebarMenus.groupEntries(g.id, model: model, commands: commands)) }
                     }
-                    ForEach(sb.chats.channels, id: \.item.place) { c in ChannelDisclosure(c: c, model: model, commands: commands) }
-                    ForEach(sb.chats.directs, id: \.place) { d in
-                        ChatSidebarRow(icon: SidebarSymbols.symbol(d.icon), name: d.title, unread: d.unread, online: d.online)
-                            .tag(d.place)
-                            .help(d.help)
-                    }
-                    if let add = sb.chats.add {
-                        SidebarNewChannelButton(title: add.title, help: add.help) { commands.chat.showNew() }
-                    }
-                } label: {
-                    ChatSidebarRow(icon: SidebarSymbols.symbol(.channel), name: sb.chats.title, unread: sb.chats.unread,
-                                   iconAccent: sb.chats.holdsSelection, quiet: sb.chats.unread == 0 && !sb.chats.holdsSelection)
-                        .contentShape(Rectangle())
-                        .onTapGesture { model.setChatsOpen(!sb.chats.open) }
-                        .help(sb.chats.help)
+                }
+                ForEach(sb.chats.channels, id: \.item.place) { c in ChannelDisclosure(c: c, model: model, commands: commands) }
+                ForEach(sb.chats.directs, id: \.place) { d in
+                    ChatSidebarRow(icon: SidebarSymbols.symbol(d.icon), name: d.title, unread: d.unread, online: d.online)
+                        .tag(d.place)
+                        .help(d.help)
+                }
+                if let add = sb.chats.add {
+                    SidebarNewChannelButton(title: add.title, help: add.help) { commands.chat.showNew() }
+                }
+            } header: {
+                SidebarSectionHeader(title: sb.chats.title, unread: sb.chats.unread, holdsSelection: sb.chats.holdsSelection, help: sb.chats.help) {
+                    model.setChatsOpen(!sb.chats.open)
                 }
             }
         }
@@ -135,7 +143,36 @@ extension SidebarView {
     }
 }
 
-/// A quiet secondary sidebar place (Folder Sync): secondary icon and label, with a plain count instead of a system badge,
+/// Unified collapsible sidebar subheader styling shared by Trackers, Sharing, and Chats.
+struct SidebarSectionHeader: View {
+    let title: String
+    var unread: UInt32 = 0
+    var holdsSelection: Bool = false
+    var help: String = ""
+    let toggle: () -> Void
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Text(title)
+            if holdsSelection {
+                Circle().fill(Color.accentColor).frame(width: 6, height: 6)
+            }
+            Spacer(minLength: 4)
+            if unread > 0 {
+                Text("\(unread)")
+                    .font(.system(size: 10, weight: .semibold)).monospacedDigit()
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 5).padding(.vertical, 1)
+                    .background(Capsule().fill(Color.accentColor))
+            }
+        }
+        .contentShape(Rectangle())
+        .onTapGesture(perform: toggle)
+        .help(help)
+    }
+}
+
+/// A quiet secondary sidebar place (Folders, Direct): secondary icon and label, with a plain count instead of a system badge,
 /// so torrents remain the visual focus. Turns crisp primary when selected on an accent row.
 struct SidebarQuietPlaceRow: View {
     let item: SidebarItem
@@ -162,8 +199,8 @@ struct SidebarQuietPlaceRow: View {
 struct SidebarNewChannelButton: View {
     let title: String
     let help: String
-    /// Test hook: reports the inner label's global frame so tests can verify the negative leading padding
-    /// shifts the button left into the parent disclosure column without scanning pixels.
+    /// Test hook: reports the inner label's global frame so tests can verify the button aligns at
+    /// parent level under the Chats section rather than indenting under a chat group.
     var onLabelFrame: ((CGRect) -> Void)?
     let action: () -> Void
 
@@ -179,7 +216,6 @@ struct SidebarNewChannelButton: View {
         .buttonStyle(.plain)
         .help(help)
         .accessibilityIdentifier("chat-new-channel")
-        .padding(.leading, -Theme.Sidebar.disclosureWidth)
     }
 }
 
@@ -196,12 +232,25 @@ struct ChannelDisclosure: View {
                     .tag(t.place)
                     .help(t.help)
             }
+            ForEach(c.subChats, id: \.place) { sc in
+                ChatSidebarRow(icon: SidebarSymbols.symbol(sc.icon), name: sc.title, unread: sc.unread, tag: sc.tag)
+                    .tag(sc.place)
+                    .help(sc.help)
+                    .contextMenu { MenuEntriesView(entries: SidebarMenus.entries(for: sc.place, model: model, commands: commands)) }
+            }
             if let add = c.newTopic {
                 Button { SidebarMenus.run(.newTopic, on: c.item.place, commands: commands) } label: {
                     Label(add.title, systemImage: "plus").foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
                 .help(add.help)
+            }
+            if let addSub = c.newSubChat {
+                Button { SidebarMenus.run(.newPrivateChat, on: c.item.place, commands: commands) } label: {
+                    Label(addSub.title, systemImage: "lock.fill").foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help(addSub.help)
             }
         } label: {
             // Open, the channel's row is its General; closed, it counts its topics too.
@@ -220,8 +269,10 @@ enum SidebarSymbols {
         case .downloads: "arrow.down.circle"
         case .sharing: "arrow.up.circle"
         case .folderSync: "arrow.triangle.2.circlepath"
+        case .quickSend: "paperplane"
         case .channel: "bubble.left.and.bubble.right"
         case .mutedChannel: "bell.slash"
+        case .privateChat: "lock.fill"
         case .topic: "number"
         case .person: "person.crop.circle"
         case .favoriteTracker: "star.fill"
@@ -305,6 +356,7 @@ enum SidebarSymbols {
             switch command {
             case .shareChannel: chat.share(c.id)
             case .newTopic: chat.newTopic(c)
+            case .newPrivateChat: chat.newPrivateChat(c)
             case .mute: chat.setMuted(c, true)
             case .unmute: chat.setMuted(c, false)
             case .renameChannel: chat.rename(c)
@@ -369,6 +421,12 @@ struct DetailView: View {
                              close: model.closeAddSheet)
                 }
             }
+            .sheet(isPresented: Binding(get: { commands.quickSend.sendSheetPresented }, set: { commands.quickSend.sendSheetPresented = $0 })) {
+                QuickSendSendSheet(actions: commands.quickSend) { commands.quickSend.sendSheetPresented = false }
+            }
+            .sheet(isPresented: Binding(get: { commands.quickSend.receiveSheetPresented }, set: { commands.quickSend.receiveSheetPresented = $0 })) {
+                QuickSendReceiveSheet(actions: commands.quickSend) { commands.quickSend.receiveSheetPresented = false }
+            }
             .dropDestination(for: URL.self) { urls, _ in commands.add(urls: urls); return true }
             .overlay(alignment: .bottom) { PlayNoticeView(notice: commands.playNotice) }
             .animation(.easeOut(duration: 0.15), value: commands.playNotice.text)
@@ -381,14 +439,30 @@ struct DetailView: View {
             SettingsView(model: settings, nav: nav)
         case .folderSync:
             SyncPage(model: model, actions: commands.sync)
+        case .quickSend:
+            QuickSendPage(model: model, commands: commands)
         case .missing:
             EmptyListNote(text: v.missing ?? "")
         case .conversation:
             // The core's page (`chatPageModel`); a private conversation and a channel are drawn alike.
             if model.directID != nil, let page = model.chatPage {
-                ChatConversationView(model: model, page: page, actions: commands.chat)
+                ChatConversationView(
+                    model: model,
+                    page: page,
+                    actions: commands.chat,
+                    onQuickSend: { insert in commands.quickSend.openSend(stayOnPage: true, onCreated: insert) },
+                    onReceiveQuickSend: { link in commands.quickSend.openReceive(link: link, stayOnPage: true) },
+                    onRouteLink: { url in commands.open(model.core.routeLink(url: url)) }
+                )
             } else if model.chat != nil, let page = model.chatPage {
-                ChatConversationView(model: model, page: page, actions: commands.chat)
+                ChatConversationView(
+                    model: model,
+                    page: page,
+                    actions: commands.chat,
+                    onQuickSend: { insert in commands.quickSend.openSend(stayOnPage: true, onCreated: insert) },
+                    onReceiveQuickSend: { link in commands.quickSend.openReceive(link: link, stayOnPage: true) },
+                    onRouteLink: { url in commands.open(model.core.routeLink(url: url)) }
+                )
             }
         case .trackerInfo:
             if let t = model.tracker { TrackerInfoPage(model: model, tracker: t, commands: commands) }

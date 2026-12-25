@@ -543,6 +543,7 @@ impl SyncHandle {
 
         let (hub_tx, hub_rx) = mpsc::unbounded_channel();
         let direct = crate::direct::Direct::open(&dir, &key, &mut cfg, opts.secrets.clone())?;
+        let blind = crate::blind::BlindStore::open(&dir);
         if cfg.upgraded {
             cfg.upgraded = false;
             cfg.save(&cfg_path)?;
@@ -576,7 +577,13 @@ impl SyncHandle {
             protocol: opts.protocol,
             features: opts.features,
             chat_events: tokio::sync::broadcast::channel(1024).0,
+            quick_send_msgs: tokio::sync::broadcast::channel(256).0,
+            quick_send_events: tokio::sync::broadcast::channel(64).0,
+            quick_send_recent: Mutex::new(std::collections::VecDeque::new()),
+            quick_send_receipts: Mutex::new(crate::quick_send::load_receipts(&dir)),
             direct,
+            blind,
+            peer_x25519: Mutex::new(HashMap::new()),
             hold_wait: Mutex::new(Duration::from_secs(10)),
             scan_step_wait: Mutex::new(Duration::ZERO),
             fetch_wait: Mutex::new(Duration::ZERO),
@@ -759,6 +766,7 @@ impl SyncHandle {
             tokio::spawn(crate::inbound::run(h.clone())),
             tokio::spawn(crate::rendezvous::run(h.clone())),
             tokio::spawn(crate::devices::run(h.clone())),
+            tokio::spawn(crate::quick_send::run(h.clone())),
         ];
         if h.inner.discovery.is_some() {
             tasks.push(tokio::spawn(dht_loop(h.clone())));
@@ -773,6 +781,8 @@ impl SyncHandle {
             tasks.push(tokio::spawn(foreign_loop(h.clone(), rx)));
         }
         *lock(&h.inner.tasks) = tasks;
+        // Replay any persisted blind objects across open channels (recovers from crashes between persist and dispatch).
+        crate::blind::replay_all_scopes(&h.inner.ctx).await;
         // Downloads that were running when the service stopped resume (paused until a device that has them connects).
         h.wake_rooms();
         for url in h.relay_urls() {
@@ -996,9 +1006,16 @@ impl SyncHandle {
     /// version cannot read).
     fn channel_from_test_build(&self, e: &crate::config::ChannelEntry) -> bool {
         let Ok(id) = e.id.parse::<FolderId>() else { return true };
+        let link_ok = |l: &str| {
+            if e.quick_send.is_some() {
+                InviteLink::parse_send(l).is_ok()
+            } else {
+                InviteLink::parse_chat(l).is_ok()
+            }
+        };
         let unreadable = |name: String| {
             self.inner.secrets.get(&name).ok().flatten().is_some_and(|b| {
-                String::from_utf8_lossy(&b).lines().filter(|l| !l.trim().is_empty()).any(|l| InviteLink::parse_chat(l).is_err())
+                String::from_utf8_lossy(&b).lines().filter(|l| !l.trim().is_empty()).any(|l| !link_ok(l))
             })
         };
         crate::roles::from_test_build(&self.members_path(&id)) || unreadable(crate::roles::invite_name(&id)) || unreadable(crate::roles::links_name(&id))
@@ -2453,10 +2470,65 @@ impl SyncHandle {
         Ok(())
     }
 
-    /// Makes an invitation (see [`SyncHandle::create_invite`]) made at `now` (Unix seconds); with `bundle`, the
+    /// Makes a single-use `seedwell://send/…` invitation link for a hidden quick-send channel, with exact expiry in
+    /// Unix seconds (`0` = no expiry) and advertised `file_size`.
+    pub(crate) fn make_send_invite(
+        &self,
+        id: &FolderId,
+        file_name: String,
+        file_size: u64,
+        expires_s: u64,
+    ) -> Result<String, SyncError> {
+        let f = self.inner.ctx.registry.user_space(id).ok_or(SyncError::NotFound)?;
+        let now = crate::roles::now_s();
+        let mut seed = [0u8; 32];
+        ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut seed)
+            .map_err(|_| invalid("no random numbers"))?;
+        let secret = f.secret.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let Some(secret) = secret else {
+            return Err(invalid("missing owner key for quick send"));
+        };
+        let invite = seedwell_sync_proto::members::new_invite_for(
+            *f.public.public_key(),
+            random_id(),
+            seed,
+            Role::ReadWrite,
+            1,
+            expires_s,
+            now,
+            Signer::Folder,
+            seedwell_sync_proto::members::LinkKind::Send,
+            &|m| secret.sign(m),
+        );
+        let l = InviteLink {
+            invite,
+            token_seed: seed,
+            name: Some(file_name),
+            agents: false,
+            reach: Some(self.own_reach()),
+        };
+        let link = l.format_send(file_size);
+        {
+            let _turn = lock(&f.saving);
+            let all = {
+                let mut links = lock(&f.links);
+                links.insert(invite.id, link.clone());
+                links.values().map(String::as_str).collect::<Vec<_>>().join("\n")
+            };
+            self.inner.secrets.put(&crate::roles::links_name(id), all.as_bytes())?;
+        }
+        let st = crate::roles::by_owner(&f, Body::Invite(invite));
+        if crate::roles::add(&f, st) {
+            self.spawn_changed(&f);
+        }
+        Ok(link)
+    }
     /// folder's link also carries that channel's invitation.
     fn make_invite(&self, id: &FolderId, role: Role, max_uses: u32, valid_days: u32, now: u64, bundle: Option<&InviteLink>) -> Result<InviteInfo, SyncError> {
         let f = self.inner.ctx.registry.user_space(id).ok_or(SyncError::NotFound)?;
+        if f.kind == SpaceKind::Channel && f.membership.read().unwrap_or_else(|e| e.into_inner()).sub_chat().is_some() {
+            return Err(invalid("private sub-chats use member selection from the parent channel rather than invite links"));
+        }
         self.may_invite(&f, role, max_uses)?;
         let me = *self.inner.ctx.key.public_key();
         let mine = f.role_of(&me);
@@ -2634,7 +2706,7 @@ impl SyncHandle {
             return Ok(());
         }
         let pk = self.owner_change(&f, device, true)?;
-        if crate::roles::add_by_owner(&f, |_, serials| vec![Body::Remove { device: pk, serial: serials.next(), at_s: crate::roles::now_s() }]) == Some(true) {
+        if crate::roles::remove_and_rotate(&self.inner.ctx, &f, pk)? {
             self.spawn_changed(&f);
         }
         Ok(())
@@ -3304,6 +3376,10 @@ impl SyncHandle {
             .registry
             .channels()
             .iter()
+            .filter(|c| {
+                lock(&c.quick_send).is_none()
+                    && c.membership.read().unwrap_or_else(|e| e.into_inner()).sub_chat().is_none()
+            })
             .map(|c| (c.id, lock(&c.name).clone(), c.membership.read().unwrap_or_else(|e| e.into_inner()).role(me)))
             .collect();
         out.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()).then_with(|| a.0.to_string().cmp(&b.0.to_string())));
@@ -5515,6 +5591,9 @@ async fn hub_loop(h: SyncHandle, mut rx: mpsc::UnboundedReceiver<HubMsg>) {
             HubMsg::MemberSeen { folder, device } => h.remember_device(device, None, Some(folder), None),
             HubMsg::Conversations => {
                 let _ = h.save_conversations();
+            }
+            HubMsg::SubChatInvited { scope, envelope } => {
+                h.accept_subchat_invite(scope, envelope).await;
             }
             HubMsg::Addresses(records) => {
                 for r in records {

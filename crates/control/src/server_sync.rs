@@ -401,6 +401,62 @@ pub(super) async fn call<B: Backend>(ctx: &Arc<Ctx<B>>, conn: &Conn, req: Reques
             };
             set_settings(&h, p)
         }
+        Request::SendCreate(p) => {
+            let path = folder_path(&p.path, "path")?;
+            let info = h.quick_send_create(path, p.copy, p.expires_secs).await.map_err(s::err)?;
+            let dto = quick_send_dto(&info, true);
+            let mut r = reply(&dto)?;
+            r.note = Some(format!(
+                "quick transfer {} ({}) created (link not logged)",
+                clip(&dto.file_name, 80),
+                short(&dto.id)
+            ));
+            Ok(r)
+        }
+        Request::SendReceive(p) => {
+            let dest = match p.to.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
+                Some(raw) => folder_path(raw, "to")?,
+                None => default_download_dir(ctx).await?,
+            };
+            let info = h.quick_send_receive(&p.link, dest).await.map_err(s::err)?;
+            let dto = quick_send_dto(&info, false);
+            let mut r = reply(&dto)?;
+            r.note = Some(format!(
+                "quick transfer {} ({}) receiving to {}",
+                clip(&dto.file_name, 80),
+                short(&dto.id),
+                clip(&dto.path, 200)
+            ));
+            Ok(r)
+        }
+        Request::SendList(_) => {
+            let default_dir = default_download_dir(ctx).await.unwrap_or_else(|_| PathBuf::from("~/Downloads"));
+            // Security: never expose unclaimed single-use bearer links to ReadOnly `send.list` callers.
+            let transfers = h.quick_send_list().iter().map(|i| quick_send_dto(i, false)).collect();
+            reply(&QuickSendListDto { transfers, default_download_dir: default_dir.display().to_string() })
+        }
+        Request::SendCancel(p) => {
+            let info = h.quick_send_cancel(&p.id).map_err(s::err)?;
+            let dto = quick_send_dto(&info, false);
+            let mut r = reply(&dto)?;
+            r.note = Some(format!("quick transfer {} ({}) cancelled", clip(&dto.file_name, 80), short(&dto.id)));
+            Ok(r)
+        }
+        Request::SendInspect(p) => {
+            let ins = h.quick_send_inspect(&p.link).map_err(s::err)?;
+            let default_dir = default_download_dir(ctx).await.unwrap_or_else(|_| PathBuf::from("~/Downloads"));
+            reply(&QuickSendInspectDto {
+                id: ins.id.to_string(),
+                file_name: ins.file_name,
+                size: ins.size,
+                expires_s: ins.expires_s,
+                expired: ins.expired,
+                sender_name: ins.sender_name,
+                has_reach: ins.has_reach,
+                default_download_dir: default_dir.display().to_string(),
+            })
+        }
+        Request::SendWait(p) => quick_send_wait(&h, p).await,
         _ => Err(ApiError::internal("not a sync method")),
     }
 }
@@ -838,4 +894,141 @@ async fn pin(h: &SyncHandle, p: &SyncItemParams, on: bool) -> Result<Reply, ApiE
     let what = if on { "kept on this " } else { "no longer kept on this " };
     let shown = if path.is_empty() { "the whole folder".to_string() } else { clip(&path, 200) };
     noted(&SyncHostDto { item: Some(item_at(h, &fid, &path)?), count: 1, ..Default::default() }, &format!("{shown} {what}{}", seedwell_platform::computer!()), &f)
+}
+
+async fn default_download_dir<B: Backend>(ctx: &Arc<Ctx<B>>) -> Result<PathBuf, ApiError> {
+    let st = ctx.state.clone();
+    let raw = blocking(move || st.config().folders.download_dir).await?;
+    let chosen = if raw.trim().is_empty() { "~/Downloads".to_owned() } else { raw };
+    folder_path(&chosen, "to")
+}
+
+fn quick_send_dto(info: &seedwell_sync_net::QuickSendInfo, include_link: bool) -> QuickSendDto {
+    use seedwell_sync_net::{QuickSendDirection as D, QuickSendState as S};
+    QuickSendDto {
+        id: info.id.to_string(),
+        direction: match info.direction {
+            D::Sending => "sending",
+            D::Receiving => "receiving",
+        }
+        .into(),
+        state: match info.state {
+            S::Preparing => "preparing",
+            S::Waiting => "waiting",
+            S::Connecting => "connecting",
+            S::Transferring => "transferring",
+            S::Finishing => "finishing",
+            S::Failed => "failed",
+        }
+        .into(),
+        file_name: info.file_name.clone(),
+        size: info.size,
+        transferred: info.transferred,
+        rate_bps: info.rate_bps,
+        created_s: info.created_s,
+        expires_s: info.expires_s,
+        path: info.path.display().to_string(),
+        temp_copy: info.temp_copy,
+        link: if include_link { info.link.clone() } else { None },
+        peer_name: info.peer_name.clone(),
+        error: info.error.clone(),
+    }
+}
+
+fn quick_send_wait_dto(ev: &seedwell_sync_net::QuickSendEvent) -> QuickSendWaitDto {
+    use seedwell_sync_net::{QuickSendDirection as D, QuickSendEventKind as K};
+    let (outcome, error) = match &ev.kind {
+        K::Completed => ("completed", None),
+        K::Cancelled => ("cancelled", None),
+        K::Expired => ("expired", None),
+        K::Failed(msg) => ("failed", Some(msg.clone())),
+    };
+    QuickSendWaitDto {
+        id: ev.id.to_string(),
+        direction: match ev.direction {
+            D::Sending => "sending",
+            D::Receiving => "receiving",
+        }
+        .into(),
+        outcome: outcome.into(),
+        file_name: ev.file_name.clone(),
+        path: ev.path.display().to_string(),
+        size: ev.size,
+        error,
+    }
+}
+
+async fn quick_send_wait(h: &SyncHandle, p: SendWaitParams) -> Result<Reply, ApiError> {
+    let q = p.id.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return Err(ApiError::params("specify a transfer id"));
+    }
+    // Subscribe BEFORE checking current state so fast completions are never missed.
+    let mut rx = h.quick_send_events();
+    if let Some(ev) = h.quick_send_recent_event(&q) {
+        return reply(&quick_send_wait_dto(&ev));
+    }
+    let active = h.quick_send_list();
+    let matched: Vec<_> = active.iter().filter(|t| t.id.to_string().to_ascii_lowercase().starts_with(&q)).collect();
+    let target = match matched.len() {
+        0 => return Err(ApiError::not_found(format!("no active quick transfer matches `{}`", clip(&p.id, 40)))),
+        1 => matched[0].clone(),
+        _ => return Err(ApiError::invalid(format!("`{}` matches more than one transfer; give more characters", clip(&p.id, 40)))),
+    };
+    if target.state == seedwell_sync_net::QuickSendState::Failed {
+        return reply(&QuickSendWaitDto {
+            id: target.id.to_string(),
+            direction: match target.direction {
+                seedwell_sync_net::QuickSendDirection::Sending => "sending",
+                seedwell_sync_net::QuickSendDirection::Receiving => "receiving",
+            }
+            .into(),
+            outcome: "failed".into(),
+            file_name: target.file_name,
+            path: target.path.display().to_string(),
+            size: target.size,
+            error: target.error,
+        });
+    }
+    let target_id = target.id;
+    let deadline = p.timeout_secs.map(|s| Instant::now() + std::time::Duration::from_secs(s));
+    loop {
+        let next = match deadline {
+            Some(dl) => {
+                let rem = dl.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    return reply(&QuickSendWaitDto {
+                        id: target_id.to_string(),
+                        direction: match target.direction {
+                            seedwell_sync_net::QuickSendDirection::Sending => "sending",
+                            seedwell_sync_net::QuickSendDirection::Receiving => "receiving",
+                        }
+                        .into(),
+                        outcome: "timeout".into(),
+                        file_name: target.file_name,
+                        path: target.path.display().to_string(),
+                        size: target.size,
+                        error: Some("timed out waiting for transfer".into()),
+                    });
+                }
+                match tokio::time::timeout(rem, rx.recv()).await {
+                    Ok(r) => r,
+                    Err(_) => continue,
+                }
+            }
+            None => rx.recv().await,
+        };
+        match next {
+            Ok(ev) if ev.id == target_id => return reply(&quick_send_wait_dto(&ev)),
+            Ok(_) => {}
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                if let Some(ev) = h.quick_send_recent_event(&target_id.to_string()) {
+                    return reply(&quick_send_wait_dto(&ev));
+                }
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                return Err(ApiError::new(ErrorCode::Engine, "sync service stopped"));
+            }
+        }
+    }
 }

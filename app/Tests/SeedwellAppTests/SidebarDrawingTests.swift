@@ -497,24 +497,22 @@ import Testing
                     List {
                         Label("Downloads", systemImage: "arrow.down.circle")
                             .modifier(Probe(key: "downloads", frames: frames))
-                        Section {
-                            DisclosureGroup(isExpanded: $chatsOpen) {
-                                DisclosureGroup(isExpanded: $groupOpen) {
-                                    DisclosureGroup(isExpanded: $channelOpen) {
-                                        Text("General")
-                                    } label: {
-                                        ChatSidebarRow(icon: "bubble.left", name: "Seedwell Development", unread: 0)
-                                            .modifier(Probe(key: "nested", frames: frames))
-                                    }
+                        Section(isExpanded: $chatsOpen) {
+                            DisclosureGroup(isExpanded: $groupOpen) {
+                                DisclosureGroup(isExpanded: $channelOpen) {
+                                    Text("General")
                                 } label: {
-                                    ChatSidebarRow(icon: "sparkles", name: "Agents", unread: 0)
-                                        .modifier(Probe(key: "group", frames: frames))
+                                    ChatSidebarRow(icon: "bubble.left", name: "Seedwell Development", unread: 0)
+                                        .modifier(Probe(key: "nested", frames: frames))
                                 }
-                                SidebarNewChannelButton(title: "New Channel…", help: "New", onLabelFrame: { frames.rects["new-channel-label"] = $0 }) {}
-                                    .modifier(Probe(key: "new-channel", frames: frames))
                             } label: {
-                                ChatSidebarRow(icon: "bubble.left.and.bubble.right", name: "Chats", unread: 0, quiet: true)
+                                ChatSidebarRow(icon: "sparkles", name: "Agents", unread: 0)
+                                    .modifier(Probe(key: "group", frames: frames))
                             }
+                            SidebarNewChannelButton(title: "New Channel…", help: "New", onLabelFrame: { frames.rects["new-channel-label"] = $0 }) {}
+                                .modifier(Probe(key: "new-channel", frames: frames))
+                        } header: {
+                            SidebarSectionHeader(title: "Chats") { chatsOpen.toggle() }
                         }
                     }
                     .listStyle(.sidebar)
@@ -559,8 +557,10 @@ import Testing
         // never indented under the chat group.
         #expect(newChannel.minX <= group.minX + 1, "New Channel… (\(newChannel.minX)) should not be indented past parent group (\(group.minX))")
         #expect(newChannel.minX + 8 < nested.minX, "New Channel… (\(newChannel.minX)) must be clearly left of nested channel (\(nested.minX))")
-        // Verify the negative leading padding shifts the inner "+ New Channel…" label left of the parent group's icon column.
-        #expect(newChannelLabel.minX < group.minX - 4,
-                "New Channel… inner label (\(newChannelLabel.minX) pt) should sit in the parent disclosure column left of the group icon (\(group.minX) pt)")
+        // Verify the inner "+ New Channel…" label sits aligned with the parent group's column, clearly left of nested channels.
+        #expect(newChannelLabel.minX <= group.minX + 1,
+                "New Channel… inner label (\(newChannelLabel.minX) pt) should align with parent group (\(group.minX) pt)")
+        #expect(newChannelLabel.minX + 8 < nested.minX,
+                "New Channel… inner label (\(newChannelLabel.minX) pt) must be clearly left of nested channel (\(nested.minX) pt)")
     }
 }

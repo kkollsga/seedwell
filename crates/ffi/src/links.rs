@@ -24,6 +24,8 @@ pub enum LinkRoute {
     JoinChannel { link: String },
     /// `seedwell://devices/…`: Settings › Devices, Pair with a Link… with the link filled in.
     PairDevice { link: String },
+    /// `seedwell://send/…`: Quick Send's Receive File sheet with the link filled in.
+    ReceiveFile { link: String },
     /// `seedwell://share?path=<absolute path>` (the file manager's Share): the Share dialog of the synced folder that
     /// holds the path, or Add Folder for a folder not synced yet.
     SharePath { path: String },
@@ -76,6 +78,7 @@ fn seedwell_route(text: &str) -> LinkRoute {
         "sync" => LinkRoute::AddFolder { link },
         "chat" => LinkRoute::JoinChannel { link },
         "devices" => LinkRoute::PairDevice { link },
+        "send" => LinkRoute::ReceiveFile { link },
         "share" => {
             let value = query.split('&').find_map(|kv| kv.strip_prefix("path="));
             match value.and_then(percent_decode) {

@@ -662,7 +662,7 @@ impl Inline<'_> {
                         i += 1;
                     }
                 },
-                'h' | 'H' | 'w' if i == 0 || cs[i - 1].is_whitespace() || "*_~(".contains(cs[i - 1]) => match bare_link(cs, i) {
+                'h' | 'H' | 'w' | 's' | 'S' if i == 0 || cs[i - 1].is_whitespace() || "*_~(".contains(cs[i - 1]) => match bare_link(cs, i) {
                     Some((text, url, end)) => {
                         self.linked(text, url);
                         i = end;
@@ -673,7 +673,7 @@ impl Inline<'_> {
                     }
                 },
                 _ => {
-                    let end = cs[i..].iter().position(|&x| "\\`*_~![]<&hHw".contains(x)).map_or(n, |p| i + p.max(1));
+                    let end = cs[i..].iter().position(|&x| "\\`*_~![]<&hHwsS".contains(x)).map_or(n, |p| i + p.max(1));
                     let s: String = cs[i..end].iter().collect();
                     self.text(&s);
                     i = end;
@@ -953,14 +953,16 @@ fn entity(cs: &[char], i: usize) -> Option<(String, usize)> {
     Some((ch.to_string(), semi + 1))
 }
 
-/// A bare web address (GitHub's): `https://…`, `http://…` or `www.…` at `i`, its trailing punctuation left out: the
-/// text, the address and the position after it.
+/// A bare web or Seedwell address: `https://…`, `http://…`, `www.…` or `seedwell://…` at `i`, its trailing
+/// punctuation left out: the text, the address and the position after it.
 fn bare_link(cs: &[char], i: usize) -> Option<(String, String, usize)> {
     let starts = |p: &str| p.chars().enumerate().all(|(k, c)| cs.get(i + k).is_some_and(|x| x.to_ascii_lowercase() == c));
     let (host_at, www) = if starts("https://") {
         (i + 8, false)
     } else if starts("http://") {
         (i + 7, false)
+    } else if starts("seedwell://") {
+        (i + 11, false)
     } else if cs.get(i..i + 4).is_some_and(|w| w == ['w', 'w', 'w', '.']) {
         (i, true)
     } else {

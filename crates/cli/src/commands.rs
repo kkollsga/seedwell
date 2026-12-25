@@ -461,6 +461,7 @@ pub async fn run(cmd: Cmd, g: &Global) -> R {
         Cmd::Update(u) => crate::update::run(u, g).await?,
         Cmd::Restart(r) => crate::restart::run(r, g).await?,
         Cmd::Proxy(p) => crate::proxy::run(p, g).await?,
+        Cmd::Send(s) => crate::send::run(s, g).await?,
         Cmd::Relay(a) => sync::relay(a).await?,
         Cmd::Help(topic) => crate::print_help(topic.as_deref())?,
         Cmd::Daemon(_) => unreachable!("handled in lib.rs"),

@@ -47,7 +47,7 @@ fn input(c: SyncChannel, messages: Vec<SyncMessage>) -> ChatPageInput {
         channel: Some(c),
         topic: None,
         direct: None,
-        read: ChatPageRead { messages, pending: Vec::new(), follow: None, direct_agents: SyncAgentAccess::Off, own_devices: vec!["D0".into()], joined: Vec::new(), groups: Vec::new() },
+        read: ChatPageRead { messages, pending: Vec::new(), follow: None, direct_agents: SyncAgentAccess::Off, own_devices: vec!["D0".into()], joined: Vec::new(), groups: Vec::new(), quick_sends: Vec::new(), sync_folders: Vec::new(), direct_offline: false },
         members: Vec::new(),
         now_unix_s: NOW,
     }
@@ -59,8 +59,8 @@ fn direct(online: Option<bool>, messages: Vec<SyncMessage>) -> ChatPageInput {
         title: "Kari's iPhone".into(),
         channel: None,
         topic: None,
-        direct: online.map(|online| SyncDirect { device_id: "D2".into(), name: "Kari's iPhone".into(), user: String::new(), online, unread: 0, last_message_s: None }),
-        read: ChatPageRead { messages, pending: Vec::new(), follow: None, direct_agents: SyncAgentAccess::Read, own_devices: Vec::new(), joined: Vec::new(), groups: Vec::new() },
+        direct: online.map(|online| SyncDirect { device_id: "D2".into(), name: "Kari's iPhone".into(), user: String::new(), online, can_send_offline: false, unread: 0, last_message_s: None }),
+        read: ChatPageRead { messages, pending: Vec::new(), follow: None, direct_agents: SyncAgentAccess::Read, own_devices: Vec::new(), joined: Vec::new(), groups: Vec::new(), quick_sends: Vec::new(), sync_folders: Vec::new(), direct_offline: false },
         members: Vec::new(),
         now_unix_s: NOW,
     }
@@ -320,6 +320,7 @@ fn the_channel_menu_with_every_window_and_with_the_windows_set() {
             "Wake Command…".into(),
             "-".into(),
             "New Topic…".into(),
+            "New Private Chat…".into(),
             "Rename…".into(),
             "Move to Group[New Group…]".into(),
             "-".into(),
@@ -354,6 +355,7 @@ fn the_channel_menu_with_every_window_and_with_the_windows_set() {
             "(Wake Command…)",
             "-",
             "(New Topic…)",
+            "New Private Chat…",
             "Rename…",
             "Move to Group[New Group…]",
             "-",
@@ -501,7 +503,7 @@ fn private_conversations_differ() {
     assert!(p.toolbar.tag.is_none() && p.toolbar.members.is_none() && p.toolbar.share.is_none() && p.members.is_none());
     assert_eq!(
         titles(&p.toolbar.menu.entries),
-        [concat!("Agents on This ", computer!(), "[Off, ✓Read, Read and post]"), "-", "Delete Conversation…"]
+        [concat!("Agents on This ", computer!(), "[Off, ✓Read, Read and post]"), "Allow Offline Delivery", "-", "Delete Conversation…"]
     );
     let ChatPageMenuEntry::Item { dialog: Some(d), command, .. } = find(&p.toolbar.menu.entries, "Delete Conversation…") else { panic!() };
     assert_eq!((d, command), (&chat_delete_conversation_dialog("Kari's iPhone".into()), &ChatPageCommand::DeleteConversation));
@@ -517,7 +519,7 @@ fn private_conversations_differ() {
     // Just started from a channel's members (not listed yet): it may write.
     assert!(page(direct(None, Vec::new()), &[]).composer.can_post);
     // Without the dialogs: no Delete Conversation…, and no separator left.
-    assert_eq!(titles(&page(direct(Some(true), Vec::new()), &[]).toolbar.menu.entries).len(), 1);
+    assert_eq!(titles(&page(direct(Some(true), Vec::new()), &[]).toolbar.menu.entries).len(), 2);
 }
 
 #[test]

@@ -863,6 +863,7 @@ async fn a_message_in_an_unknown_topic_shows_under_general_until_the_topic_arriv
     let (a, b) = (device("Anna").await, device("Bo").await);
     let id: FolderId = a.h.chat_new("Team", false).await.unwrap().id.parse().unwrap();
     join(&b.h, &a.h, &id, Role::ReadWrite, addr(&a)).await;
+    until(20, "Bo has room key", || b.h.channel_status(&id).is_some_and(|s| !s.waiting_for_key)).await;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
     let tid = [7u8; 16];
     let draft = |id: [u8; 16], seq: u64, topic: Option<[u8; 16]>, kind: MessageKind, body: &str| Draft { id, seq, at_ms: now + seq, reply_to: None, topic, agent: None, kind, body: body.as_bytes().to_vec() };
@@ -966,6 +967,7 @@ async fn a_late_message_written_earlier_is_still_given_to_an_agent() {
     let (a, b) = (device("Anna").await, device("Bo").await);
     let id: FolderId = a.h.chat_new("Team", false).await.unwrap().id.parse().unwrap();
     join(&b.h, &a.h, &id, Role::ReadWrite, addr(&a)).await;
+    until(20, "Bo has room key", || b.h.channel_status(&id).is_some_and(|s| !s.waiting_for_key)).await;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
     let body = |v: Vec<MessageInfo>| v.into_iter().map(|m| m.body).collect::<Vec<_>>();
     a.h.chat_send(&id, None, MessageKind::Text, "first", None, Some("docs")).await.unwrap();
@@ -1107,4 +1109,462 @@ async fn a_stopped_service_saves_nothing_over_the_one_started_again() {
     assert_eq!(s.up_kib, 123, "the new service's change is kept");
     assert_ne!(s.down_kib, 456, "the stopped service's is not");
     next.shutdown().await;
+}
+
+/// The failure: an encrypted room falls back to plaintext before the owner's epoch key arrives, emits empty/duplicate
+/// chat events while locked, or accepts an injected plaintext message. Posting must fail closed while waiting for
+/// the owner's key, plaintext must be rejected, and once the owner wraps the key the locked message must unlock and
+/// deliver exactly once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn encrypted_room_fails_closed_before_key_and_delivers_once_on_unlock() {
+    let dirs: Vec<tempfile::TempDir> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let a = start_at(dirs[0].path(), "Anna", |_| {}).await;
+    let c = start_at(dirs[2].path(), "Cy", |_| {}).await;
+    let id: FolderId = a.chat_new("Encrypted", false).await.unwrap().id.parse().unwrap();
+    join(&c, &a, &id, Role::Admin, at(&a)).await;
+    a.chat_send(&id, None, MessageKind::Text, "secret before bo", None, None).await.unwrap();
+    until(20, "Cy has Anna's encrypted message", || texts(&c, &id) == ["secret before bo"]).await;
+
+    // Plaintext injected directly into an encrypted channel must be rejected.
+    let raw_plain = c.test_sign_plaintext_draft(
+        &id,
+        Draft {
+            id: [0xab; 16],
+            seq: 99,
+            at_ms: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64,
+            reply_to: None,
+            topic: None,
+            agent: None,
+            kind: MessageKind::Text,
+            body: b"plaintext forgery".to_vec(),
+        },
+    );
+    a.test_receive(&id, c.device_id(), &[raw_plain]).await.unwrap();
+    assert_eq!(texts(&a, &id), ["secret before bo"], "encrypted rooms reject plaintext messages");
+
+    // Anna goes offline; Cy (admin, not owner) admits Bo.
+    a.shutdown().await;
+    let b = start_at(dirs[1].path(), "Bo", |_| {}).await;
+    let mut b_events = b.chat_subscribe();
+    join(&b, &c, &id, Role::ReadWrite, at(&c)).await;
+    until(20, "Bo waits for owner key", || b.channel_status(&id).is_some_and(|s| s.encrypted && s.waiting_for_key)).await;
+    assert!(b.chat_send(&id, None, MessageKind::Text, "should fail closed", None, None).await.is_err(), "fail closed without key");
+    assert!(texts(&b, &id).is_empty(), "locked messages stay withheld");
+
+    // Anna returns, wraps the room key for Bo, and Bo unlocks and receives the event once.
+    let a = start_at(dirs[0].path(), "Anna", |_| {}).await;
+    b.add_address(&id, at(&a)).unwrap();
+    until(20, "Bo receives owner key and decrypts", || {
+        b.channel_status(&id).is_some_and(|s| !s.waiting_for_key) && texts(&b, &id) == ["secret before bo"]
+    })
+    .await;
+    let mut got = Vec::new();
+    while let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(200), b_events.recv()).await {
+        if ev.message.channel_id == id.to_string() {
+            got.push(ev.message.body);
+        }
+    }
+    assert_eq!(got, vec!["secret before bo".to_string()], "unlocked message delivered exactly once");
+    b.chat_send(&id, None, MessageKind::Text, "now bo can post", None, None).await.unwrap();
+    until(20, "Anna reads Bo's encrypted post", || texts(&a, &id).iter().any(|t| t == "now bo can post")).await;
+    for h in [a, b, c] {
+        h.shutdown().await;
+    }
+}
+
+/// The failure: removing a member leaves the room encryption key unchanged, letting the removed device keep
+/// decrypting subsequent posts. Removal must atomically rotate to a new epoch key excluding the removed device.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn removing_a_member_atomically_rotates_the_room_key_and_excludes_them() {
+    let (a, b, c) = (device("Anna").await, device("Bo").await, device("Cy").await);
+    let id: FolderId = a.h.chat_new("Crew", false).await.unwrap().id.parse().unwrap();
+    join(&b.h, &a.h, &id, Role::ReadWrite, addr(&a)).await;
+    join(&c.h, &a.h, &id, Role::ReadWrite, addr(&a)).await;
+    a.h.chat_send(&id, None, MessageKind::Text, "epoch 1", None, None).await.unwrap();
+    until(20, "Bo and Cy read epoch 1", || texts(&b.h, &id) == ["epoch 1"] && texts(&c.h, &id) == ["epoch 1"]).await;
+
+    a.h.remove_device(&id, &b.h.device_id()).unwrap();
+    until(20, "Anna removed Bo", || a.h.members(&id).is_ok_and(|m| m.len() == 2)).await;
+    a.h.chat_send(&id, None, MessageKind::Text, "epoch 2 secret", None, None).await.unwrap();
+    until(20, "Cy reads epoch 2", || texts(&c.h, &id) == ["epoch 1", "epoch 2 secret"]).await;
+    // Even if Bo still has the old session or receives messages, Bo never decrypts epoch 2.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(texts(&b.h, &id), ["epoch 1"], "removed member cannot read post-removal epoch");
+    for d in [a, b, c] {
+        d.h.shutdown().await;
+    }
+}
+
+/// The failure: a private sub-chat requires its creator to stay online for selected members to discover it, or leaks
+/// membership/plaintext to non-member parent-channel peers acting as blind hosts, or permits invite-link bypasses.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn private_subchat_discovered_and_relayed_via_blind_host_while_creator_is_offline() {
+    let dirs: Vec<tempfile::TempDir> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let a = start_at(dirs[0].path(), "Anna", |_| {}).await;
+    let b = start_at(dirs[1].path(), "Bo", |_| {}).await;
+    let c = start_at(dirs[2].path(), "Cy", |_| {}).await;
+    let parent: FolderId = a.chat_new("Team", false).await.unwrap().id.parse().unwrap();
+    join(&b, &a, &parent, Role::ReadWrite, at(&a)).await;
+    join(&c, &a, &parent, Role::ReadWrite, at(&a)).await;
+    // Wait until Anna has Cy's published MemberKey (X25519) before Cy goes offline.
+    let cy_id = c.device_id().to_string();
+    until(20, "Anna knows Cy and Bo in Team", || a.members(&parent).is_ok_and(|m| m.len() == 3)).await;
+    // Give MemberKey statement a moment to sync to Anna, then shut Cy down.
+    let sub_status = loop {
+        match a.chat_new_subchat(&parent, "Secret Ops", std::slice::from_ref(&cy_id), false).await {
+            Ok(s) => break s,
+            Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+        }
+    };
+    let sub_id: FolderId = sub_status.id.parse().unwrap();
+    assert_eq!(sub_status.parent_channel_id.as_deref(), Some(parent.to_string().as_str()));
+    // Private sub-chats refuse generic invite links.
+    assert!(a.create_invite(&sub_id, Role::ReadWrite, 1, 7).is_err(), "sub-chats cannot create invite links");
+
+    // Shut Cy down BEFORE Anna posts, or actually Cy was online during creation: test the true offline case
+    // by creating a second sub-chat while Cy is completely offline!
+    c.shutdown().await;
+    let sub2 = a.chat_new_subchat(&parent, "Offline Ops", std::slice::from_ref(&cy_id), false).await.unwrap();
+    let sub2_id: FolderId = sub2.id.parse().unwrap();
+    a.chat_send(&sub2_id, None, MessageKind::Text, "for Cy only via blind host", None, None).await.unwrap();
+
+    // Wait until Bo (non-member blind host in Team!) receives all 3 blind objects from Anna
+    // (1: Secret Ops invite, 2: Offline Ops invite, 3: Offline Ops ciphertext).
+    until(20, "Bo blindly hosts the sub-chat invite and ciphertext", || {
+        b.channel_status(&parent).is_some()
+            && !b.chat_channels().iter().any(|ch| ch.id == sub2_id.to_string())
+            && b.test_blind_count(&parent) >= 3
+    })
+    .await;
+
+    // Now Anna goes COMPLETELY offline before Cy returns!
+    a.shutdown().await;
+
+    // Cy comes back online and connects ONLY to Bo (the non-member blind host).
+    let c = start_at(dirs[2].path(), "Cy", |_| {}).await;
+    c.add_address(&parent, at(&b)).unwrap();
+    until(30, "Cy discovers Offline Ops and reads the message via Bo without Anna", || {
+        c.channel_status(&sub2_id).is_some_and(|s| s.name == "Offline Ops")
+            && texts(&c, &sub2_id) == ["for Cy only via blind host"]
+    })
+    .await;
+    // Bo still has zero membership / zero channel for Offline Ops.
+    assert!(b.channel_status(&sub2_id).is_none(), "blind host never becomes a member of the private sub-chat");
+
+    // Bring Anna back and remove Cy from the parent channel -> Anna's sub-chat surfaces Cy in parent_removed_members.
+    let a = start_at(dirs[0].path(), "Anna", |_| {}).await;
+    a.remove_device(&parent, &c.device_id()).unwrap();
+    until(20, "sub-chat surfaces parent-removed member", || {
+        a.channel_status(&sub2_id).is_some_and(|s| s.parent_removed_members.contains(&cy_id))
+    })
+    .await;
+    for h in [a, b, c] {
+        h.shutdown().await;
+    }
+}
+
+/// The failure: offline DMs either bypass the opt-in flag (breaking direct-only default), fail to deliver via blind
+/// storage when opted in, or duplicate messages once a direct session reconnects.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn offline_encrypted_dm_delivered_via_blind_storage_and_deduplicated() {
+    let dirs: Vec<tempfile::TempDir> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let a = start_at(dirs[0].path(), "Anna", |_| {}).await;
+    let b = start_at(dirs[1].path(), "Bo", |_| {}).await;
+    let c = start_at(dirs[2].path(), "Cy", |_| {}).await;
+    let parent: FolderId = a.chat_new("Team", false).await.unwrap().id.parse().unwrap();
+    join(&b, &a, &parent, Role::ReadWrite, at(&a)).await;
+    join(&c, &a, &parent, Role::ReadWrite, at(&a)).await;
+    let cy_dev = c.device_id();
+    // Ensure Cy's MemberKey synced to Anna, then shut Cy down.
+    until(20, "Cy in Team", || a.members(&parent).is_ok_and(|m| m.len() == 3)).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    c.shutdown().await;
+    until(20, "Anna sees Cy offline", || a.chat_channels().iter().all(|ch| ch.online <= 2)).await;
+
+    // Default (offline_dm = false): direct-only preserved, send refused while Cy is offline.
+    assert!(!a.chat_direct_offline());
+    assert!(a.chat_send_direct(&cy_dev, MessageKind::Text, "blocked when direct-only", None, None).await.is_err());
+
+    // Opt in to offline encrypted DMs: Anna sends while Cy is offline, Bo relays blindly, Anna goes offline.
+    a.chat_set_direct_offline(true).unwrap();
+    assert!(a.chat_direct_offline());
+    a.chat_send_direct(&cy_dev, MessageKind::Text, "secret offline dm", None, None).await.unwrap();
+    until(20, "Bo blindly holds the offline DM", || b.test_blind_count(&parent) >= 1).await;
+    assert!(b.chat_directs().is_empty(), "blind host sees zero DMs");
+    let anna_dev = a.device_id();
+    a.shutdown().await;
+
+    // Cy returns and connects only to Bo: receives and decrypts Anna's offline DM!
+    let c = start_at(dirs[2].path(), "Cy", |_| {}).await;
+    c.add_address(&parent, at(&b)).unwrap();
+    until(30, "Cy receives offline DM via Bo", || {
+        c.chat_direct_messages(&anna_dev, None, 50)
+            .is_ok_and(|m| m.iter().map(|x| x.body.as_str()).collect::<Vec<_>>() == ["secret offline dm"])
+    })
+    .await;
+
+    // When Anna comes back directly, DirectHave/DirectMessages deduplicates cleanly: still exactly 1 message.
+    let a = start_at(dirs[0].path(), "Anna", |_| {}).await;
+    c.add_address(&parent, at(&a)).unwrap();
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let msgs = c.chat_direct_messages(&anna_dev, None, 50).unwrap();
+    assert_eq!(msgs.len(), 1, "no duplicate after direct reconnect");
+    for h in [a, b, c] {
+        h.shutdown().await;
+    }
+}
+
+/// The failure: a maximum-size JSON message (256 KiB) overflows the encrypted payload frame cap or fails to reload
+/// from disk across a restart; also Quick Send's bearer link must never be persisted in plaintext `sync.toml`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn max_size_encrypted_json_survives_restart_and_quick_send_omits_link_from_toml() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("a");
+    let h = start_at(&state, "Anna", |_| {}).await;
+    let id: FolderId = h.chat_new("Big", false).await.unwrap().id.parse().unwrap();
+    let payload = format!(r#"{{"pad":"{}"}}"#, "a".repeat(63 * 1024));
+    h.chat_send(&id, None, MessageKind::Json, &payload, None, None).await.unwrap();
+
+    // Quick Send bearer link stays in SecretStore, never in plaintext sync.toml.
+    let file = dir.path().join("hello.txt");
+    std::fs::write(&file, b"hello quick send").unwrap();
+    let qs = h.quick_send_create(file, false, Some(3600)).await.unwrap();
+    let link = qs.link.expect("unclaimed link returned from secret store");
+    assert!(link.starts_with("seedwell://send/"));
+    let toml = std::fs::read_to_string(state.join("sync.toml")).unwrap();
+    assert!(!toml.contains("seedwell://send/"), "bearer link must not be stored in plaintext sync.toml");
+
+    h.shutdown().await;
+    let h = start_at(&state, "Anna", |_| {}).await;
+    let msgs = h.chat_messages(&id, None, None, 10).unwrap();
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(msgs[0].body, payload, "large encrypted JSON round-tripped across restart");
+    assert_eq!(h.quick_send_list()[0].link.as_deref(), Some(link.as_str()), "unclaimed link still loaded from secret store");
+    h.shutdown().await;
+}
+
+/// The failure: an encrypted channel whose membership has not yet delivered its `RoomKey` statements fell back to
+/// plaintext sending or accepted injected plaintext frames (P0-2).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn incomplete_membership_without_room_keys_fails_closed() {
+    let dirs: Vec<tempfile::TempDir> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+    let a = start_at(dirs[0].path(), "Anna", |_| {}).await;
+    let id: FolderId = a.chat_new("Encrypted", false).await.unwrap().id.parse().unwrap();
+    let b = start_at(dirs[1].path(), "Bo", |_| {}).await;
+    // Before Bo receives any RoomKey (not admitted yet), channel status must already say encrypted and posting fails.
+    let inv = a.create_invite(&id, Role::ReadWrite, 1, 7).unwrap();
+    b.chat_join(&inv.link).await.unwrap();
+    let st = b.channel_status(&id).unwrap();
+    assert!(st.encrypted, "non-Quick-Send channel is always encrypted by policy");
+    assert!(b.chat_send(&id, None, MessageKind::Text, "plaintext leak", None, None).await.is_err());
+
+    // Even after Bo joins, injecting plaintext into an encrypted channel is unconditionally rejected.
+    b.add_address(&id, at(&a)).unwrap();
+    until(20, "Bo admitted and keyed", || b.channel_status(&id).is_some_and(|s| s.role.is_some() && !s.waiting_for_key)).await;
+    let plain = b.test_sign_plaintext_draft(
+        &id,
+        seedwell_sync_proto::chat::Draft {
+            id: [0x55; 16],
+            seq: 999,
+            at_ms: 1_793_491_200_000,
+            reply_to: None,
+            topic: None,
+            agent: None,
+            kind: MessageKind::Text,
+            body: b"injected plaintext".to_vec(),
+        },
+    );
+    a.test_receive(&id, b.device_id(), &[plain]).await.unwrap();
+    assert!(texts(&a, &id).is_empty(), "plaintext frame must be rejected in Protocol 5 channel");
+    for h in [a, b] {
+        h.shutdown().await;
+    }
+}
+
+/// The failure: after more than 8 room key rotations (exceeding the wire retention window of 8 epochs), restarting
+/// the device lost epoch 1's key and hid historical messages forever (P2).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn encrypted_channel_retains_epoch_1_history_across_ten_rotations_and_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("owner");
+    let a = start_at(&state, "Anna", |_| {}).await;
+    let id: FolderId = a.chat_new("LongHistory", false).await.unwrap().id.parse().unwrap();
+    a.chat_send(&id, None, MessageKind::Text, "epoch-1 genesis message", None, None).await.unwrap();
+
+    // Admit and remove 10 separate members to drive 10 rotations (epoch 1 -> epoch 11, > 8-epoch wire cap).
+    for i in 0..10u8 {
+        let pdir = dir.path().join(format!("p{i}"));
+        let p = start_at(&pdir, &format!("Peer{i}"), |_| {}).await;
+        join(&p, &a, &id, Role::ReadWrite, at(&a)).await;
+        let pid = p.device_id();
+        until(20, "peer admitted", || a.members(&id).is_ok_and(|m| m.iter().any(|x| x.device == pid))).await;
+        a.remove_device(&id, &pid).unwrap();
+        p.shutdown().await;
+    }
+    a.chat_send(&id, None, MessageKind::Text, "epoch-11 latest message", None, None).await.unwrap();
+    a.shutdown().await;
+
+    // Restart Anna from disk: BOTH epoch-1 and epoch-11 messages must still decrypt cleanly!
+    let a = start_at(&state, "Anna", |_| {}).await;
+    assert_eq!(texts(&a, &id), ["epoch-1 genesis message", "epoch-11 latest message"]);
+    a.shutdown().await;
+}
+
+/// The failure: an admin-requested removal executed by the owner failed to rotate the room key, or a non-authority
+/// co-owner silently removed a device without rotating the room key (P1-2).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn admin_removal_rotates_room_key_and_non_authority_coowner_is_rejected() {
+    let dirs: Vec<tempfile::TempDir> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+    let owner = start_at(dirs[0].path(), "Owner", |_| {}).await;
+    let admin = start_at(dirs[1].path(), "Admin", |_| {}).await;
+    let coowner = start_at(dirs[2].path(), "CoOwner", |_| {}).await;
+    let target = start_at(dirs[3].path(), "Target", |_| {}).await;
+    let id: FolderId = owner.chat_new("AuthRoom", false).await.unwrap().id.parse().unwrap();
+    join(&admin, &owner, &id, Role::Admin, at(&owner)).await;
+    join(&coowner, &owner, &id, Role::Owner, at(&owner)).await;
+    join(&target, &owner, &id, Role::ReadWrite, at(&owner)).await;
+    until(20, "all four in channel", || {
+        owner.members(&id).is_ok_and(|m| m.len() == 4)
+            && admin.members(&id).is_ok_and(|m| m.len() == 4)
+            && coowner.members(&id).is_ok_and(|m| m.len() == 4)
+    })
+    .await;
+
+    // Wait for coowner to receive owner secret and room keys. Because `signing_authority()` orders by owner grant
+    // serial (not wall clock), the creator (`owner`, serial 1) deterministically remains the single authority even
+    // when `coowner` joins in the same second.
+    let target_dev = target.device_id();
+    until(20, "co-owner has channel secret & keys", || {
+        coowner.channel_status(&id).is_some_and(|s| s.role == Some(Role::Owner) && !s.waiting_for_key)
+    })
+    .await;
+
+    // 1. Non-authority co-owner MUST reject `remove_device` on an encrypted room (never silently removes without rotating).
+    assert!(
+        coowner.remove_device(&id, &target_dev).is_err(),
+        "non-authority co-owner must not remove without rotating"
+    );
+
+    // 2. Admin requests removal of `target` -> `owner` executes `removals::on_request` via `remove_and_rotate`!
+    admin.remove_device(&id, &target_dev).unwrap();
+
+    // Verify target is removed on owner and cannot decrypt a message posted after rotation.
+    until(20, "target removed on owner", || owner.members(&id).is_ok_and(|m| !m.iter().any(|x| x.device == target_dev))).await;
+    owner.chat_send(&id, None, MessageKind::Text, "after-rotation secret", None, None).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!texts(&target, &id).iter().any(|t| t == "after-rotation secret"));
+    for h in [owner, admin, coowner, target] {
+        h.shutdown().await;
+    }
+}
+
+/// The failure: (1) an offline surviving member of a private sub-chat never received the rotated epoch key when
+/// another member was removed while they were offline (P1-4); (2) leaving a private sub-chat let a blind host
+/// re-deliver the old invite and auto-rejoin the user against their will (P1-5); (3) a blind-hosted image sent
+/// in a private sub-chat failed to unwrap for an offline recipient (P1-6).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn subchat_offline_rotation_leave_marker_and_blind_image_delivery() {
+    let dirs: Vec<tempfile::TempDir> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+    let a = start_at(dirs[0].path(), "Anna", |_| {}).await;
+    let b = start_at(dirs[1].path(), "Bo", |_| {}).await;
+    let c = start_at(dirs[2].path(), "Cy", |_| {}).await;
+    let d = start_at(dirs[3].path(), "Dan", |_| {}).await;
+    let parent: FolderId = a.chat_new("Team", false).await.unwrap().id.parse().unwrap();
+    join(&b, &a, &parent, Role::ReadWrite, at(&a)).await;
+    join(&c, &a, &parent, Role::ReadWrite, at(&a)).await;
+    join(&d, &a, &parent, Role::ReadWrite, at(&a)).await;
+    let cy_id = c.device_id().to_string();
+    let dan_id = d.device_id().to_string();
+    let dan_dev = d.device_id();
+    until(20, "all 4 in Team", || a.members(&parent).is_ok_and(|m| m.len() == 4)).await;
+
+    let sub = loop {
+        match a.chat_new_subchat(&parent, "Vault", &[cy_id.clone(), dan_id.clone()], false).await {
+            Ok(s) => break s,
+            Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+        }
+    };
+    let sub_id: FolderId = sub.id.parse().unwrap();
+    until(20, "Cy and Dan discover Vault", || c.channel_status(&sub_id).is_some() && d.channel_status(&sub_id).is_some()).await;
+
+    // 1. P1-4 + P1-6: Cy goes offline. Anna removes Dan (rotates Vault to epoch 2, refreshes blind invite for Cy),
+    //    posts an epoch-2 message AND an epoch-2 PNG image, then Anna goes offline!
+    until(20, "Bo has initial blind invites", || b.test_blind_count(&parent) >= 2).await;
+    let blind_before = b.test_blind_count(&parent);
+    c.shutdown().await;
+    a.remove_device(&sub_id, &dan_dev).unwrap();
+    let mut png = Vec::new();
+    image::DynamicImage::new_rgba8(8, 8).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    let img_msg = a
+        .chat_send_images(
+            &sub_id,
+            None,
+            "epoch-2 photo for Cy",
+            None,
+            None,
+            vec![seedwell_sync_net::chat::NewImage { name: "vault.png".into(), bytes: png }],
+        )
+        .await
+        .unwrap();
+    let img_hash = img_msg.attachments[0].hash.clone();
+
+    // Wait for blind host Bo to receive the rotated invite (+1), epoch-2 ciphertext (+1), and encrypted image blob (+1).
+    until(20, "Bo blindly holds rotated invite + message + image", || b.test_blind_count(&parent) >= blind_before + 3).await;
+    a.shutdown().await;
+
+    // Cy returns connecting ONLY to Bo: receives rotated epoch-2 key, decrypts message AND unwraps blind PNG!
+    let c = start_at(dirs[2].path(), "Cy", |_| {}).await;
+    c.add_address(&parent, at(&b)).unwrap();
+    until(30, "Cy decrypts epoch-2 message and unwraps blind image via Bo", || {
+        texts(&c, &sub_id).iter().any(|t| t == "epoch-2 photo for Cy")
+            && c.chat_attachment(sub_id, &img_hash).ok().is_some_and(|(_, bytes)| bytes.is_some())
+    })
+    .await;
+    assert!(!texts(&d, &sub_id).iter().any(|t| t == "epoch-2 photo for Cy"), "removed Dan cannot read epoch-2 message");
+
+    // 2. P1-5: Cy leaves Vault and restarts connecting to Bo (who still holds the old blind invites):
+    //    Cy MUST NOT auto-rejoin Vault!
+    c.chat_leave(&sub_id).unwrap();
+    assert!(c.channel_status(&sub_id).is_none());
+    c.shutdown().await;
+    let c = start_at(dirs[2].path(), "Cy", |_| {}).await;
+    c.add_address(&parent, at(&b)).unwrap();
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert!(c.channel_status(&sub_id).is_none(), "stale blind invite must not resurrect left sub-chat");
+
+    // When Anna explicitly re-adds Cy (higher owner grant serial), Cy DOES rejoin!
+    let a = start_at(dirs[0].path(), "Anna", |_| {}).await;
+    a.add_address(&parent, at(&b)).unwrap();
+    a.chat_subchat_add_member(&sub_id, &cy_id).await.unwrap();
+    until(30, "Cy rejoins Vault after explicit re-add", || c.channel_status(&sub_id).is_some()).await;
+    for h in [a, b, c, d] {
+        h.shutdown().await;
+    }
+}
+
+/// The failure: sending an attachment in an offline DM hashed/prepared files before failing, or concurrent first
+/// offline DM delivery raced conversation initialization (P1-11).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn offline_dm_rejects_attachments_before_preparing() {
+    let dirs: Vec<tempfile::TempDir> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+    let a = start_at(dirs[0].path(), "Anna", |_| {}).await;
+    let b = start_at(dirs[1].path(), "Bo", |_| {}).await;
+    let parent: FolderId = a.chat_new("Team", false).await.unwrap().id.parse().unwrap();
+    join(&b, &a, &parent, Role::ReadWrite, at(&a)).await;
+    let bo_dev = b.device_id();
+    until(20, "Bo in Team", || a.members(&parent).is_ok_and(|m| m.len() == 2)).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    b.shutdown().await;
+    until(20, "Bo offline", || a.channel_status(&parent).is_some_and(|s| s.online == 1)).await;
+
+    a.chat_set_direct_offline(true).unwrap();
+    // Sending an attachment while offline fails immediately in `direct_ready` (before preparing).
+    let f = dirs[0].path().join("note.txt");
+    std::fs::write(&f, b"hello").unwrap();
+    let err = a
+        .chat_send_attachments(seedwell_sync_net::room::Place::Direct(bo_dev), None, "attached", None, None, vec![seedwell_sync_net::chat::NewAttachment::Path(f)])
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("direct connection"), "unexpected error: {err}");
+    a.shutdown().await;
 }

@@ -165,6 +165,11 @@ async fn permission_matrix_every_method_every_level() {
             Method::ChatDmDelete => json!({"device": "NOPE"}),
             Method::ChatSetWake => json!({"channel": "Plans", "command": "true"}),
             Method::ChatSetAgents => json!({"channel": "Plans", "agents": "no"}),
+            Method::SendCreate => json!({"path": "/tmp/seedwell-test-send.bin"}),
+            Method::SendReceive => json!({"link": "seedwell://send/NOPE"}),
+            Method::SendCancel => json!({"id": "0a1b2c3d"}),
+            Method::SendInspect => json!({"link": "seedwell://send/NOPE"}),
+            Method::SendWait => json!({"id": "0a1b2c3d", "timeout_secs": 1}),
             Method::RulesRun => json!({"id": "*", "dry_run": true}),
             _ => json!({}),
         }

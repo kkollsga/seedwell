@@ -21,6 +21,10 @@ pub enum AppCommand {
     ResumeAll,
     /// `Core::set_alt_speed(on)`: Limit Speed switched to `on`.
     SetLimitSpeed { on: bool },
+    /// Opens Quick Send's "Send a File" sheet/dialog.
+    SendFile,
+    /// Opens Quick Send's "Receive Single-Use File" sheet/dialog.
+    ReceiveFile,
 }
 
 /// A key pressed with the system's command key (⌘ on the Mac, Ctrl on Windows and Linux).
@@ -82,6 +86,9 @@ pub(crate) fn app_menus(s: &Snapshot) -> Vec<AppMenu> {
             entries: vec![
                 item(AppCommand::AddTorrentFile, "Add Torrent File…", key("o", false, false, shortcut!("O")), true),
                 item(AppCommand::AddLink, "Add Magnet Link or URL…", key("o", true, false, shortcut!(shift "O")), true),
+                AppMenuEntry::Separator,
+                item(AppCommand::SendFile, "Send File…", key("s", true, false, shortcut!(shift "S")), true),
+                item(AppCommand::ReceiveFile, "Receive File…", key("r", true, false, shortcut!(shift "R")), true),
             ],
         },
         AppMenu {
@@ -140,19 +147,33 @@ mod tests {
     fn the_menus_are_file_and_transfers_with_their_titles_and_shortcuts() {
         let m = app_menus(&snap());
         assert_eq!(m.iter().map(|m| m.title.as_str()).collect::<Vec<_>>(), ["File", "Transfers"]);
+        assert_eq!(m[0].entries[2], AppMenuEntry::Separator, "Quick Send apart from adding torrents");
         assert_eq!(m[1].entries[2], AppMenuEntry::Separator, "Limit Speed apart from Pause All and Resume All");
         let titles: Vec<String> = items(&m).into_iter().map(|i| i.0).collect();
-        assert_eq!(titles, ["Add Torrent File…", "Add Magnet Link or URL…", "Pause All", "Resume All", "Limit Speed"]);
+        assert_eq!(
+            titles,
+            ["Add Torrent File…", "Add Magnet Link or URL…", "Send File…", "Receive File…", "Pause All", "Resume All", "Limit Speed"]
+        );
         let AppMenuEntry::Item { shortcut: Some(open), .. } = &m[0].entries[0] else { panic!() };
         assert_eq!((open.key.as_str(), open.shift, open.alt), ("o", false, false));
         let AppMenuEntry::Item { shortcut: Some(link), .. } = &m[0].entries[1] else { panic!() };
         assert_eq!((link.key.as_str(), link.shift, link.alt), ("o", true, false));
+        let AppMenuEntry::Item { shortcut: Some(send), .. } = &m[0].entries[3] else { panic!() };
+        assert_eq!((send.key.as_str(), send.shift, send.alt), ("s", true, false));
+        let AppMenuEntry::Item { shortcut: Some(recv), .. } = &m[0].entries[4] else { panic!() };
+        assert_eq!((recv.key.as_str(), recv.shift, recv.alt), ("r", true, false));
         let AppMenuEntry::Item { shortcut: Some(limit), .. } = &m[1].entries[3] else { panic!() };
         assert_eq!((limit.key.as_str(), limit.shift, limit.alt), ("l", false, true));
         #[cfg(target_os = "macos")]
-        assert_eq!((open.label.as_str(), link.label.as_str(), limit.label.as_str()), ("⌘O", "⇧⌘O", "⌥⌘L"));
+        assert_eq!(
+            (open.label.as_str(), link.label.as_str(), send.label.as_str(), recv.label.as_str(), limit.label.as_str()),
+            ("⌘O", "⇧⌘O", "⇧⌘S", "⇧⌘R", "⌥⌘L")
+        );
         #[cfg(not(target_os = "macos"))]
-        assert_eq!((open.label.as_str(), link.label.as_str(), limit.label.as_str()), ("Ctrl+O", "Ctrl+Shift+O", "Ctrl+Alt+L"));
+        assert_eq!(
+            (open.label.as_str(), link.label.as_str(), send.label.as_str(), recv.label.as_str(), limit.label.as_str()),
+            ("Ctrl+O", "Ctrl+Shift+O", "Ctrl+Shift+S", "Ctrl+Shift+R", "Ctrl+Alt+L")
+        );
     }
 
     #[test]

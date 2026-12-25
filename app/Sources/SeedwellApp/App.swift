@@ -215,6 +215,8 @@ import os
         sync.showEdit = { [weak self, sync] id in self?.syncWindows.showEdit(id: id, actions: sync) }
         sync.showShare = { [weak self, sync] id in self?.syncWindows.showShare(id: id, actions: sync) }
         sync.showShareNew = { [weak self, sync] path in self?.syncWindows.showShare(newFolder: path, actions: sync) }
+        commands.quickSend.showPage = { main.show(section: .quickSend) }
+        commands.quickSend.onChanged = { main.libraryModel?.refresh() }
         let chat = commands.chat
         chat.changed = { main.libraryModel?.refresh() }
         chat.show = { place in main.show(section: place) }
@@ -745,6 +747,8 @@ import os
         case .pauseAll: let core = commands.core; CoreCalls.inOrder { await core.pauseAll() }
         case .resumeAll: let core = commands.core; CoreCalls.inOrder { await core.resumeAll() }
         case .setLimitSpeed(let on): let core = commands.core; CoreCalls.inOrder { await core.setAltSpeed(on: on) }
+        case .sendFile: commands.quickSend.openSend()
+        case .receiveFile: commands.quickSend.openReceive()
         }
     }
 }
@@ -787,6 +791,7 @@ import os
             NSMenuItem(title: "Close \(AppInfo.name)", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"),
         ])
         add("File", appItems("File") + [
+            .separator(),
             act("Open \(AppInfo.name)", "l") { commands.showMain(nil, nil) },
             NSMenuItem(title: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w"),
         ])

@@ -31,6 +31,8 @@ import SwiftUI
     @ObservationIgnored var onSnapshot: (Snapshot) -> Void = { _ in }
     /// Folder sync (SPEC 7G.5): every folder and device, read with each refresh of its page (cheap).
     private(set) var sync: SyncSnapshot
+    /// Quick single-use file transfers, read with each refresh of the Quick Send page (cheap).
+    private(set) var quickSend: QuickSendPageModel
     /// The folder whose page is shown on Folder Sync.
     var syncSelection: String? { didSet { if syncSelection != oldValue { syncMembers = []; loadConflicts(); loadMembers() } } }
     /// The conflict copies of the selected folder (read when it is selected, then as often as the page model says,
@@ -83,6 +85,7 @@ import SwiftUI
         view = self.library.model(nowUnixMs: Date().unixMs)
         snapshot = self.library.snapshot()
         sync = core.syncSnapshot()
+        quickSend = core.quickSendPage()
         FilesStore.shared.core = core
         FilesStore.shared.onEdited = { [weak self] in self?.refresh() }
         refresh()
@@ -180,6 +183,9 @@ import SwiftUI
             sync = core.syncSnapshot()
             let channels = core.chatChannels()
             if channels != chats { chats = channels }
+        case .quickSend:
+            let next = core.quickSendPage()
+            if next != quickSend { quickSend = next }
         case .conversation, .missing:
             let channels = core.chatChannels()
             if channels != chats { chats = channels }
@@ -220,7 +226,19 @@ import SwiftUI
 
     var direct: SyncDirect? { directID.flatMap { id in directs.first { $0.deviceId == id } } }
 
-    /// Opens or closes the top-level Chats disclosure in the sidebar (starts collapsed).
+    /// Opens or closes the Trackers subheader in the sidebar.
+    func setTrackersOpen(_ open: Bool) {
+        library.setTrackersOpen(open: open)
+        refresh()
+    }
+
+    /// Opens or closes the Sharing subheader (Folders, Direct) in the sidebar.
+    func setSharingOpen(_ open: Bool) {
+        library.setSharingOpen(open: open)
+        refresh()
+    }
+
+    /// Opens or closes the Chats subheader in the sidebar.
     func setChatsOpen(_ open: Bool) {
         library.setChatsOpen(open: open)
         refresh()

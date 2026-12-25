@@ -2460,3 +2460,91 @@ pub struct SyncRemovedDto {
     #[serde(default)]
     pub trashed_to: Option<String>,
 }
+
+/// One active quick single-use file transfer (`send.create`, `send.receive`, `send.list`, `send.cancel`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct QuickSendDto {
+    /// 32-char lowercase hex transfer id.
+    pub id: String,
+    /// `sending` or `receiving`.
+    pub direction: String,
+    /// `preparing`, `waiting`, `connecting`, `transferring`, `finishing`, or `failed`.
+    pub state: String,
+    /// Sanitized file name.
+    pub file_name: String,
+    /// Exact total size in bytes.
+    pub size: u64,
+    /// Verified bytes transferred so far.
+    pub transferred: u64,
+    /// Current smoothed rate in bytes per second.
+    pub rate_bps: u64,
+    /// Creation time (Unix seconds).
+    pub created_s: u64,
+    /// Expiry time (Unix seconds; `0` = no expiry).
+    pub expires_s: u64,
+    /// Source file path (sending) or destination file path (receiving).
+    pub path: String,
+    /// Whether a temporary copy is held (sending only).
+    #[serde(default)]
+    pub temp_copy: bool,
+    /// Single-use `seedwell://send/…` link (sending only, while unclaimed). Never written to logs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
+    /// Remote peer device name, if known.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub peer_name: String,
+    /// Failure reason when `state == "failed"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Result of `send.list`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct QuickSendListDto {
+    /// Active outgoing and incoming quick transfers.
+    pub transfers: Vec<QuickSendDto>,
+    /// Default download folder used when `send.receive` omits `to`.
+    pub default_download_dir: String,
+}
+
+/// Result of `send.inspect`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct QuickSendInspectDto {
+    /// Transfer id.
+    pub id: String,
+    /// Sanitized file name.
+    pub file_name: String,
+    /// Exact size in bytes.
+    pub size: u64,
+    /// Expiry time (Unix seconds; `0` = no expiry).
+    pub expires_s: u64,
+    /// Whether the link has already expired.
+    pub expired: bool,
+    /// Sender device name from the sealed reachability block, if present.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sender_name: String,
+    /// Whether the link includes sealed reachability addresses.
+    pub has_reach: bool,
+    /// Default download folder that will be used if `to` is omitted.
+    pub default_download_dir: String,
+}
+
+/// Result of `send.wait`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct QuickSendWaitDto {
+    /// Transfer id.
+    pub id: String,
+    /// `sending` or `receiving`.
+    pub direction: String,
+    /// `completed`, `cancelled`, `failed`, `expired`, or `timeout`.
+    pub outcome: String,
+    /// Sanitized file name.
+    pub file_name: String,
+    /// Local path (source for sending, final saved file for receiving).
+    pub path: String,
+    /// Exact size in bytes.
+    pub size: u64,
+    /// Failure message when `outcome == "failed"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}

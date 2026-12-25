@@ -172,20 +172,51 @@ struct ChatComposerChips: View {
     }
 }
 
-/// The attach button (a paperclip).
+/// The attach button (a paperclip): offers attaching files/images to the message, creating a single-use
+/// Quick Send link, or sharing a synced folder right into the composer.
 struct ChatAttachButton: View {
     let images: ChatComposerImages
     let core: Core
+    var onQuickSend: (() -> Void)? = nil
+    var onShareFolder: (() -> Void)? = nil
 
     var body: some View {
-        Button { images.choose(core: core) } label: {
-            Image(systemName: "paperclip").font(.system(size: Theme.Icon.regular + 1)).foregroundStyle(.secondary)
-                .frame(width: 28, height: 30).contentShape(Rectangle())
-        }
-            .buttonStyle(.plain)
-            .help(ChatImageWords.texts(core).attachHelp)
-            .accessibilityLabel(ChatImageWords.texts(core).attach)
+        if onQuickSend != nil || onShareFolder != nil {
+            let texts = ChatImageWords.texts(core)
+            Menu {
+                Button { images.choose(core: core) } label: {
+                    Label(texts.attachFileMenu, systemImage: "paperclip")
+                }
+                if let onQuickSend {
+                    Button(action: onQuickSend) {
+                        Label(texts.attachQuickSendMenu, systemImage: "paperplane")
+                    }
+                }
+                if let onShareFolder {
+                    Button(action: onShareFolder) {
+                        Label(texts.attachShareFolderMenu, systemImage: "folder.badge.person.crop")
+                    }
+                }
+            } label: {
+                Image(systemName: "paperclip").font(.system(size: Theme.Icon.regular + 1)).foregroundStyle(.secondary)
+                    .frame(width: 28, height: 30).contentShape(Rectangle())
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help(texts.attachHelp)
+            .accessibilityLabel(texts.attach)
             .accessibilityIdentifier("chat-attach")
+        } else {
+            Button { images.choose(core: core) } label: {
+                Image(systemName: "paperclip").font(.system(size: Theme.Icon.regular + 1)).foregroundStyle(.secondary)
+                    .frame(width: 28, height: 30).contentShape(Rectangle())
+            }
+                .buttonStyle(.plain)
+                .help(ChatImageWords.texts(core).attachHelp)
+                .accessibilityLabel(ChatImageWords.texts(core).attach)
+                .accessibilityIdentifier("chat-attach")
+        }
     }
 }
 

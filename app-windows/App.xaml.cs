@@ -32,7 +32,7 @@ public partial class App : Application
     /// <summary>What this host can do beyond its windows (the core's HostFeature): on-demand folders, over Cloud Files.</summary>
     internal static HostFeature[] HostFeatures { get; } = [HostFeature.OnDemandFolders];
 
-    internal static HostWindow[] HostWindows { get; } = [HostWindow.GetInfo, HostWindow.MoveTo, HostWindow.NewChannel, HostWindow.ChatDialogs, HostWindow.AddFolder, HostWindow.FolderEditor, HostWindow.FolderShare, HostWindow.ChannelShare, HostWindow.FileList, HostWindow.Chooser, HostWindow.Player, HostWindow.TrackerInfo, HostWindow.FavoriteEditing, HostWindow.RulesEditor, HostWindow.ChatGroups];
+    internal static HostWindow[] HostWindows { get; } = [HostWindow.GetInfo, HostWindow.MoveTo, HostWindow.NewChannel, HostWindow.ChatDialogs, HostWindow.AddFolder, HostWindow.FolderEditor, HostWindow.FolderShare, HostWindow.ChannelShare, HostWindow.FileList, HostWindow.Chooser, HostWindow.Player, HostWindow.TrackerInfo, HostWindow.FavoriteEditing, HostWindow.RulesEditor, HostWindow.ChatGroups, HostWindow.QuickSend];
     /// <summary>Notifications (the core's Notices), the core's questions, and the settings banner.</summary>
     internal Notifier? Notifier { get; private set; }
     /// <summary>Whether other devices can reach this PC (the core's, one per run; Folder Sync's page draws it).</summary>
@@ -393,6 +393,10 @@ public partial class App : Application
             AppLog.Write($"open: {route.GetType().Name}");
             switch (route)
             {
+                case LinkRoute.ReceiveFile receive:
+                    ShowPlace(new LibraryPlace.QuickSend());
+                    QuickSendPage.Receive(this, receive.Link);
+                    break;
                 case LinkRoute.JoinChannel j:
                     ShowMainWindow();
                     NewChannelDialog.Show(this, j.Link);
@@ -1017,6 +1021,14 @@ public partial class App : Application
             case AppCommand.PauseAll: CoreCalls.InOrder("pause all", Core.PauseAll, Refreshed); return;
             case AppCommand.ResumeAll: CoreCalls.InOrder("resume all", Core.ResumeAll, Refreshed); return;
             case AppCommand.SetLimitSpeed limit: CoreCalls.InOrder("limit speed", () => Core.SetAltSpeed(limit.On), Refreshed); return;
+            case AppCommand.SendFile:
+                ShowPlace(new LibraryPlace.QuickSend());
+                QuickSendPage.Send(this);
+                return;
+            case AppCommand.ReceiveFile:
+                ShowPlace(new LibraryPlace.QuickSend());
+                QuickSendPage.Receive(this);
+                return;
         }
         LibraryWindowIfCreated?.Pane.Refresh();
     }
@@ -1468,9 +1480,10 @@ public partial class App : Application
                     Library.SelectPlace(Arg(1) switch
                     {
                         "sharing" => new LibraryPlace.Sharing(),
+                        "quicksend" => new LibraryPlace.QuickSend(),
                         "foldersync" => new LibraryPlace.FolderSync(),
                         "settings" => new LibraryPlace.Settings(),
-                        "tracker" => new LibraryPlace.Tracker(Arg(2)),
+                        "tracker" => new LibraryPlace.Tracker(TakeSnapshot().Trackers.FirstOrDefault(t => t.Id == Arg(2) || t.Name.Contains(Arg(2), StringComparison.OrdinalIgnoreCase))?.Id ?? Arg(2)),
                         // A channel by name or id (its General), or a private conversation by device id.
                         "chat" => new LibraryPlace.Chat(FolderId(Arg(2)), null),
                         "direct" => new LibraryPlace.Direct(Arg(2)),
@@ -1607,6 +1620,20 @@ public partial class App : Application
                     await Quiet.Settle(LibraryWindow.Content);
                     result = $"rows {pane.QaSidebarRows()}";
                     break;
+                // Trackers section opened or closed as its header's click does (trackers-open true|false).
+                case "trackers-open":
+                    Library.SetTrackersOpen(Arg(1) == "true");
+                    pane.Refresh();
+                    await Quiet.Settle(LibraryWindow.Content);
+                    result = $"rows {pane.QaSidebarRows()}";
+                    break;
+                // Sharing section opened or closed as its header's click does (sharing-open true|false).
+                case "sharing-open":
+                    Library.SetSharingOpen(Arg(1) == "true");
+                    pane.Refresh();
+                    await Quiet.Settle(LibraryWindow.Content);
+                    result = $"rows {pane.QaSidebarRows()}";
+                    break;
                 // Chats section opened or closed as its row's click does (chats-open true|false), and the sidebar as drawn.
                 case "chats-open":
                     Library.SetChatsOpen(Arg(1) == "true");
@@ -1618,6 +1645,14 @@ public partial class App : Application
                 case "group-open":
                     if (Core.ChatGroups().FirstOrDefault(g => g.Name.Equals(Arg(1), StringComparison.OrdinalIgnoreCase)) is not SyncChatGroup toggled) { result = "no such group"; break; }
                     Library.SetGroupOpen(toggled.Id, Arg(2) == "true");
+                    pane.Refresh();
+                    await Quiet.Settle(LibraryWindow.Content);
+                    result = $"rows {pane.QaSidebarRows()}";
+                    break;
+                // A channel opened or closed as its chevron's click does (channel-open <name> true|false), and the sidebar as drawn.
+                case "channel-open":
+                    if (Core.ChatChannels().FirstOrDefault(c => c.Name.Equals(Arg(1), StringComparison.OrdinalIgnoreCase)) is not SyncChannel openedChannel) { result = "no such channel"; break; }
+                    Library.SetChannelOpen(openedChannel.Id, Arg(2) == "true");
                     pane.Refresh();
                     await Quiet.Settle(LibraryWindow.Content);
                     result = $"rows {pane.QaSidebarRows()}";
@@ -1964,6 +1999,23 @@ public partial class App : Application
                         case "focus": cp.QaFocus(int.TryParse(Arg(2), out var caretAt) ? caretAt : 0); break;
                         case "redraw": await cp.QaRedraw(); break;
                         case "click-send": result = await cp.QaClickSend() ? "sent; " : "not sent; "; break;
+                        case "new-subchat":
+                            var parentCh = cp.Place is LibraryPlace.Chat curChat ? Core.ChatChannels().FirstOrDefault(c => c.Id == curChat.ChannelId) : null;
+                            if (parentCh is null) { result = "no channel; "; break; }
+                            var subCh = await Core.ChatNewSubchat(parentCh.Id, string.Join(' ', w.Skip(2)), [], false);
+                            pane.Refresh();
+                            ShowPlace(new LibraryPlace.Chat(subCh.Id, null));
+                            await Quiet.Settle(LibraryWindow.Content);
+                            if (pane.ChatPageShown is ChatPage nextCp) cp = nextCp;
+                            result = $"subchat {subCh.Name} parent {subCh.ParentChannelId}; ";
+                            break;
+                        case "sync-folder-join":
+                            if (CardAt(Arg(2))?.SyncFolders.FirstOrDefault() is not ChatSyncFolderCard sfc) { result = "no sync folder card; "; break; }
+                            Open([Core.RouteLink(sfc.Link)]);
+                            await Until(() => AddFolderDialog.Open?.QaShown == true, 5000);
+                            await Quiet.Settle(LibraryWindow.Content);
+                            result = $"add folder open {AddFolderDialog.Open is not null}; ";
+                            break;
                     }
                     await cp.Read();
                     var cm = cp.Model;
@@ -1977,7 +2029,7 @@ public partial class App : Application
                         ChatMessageBody.Unsupported un => "unsupported " + un.Text,
                         _ => "",
                     };
-                    result += $"cards {cm.Messages.Length}, empty \"{cm.Empty ?? ""}\", last \"{(lastCard is null ? "" : BodyText(lastCard))}\", last images {lastCard?.Images.Length ?? 0} [{string.Join(",", lastCard?.Images.Select(i => i.State) ?? [])}], last files {lastCard?.Files.Length ?? 0} [{string.Join(",", lastCard?.Files.Select(f => $"{f.State}:{string.Join("+", f.Actions.Select(a => a.Kind))}") ?? [])}], last tags \"{string.Join("; ", lastCard?.Tags.Select(t => t.Text) ?? [])}\", tags total {cm.Messages.Sum(m => m.Tags.Length)}, reply quote \"{(lastCard?.ReplyQuote is ChatQuote quoted ? $"{quoted.Title}: {quoted.Text}" : "")}\", bubbles {cm.Bubbles}, last who {lastCard?.Who.ToString() ?? "none"}, last meta \"{(lastCard?.Meta is ChatMessageMeta lm ? $"{lm.Name} · {lm.Detail}" : "")}\", runs {cm.Messages.Count(m => m.StartsRun)}, metas {cm.Messages.Count(m => m.Meta is not null)}, toolbar [{(cm.Toolbar.Tag is null ? "" : "tag ")}{(cm.Toolbar.Members is null ? "" : "members ")}{(cm.Toolbar.Share is null ? "" : "share ")}menu], can post {cm.Composer.CanPost} \"{cm.Composer.CannotPost ?? ""}\", attach {cm.Composer.Attach}, attached {cp.Attached}, send enabled {cp.SendEnabled}, pending {cm.Composer.Pending.Length}, replying {cp.ReplyingTo ?? "none"}, members panel {(cm.Members is null ? "none" : $"{cm.Members.Rows.Length} rows")}, open {cp.MembersOpen}, {cp.QaField}";
+                    result += $"cards {cm.Messages.Length}, empty \"{cm.Empty ?? ""}\", last \"{(lastCard is null ? "" : BodyText(lastCard))}\", last images {lastCard?.Images.Length ?? 0} [{string.Join(",", lastCard?.Images.Select(i => i.State) ?? [])}], last files {lastCard?.Files.Length ?? 0} [{string.Join(",", lastCard?.Files.Select(f => $"{f.State}:{string.Join("+", f.Actions.Select(a => a.Kind))}") ?? [])}], last quicksends {lastCard?.QuickSends.Length ?? 0} [{string.Join(",", lastCard?.QuickSends.Select(q => $"{q.State}:{q.PrimaryAction}") ?? [])}], last syncfolders {lastCard?.SyncFolders.Length ?? 0} [{string.Join(",", lastCard?.SyncFolders.Select(f => $"{f.State}:{f.PrimaryAction}") ?? [])}], last tags \"{string.Join("; ", lastCard?.Tags.Select(t => t.Text) ?? [])}\", tags total {cm.Messages.Sum(m => m.Tags.Length)}, reply quote \"{(lastCard?.ReplyQuote is ChatQuote quoted ? $"{quoted.Title}: {quoted.Text}" : "")}\", bubbles {cm.Bubbles}, last who {lastCard?.Who.ToString() ?? "none"}, last meta \"{(lastCard?.Meta is ChatMessageMeta lm ? $"{lm.Name} · {lm.Detail}" : "")}\", runs {cm.Messages.Count(m => m.StartsRun)}, metas {cm.Messages.Count(m => m.Meta is not null)}, toolbar [{(cm.Toolbar.Tag is null ? "" : "tag ")}{(cm.Toolbar.Members is null ? "" : "members ")}{(cm.Toolbar.Share is null ? "" : "share ")}menu], can post {cm.Composer.CanPost} \"{cm.Composer.CannotPost ?? ""}\", attach {cm.Composer.Attach}, attached {cp.Attached}, send enabled {cp.SendEnabled}, pending {cm.Composer.Pending.Length}, replying {cp.ReplyingTo ?? "none"}, members panel {(cm.Members is null ? "none" : $"{cm.Members.Rows.Length} rows")}, open {cp.MembersOpen}, {cp.QaField}";
                     break;
                 // The Folder Sync page: describe | press <title> [<folder>] (a button, or a list row's menu item; its question
                 // counts as confirmed) | members (the member rows too) | member <device id> <title> (a member's menu item, its

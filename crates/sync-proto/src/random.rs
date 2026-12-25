@@ -29,7 +29,8 @@ impl Random for ring::rand::SystemRandom {
 }
 
 /// `N` random bytes as an array.
-pub(crate) fn array<const N: usize>(rng: &mut dyn Random) -> Result<[u8; N], RandomFailed> {
+/// `N` random bytes from `rng`.
+pub fn array<const N: usize>(rng: &mut dyn Random) -> Result<[u8; N], RandomFailed> {
     let mut out = [0u8; N];
     rng.fill(&mut out)?;
     Ok(out)

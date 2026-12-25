@@ -336,6 +336,12 @@ import UserNotifications
             // Two rows drawn in one place (a row lingering, a disclosure caught mid-way) fail a script's `rows ok` check.
             let overlap = app.mainWindowController?.nsWindow.map { QAInspect.overlappingRows(in: $0) } ?? []
             report("chat-groups: \(groups.isEmpty ? "none" : groups.joined(separator: " | ")) · plain \(m.view.sidebar.chats.channels.map(\.item.title).joined(separator: ", ")) · rows \(overlap.isEmpty ? "ok" : overlap.joined(separator: ", "))")
+        case "trackers-open":
+            guard let m = app.mainWindowController?.libraryModel else { return report("trackers-open: window closed") }
+            m.setTrackersOpen(arg == "open" || arg == "true")
+        case "sharing-open":
+            guard let m = app.mainWindowController?.libraryModel else { return report("sharing-open: window closed") }
+            m.setSharingOpen(arg == "open" || arg == "true")
         case "chats-open":
             guard let m = app.mainWindowController?.libraryModel else { return report("chats-open: window closed") }
             m.setChatsOpen(arg == "open" || arg == "true")

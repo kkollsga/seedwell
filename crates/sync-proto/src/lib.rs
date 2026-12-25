@@ -20,6 +20,7 @@
 
 pub mod attach;
 pub mod base32;
+pub mod blind;
 pub mod chat;
 pub mod codec;
 pub mod device;
@@ -32,6 +33,7 @@ pub mod msg;
 pub mod random;
 pub mod reach;
 pub mod rendezvous;
+pub mod room_crypto;
 pub mod sign;
 
 pub use crate::device::DeviceKey;

@@ -79,7 +79,8 @@ pub async fn run(ctx: Arc<Ctx>, conn: Connected, candidates: Vec<FolderId>, on_u
     let setup = async {
         let name = lock(&ctx.device_name).clone();
         let (min_protocol, protocol) = ctx.protocol;
-        let mine = Hello { protocol, client: ctx.client.clone(), device_name: name, min_protocol, features: ctx.features };
+        let my_x25519 = seedwell_sync_proto::direct::public_of(&seedwell_sync_proto::direct::secret_of(&ctx.key));
+        let mine = Hello { protocol, client: ctx.client.clone(), device_name: name, min_protocol, features: ctx.features, x25519: Some(my_x25519) };
         writer.send(&Message::Hello(mine.clone())).await?;
         let hello = match reader.next().await? {
             Some(Message::Hello(h)) => h,
@@ -95,6 +96,16 @@ pub async fn run(ctx: Arc<Ctx>, conn: Connected, candidates: Vec<FolderId>, on_u
                 return Err(bad(format!("{VERSION_REFUSED}{reason}")));
             }
         };
+        // Only cache the TLS-authenticated peer's X25519 key after protocol agreement, with a hard size bound.
+        if let Some(xpk) = hello.x25519 {
+            let mut cache = lock(&ctx.peer_x25519);
+            if cache.len() >= 1024 && !cache.contains_key(&est.peer_pk)
+                && let Some(evict) = cache.keys().next().copied()
+            {
+                cache.remove(&evict);
+            }
+            cache.insert(est.peer_pk, xpk);
+        }
         let chat = agreed.features & seedwell_sync_proto::msg::FEATURE_CHAT != 0;
         // The user's own devices (0.1.13): a DevicesJoin follows the DirectJoin both ways.
         let devices = agreed.features & seedwell_sync_proto::msg::FEATURE_DEVICES != 0;
@@ -231,6 +242,14 @@ pub async fn run(ctx: Arc<Ctx>, conn: Connected, candidates: Vec<FolderId>, on_u
     note_unadmitted(&ctx, &hello, &sent, &checked, agreed.features & seedwell_sync_proto::msg::FEATURE_CHAT != 0, &asked);
     for id in &checked.changed {
         if let Some(f) = ctx.registry.space(id) {
+            // Wrap room keys synchronously before `start_chat_link` sends the first `Members` frame so newly
+            // admitted members receive their Grant and RoomKey atomically with zero extra round-trips.
+            let (_, unlocked) = crate::roles::sync_room_keys(&ctx, &f);
+            if !unlocked.is_empty()
+                && let Some(ch) = ctx.registry.channel(&f.id)
+            {
+                crate::chat::announce_unlocked(&ctx, &ch, &unlocked).await;
+            }
             let ctx = ctx.clone();
             tokio::spawn(async move { crate::roles::changed(&ctx, &f).await });
         }
@@ -849,7 +868,7 @@ async fn read_loop(
                 let (ctx2, peer2) = (ctx.clone(), peer.clone());
                 tokio::spawn(async move { crate::chat::on_have(&ctx2, &peer2, c, h).await });
             }
-            Message::DirectKeys(k) if peer.chat() => crate::direct::on_keys(peer, k.records),
+            Message::DirectKeys(k) if peer.chat() => crate::direct::on_keys(ctx, peer, k.records).await,
             Message::DirectJoin(j) => crate::direct::on_join(ctx, peer, j),
             Message::DirectHave(h) if peer.chat() => {
                 let (ctx2, peer2) = (ctx.clone(), peer.clone());
@@ -1078,6 +1097,18 @@ async fn read_loop(
             }
             Message::ReachAsk(q) if peer.has(seedwell_sync_proto::msg::FEATURE_REACH) => crate::inbound::on_ask(ctx, peer, q),
             Message::ReachAnswer(a) if peer.has(seedwell_sync_proto::msg::FEATURE_REACH) => crate::inbound::on_answer(ctx, peer, a),
+            Message::BlindHave(h) if peer.has(seedwell_sync_proto::msg::FEATURE_BLIND_STORE) => {
+                let (ctx2, peer2) = (ctx.clone(), peer.clone());
+                tokio::spawn(async move { crate::blind::on_have(&ctx2, &peer2, h).await });
+            }
+            Message::BlindWant(w) if peer.has(seedwell_sync_proto::msg::FEATURE_BLIND_STORE) => {
+                let (ctx2, peer2) = (ctx.clone(), peer.clone());
+                tokio::spawn(async move { crate::blind::on_want(&ctx2, &peer2, w).await });
+            }
+            Message::BlindObjects(o) if peer.has(seedwell_sync_proto::msg::FEATURE_BLIND_STORE) => {
+                let (ctx2, peer2) = (ctx.clone(), peer.clone());
+                tokio::spawn(async move { crate::blind::on_objects(&ctx2, &peer2, o).await });
+            }
             Message::Join(j) => {
                 // A folder added while connected (a refused invitation is not worth ending the session over).
                 let at_gen = ctx.folder_gen.load(Ordering::SeqCst);
@@ -1168,7 +1199,10 @@ async fn read_loop(
             | Message::BlobWant(_)
             | Message::BlobData(_)
             | Message::ReachAsk(_)
-            | Message::ReachAnswer(_) => {}
+            | Message::ReachAnswer(_)
+            | Message::BlindHave(_)
+            | Message::BlindWant(_)
+            | Message::BlindObjects(_) => {}
             Message::Rendezvous(_) | Message::Introduce(_) | Message::RelayOpen(_) | Message::RelayData(_) | Message::RelayClose(_) => {
                 let _ = ctx.hub.send(HubMsg::Relay(peer.device, Box::new(msg)));
             }

@@ -93,22 +93,26 @@ async fn an_image_waits_for_its_author_and_a_device_without_images_passes_it_on(
     let hash = sent.attachments[0].hash.clone();
     until(30, "Cy has the message", || c.chat_read(&id, None, None, None).is_ok_and(|m| m.len() == 1)).await;
     a.shutdown().await;
-    // Bo joins while Anna is away, admitted by Cy: through Cy (which has no images) come the message, its preview,
-    // and a placeholder.
+    // Bo joins while Anna is away, admitted by Cy: under owner-only room keys, Bo receives the encrypted message
+    // through Cy (which has no images) but waits for Anna (the owner) to wrap the room encryption key before any
+    // message or preview unlocks.
     let b = start_at(dirs[1].path(), "Bo", |_| {}).await;
     join(&b, &c, &id, Role::ReadWrite, at(&c)).await;
-    until(30, "Bo has the message", || b.chat_read(&id, None, None, None).is_ok_and(|m| m.len() == 1)).await;
-    let m = b.chat_read(&id, None, None, None).unwrap().remove(0);
-    assert_eq!((m.body.as_str(), m.attachments[0].state.as_str()), ("", "fetching"), "waits for a member that has it");
-    assert!(!b.chat_attachment_preview(id, &hash).unwrap().is_empty(), "its preview is shown meanwhile");
-    assert!(b.chat_attachment(id, &hash).unwrap().1.is_none());
+    until(20, "Bo waits for the owner's encryption key", || {
+        b.chat_channels().iter().any(|ch| ch.id == id.to_string() && ch.waiting_for_key)
+    })
+    .await;
+    assert!(b.chat_read(&id, None, None, None).unwrap().is_empty(), "locked messages stay hidden until owner key arrives");
+    assert!(b.chat_attachment(id, &hash).is_err(), "locked message attachments are not exposed before owner key arrives");
     // The text a Seedwell without images shows.
     let raw = c.chat_read(&id, None, None, None).unwrap().remove(0);
     assert_eq!(raw.attachments.len(), 1, "Cy kept the images record as it came");
 
-    // Anna is back: Bo fetches it from her.
+    // Anna is back: she wraps the room key for Bo, Bo unlocks the message + preview and fetches the image from Anna.
     let a = start_at(dirs[0].path(), "Anna", |_| {}).await;
     b.add_address(&id, at(&a)).unwrap();
+    until(30, "Bo unlocks the message", || b.chat_read(&id, None, None, None).is_ok_and(|m| m.len() == 1)).await;
+    assert!(!b.chat_attachment_preview(id, &hash).unwrap().is_empty(), "its preview is available once unlocked");
     until(60, "Bo has the image", || state(&b, &id) == "available").await;
     assert_eq!(b.chat_attachment(id, &hash).unwrap().1.map(|v| v.len() as u64), Some(sent.attachments[0].size));
     for h in [a, b, c] {

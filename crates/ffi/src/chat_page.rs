@@ -61,12 +61,18 @@ pub enum ChatPageCommand {
     WakeCommand,
     /// The item's dialog, then `Core::chat_new_topic(channel, value)` and the new topic's page.
     NewTopic,
+    /// Open the host's New Private Chat member-picker sheet for this channel (`Core::chat_new_subchat`).
+    NewPrivateChat,
+    /// Open the host's Add Members picker for this private encrypted sub-chat (`Core::chat_subchat_add_member`).
+    AddSubchatMember,
     /// The item's dialog, then `Core::chat_rename(channel, value)`.
     Rename,
     /// The item's dialog, then `Core::chat_leave(channel)`.
     Leave,
     /// `Core::chat_set_direct_agents(access)` (one setting for every private conversation on this computer).
     SetDirectAgents { access: SyncAgentAccess },
+    /// `Core::chat_set_direct_offline(on)` (opt-in encrypted offline DM delivery via shared channels).
+    SetDirectOffline { on: bool },
     /// The item's dialog, then `Core::chat_delete_direct(device)` and the Folder Sync page.
     DeleteConversation,
     /// `Core::sync_set_role(channel, device_id, role)`.
@@ -326,6 +332,13 @@ pub struct ChatMessageCard {
     /// switch (which one is shown is the host's); else its one image is shown alone.
     pub gallery: bool,
     pub files: Vec<crate::chat_files::ChatFileCard>,
+    /// Single-use Quick Send file links in the message: drawn as a clean download link that turns into a local file
+    /// link once downloaded.
+    pub quick_sends: Vec<crate::quick_send::ChatQuickSendCard>,
+    /// Synced folder invitation links (`seedwell://sync/…`) in the message: drawn as inline folder cards with an
+    /// explicit Join Folder… flow (never auto-joined).
+    #[uniffi(default = [])]
+    pub sync_folders: Vec<crate::chat_sync_cards::ChatSyncFolderCard>,
     /// Its tags by owner, on one line under it.
     pub tags: Vec<ChatTagLine>,
     /// Your tags (a tag symbol in the pill over the message while the pointer is on it); `None` where you cannot post.
@@ -434,6 +447,16 @@ pub struct ChatPageRead {
     /// The sidebar's groups of channels, in order (a channel's Move to Group).
     #[uniffi(default = [])]
     pub groups: Vec<SyncChatGroup>,
+    /// Active and completed Quick Send snapshots matching links in `messages`, so each link renders live progress or
+    /// as a local link to the downloaded file.
+    #[uniffi(default = [])]
+    pub quick_sends: Vec<crate::quick_send::ChatQuickSendSnapshot>,
+    /// Synced folders currently on this computer, used to render inline `seedwell://sync/…` folder cards.
+    #[uniffi(default = [])]
+    pub sync_folders: Vec<crate::sync::SyncFolder>,
+    /// Whether opt-in encrypted offline DM delivery via shared channels is enabled on this computer.
+    #[uniffi(default = false)]
+    pub direct_offline: bool,
 }
 
 /// What the page is built from.
@@ -514,7 +537,9 @@ pub(crate) fn preview(m: &SyncMessage, limit: usize) -> String {
             .chain(m.files.iter().map(|f| format!("{} · {}", f.name, f.size_text)))
             .collect::<Vec<_>>()
             .join(", "),
-        SyncMessageKind::Text => chat_mail(&m.body).map(|mail| mail_line(&mail)).unwrap_or_else(|| plain(&m.body)),
+        SyncMessageKind::Text => crate::quick_send::quick_send_preview_line(&m.body)
+            .or_else(|| crate::chat_sync_cards::chat_sync_folder_preview_line(&m.body))
+            .unwrap_or_else(|| chat_mail(&m.body).map(|mail| mail_line(&mail)).unwrap_or_else(|| plain(&m.body))),
         SyncMessageKind::Json => "JSON message".into(),
         SyncMessageKind::Other => "A message this version cannot show".into(),
     };
@@ -706,31 +731,48 @@ fn channel_menu(c: &SyncChannel, follow: Option<&FollowLine>, groups: &[SyncChat
         item(if c.muted { "Unmute" } else { "Mute" }, ChatPageCommand::SetMuted { muted: !c.muted }),
         ChatPageMenuEntry::Submenu { title: agents.title.clone(), entries: choices },
     ];
-    if let Some(f) = follow.filter(|f| f.shown) {
+    let is_sub = c.parent_channel_id.is_some();
+    if !is_sub && let Some(f) = follow.filter(|f| f.shown) {
         v.push(it(f.menu_title.clone(), ChatPageCommand::SetFollow { on: !f.on }).checked(f.on).toggle().enabled(f.enabled).help(f.line.clone()).entry());
     }
     v.extend(asking("Wake Command…", ChatPageCommand::WakeCommand, chat_wake_command_dialog(c.clone()), c.agents, host));
     v.push(ChatPageMenuEntry::Separator);
-    v.extend(asking("New Topic…", ChatPageCommand::NewTopic, chat_new_topic_dialog(c.clone()), c.role != SyncRole::ReadOnly, host));
+    v.extend(asking("New Topic…", ChatPageCommand::NewTopic, chat_new_topic_dialog(c.clone()), c.role != SyncRole::ReadOnly && !c.waiting_for_key, host));
+    if !is_sub && has(host, Some(HostWindow::ChatDialogs)) {
+        v.push(item("New Private Chat…", ChatPageCommand::NewPrivateChat));
+    }
+    if is_sub && c.role == SyncRole::Owner && has(host, Some(HostWindow::ChatDialogs)) {
+        v.push(item("Add Members…", ChatPageCommand::AddSubchatMember));
+    }
     v.extend(asking("Rename…", ChatPageCommand::Rename, chat_rename_dialog(c.clone()), true, host));
-    if has(host, Some(HostWindow::ChatGroups))
+    if !is_sub
+        && has(host, Some(HostWindow::ChatGroups))
         && let ChatPageMenuEntry::Submenu { entries, .. } = group_submenu(c, groups, host)
         && !entries.is_empty()
     {
         v.push(ChatPageMenuEntry::Submenu { title: "Move to Group".into(), entries });
     }
     v.push(ChatPageMenuEntry::Separator);
-    v.extend(asking("Leave Channel…", ChatPageCommand::Leave, chat_leave_dialog(c.clone()), true, host));
+    v.extend(asking(if is_sub { "Leave Private Chat…" } else { "Leave Channel…" }, ChatPageCommand::Leave, chat_leave_dialog(c.clone()), true, host));
     ChatPageMenu { title: String::new(), help: "More".into(), entries: tidy(v) }
 }
 
-/// A private conversation's ⋯ menu: what agents on this computer may do with private messages; Delete Conversation….
-fn direct_menu(name: &str, access: SyncAgentAccess, host: &[HostWindow]) -> ChatPageMenu {
+/// A private conversation's ⋯ menu: what agents on this computer may do with private messages, opt-in offline
+/// encrypted delivery, and Delete Conversation….
+fn direct_menu(name: &str, access: SyncAgentAccess, offline: bool, host: &[HostWindow]) -> ChatPageMenu {
     let levels = [SyncAgentAccess::Off, SyncAgentAccess::Read, SyncAgentAccess::ReadPost]
         .into_iter()
         .map(|a| it(chat_agents_label(a), ChatPageCommand::SetDirectAgents { access: a }).checked(a == access).entry())
         .collect();
-    let mut v = vec![ChatPageMenuEntry::Submenu { title: concat!("Agents on This ", computer!()).into(), entries: levels }, ChatPageMenuEntry::Separator];
+    let mut v = vec![
+        ChatPageMenuEntry::Submenu { title: concat!("Agents on This ", computer!()).into(), entries: levels },
+        it("Allow Offline Delivery", ChatPageCommand::SetDirectOffline { on: !offline })
+            .checked(offline)
+            .toggle()
+            .help("Deliver messages when the other device comes online".into())
+            .entry(),
+        ChatPageMenuEntry::Separator,
+    ];
     v.extend(asking("Delete Conversation…", ChatPageCommand::DeleteConversation, chat_delete_conversation_dialog(name.to_owned()), true, host));
     ChatPageMenu { title: String::new(), help: "More".into(), entries: tidy(v) }
 }
@@ -793,13 +835,16 @@ fn with_images(mut blocks: Vec<ChatBlock>, images: usize) -> Vec<ChatBlock> {
     blocks
 }
 
-fn body(m: &SyncMessage) -> ChatMessageBody {
+fn body(m: &SyncMessage, cleaned_text: Option<&str>) -> ChatMessageBody {
     let blocks = |text: &str| with_images(blocks(text), m.images.len());
     match m.kind {
-        SyncMessageKind::Text => match chat_mail(&m.body) {
-            Some(mail) => ChatMessageBody::Mail { banner: banner(&mail), blocks: blocks(&mail.body) },
-            None => ChatMessageBody::Markdown { blocks: blocks(&m.body) },
-        },
+        SyncMessageKind::Text => {
+            let text = cleaned_text.unwrap_or(&m.body);
+            match chat_mail(text) {
+                Some(mail) => ChatMessageBody::Mail { banner: banner(&mail), blocks: blocks(&mail.body) },
+                None => ChatMessageBody::Markdown { blocks: blocks(text) },
+            }
+        }
         SyncMessageKind::Json => ChatMessageBody::Json { text: m.body.clone() },
         SyncMessageKind::Other => ChatMessageBody::Unsupported { text: preview(m, 120) },
     }
@@ -864,7 +909,17 @@ fn tag_menu(id: &str, owners: &[ChatTagOwner]) -> ChatPageMenu {
 }
 
 /// The messages as cards: tag notes are lines on the message they are about, not cards.
-pub(crate) fn cards(messages: Vec<SyncMessage>, own: &[String], joined: &[SyncJoined], can_post: bool, clock: &dyn LocalClock, now: u64) -> Vec<ChatMessageCard> {
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn cards(
+    messages: Vec<SyncMessage>,
+    own: &[String],
+    joined: &[SyncJoined],
+    quick_sends: &[crate::quick_send::ChatQuickSendSnapshot],
+    sync_folders: &[crate::sync::SyncFolder],
+    can_post: bool,
+    clock: &dyn LocalClock,
+    now: u64,
+) -> Vec<ChatMessageCard> {
     let colours = palette_map(joined);
     let c = chat_cards(messages);
     let tags: HashMap<String, Vec<ChatTagOwner>> = c.tags.into_iter().map(|t| (t.message, t.owners)).collect();
@@ -874,6 +929,16 @@ pub(crate) fn cards(messages: Vec<SyncMessage>, own: &[String], joined: &[SyncJo
         .map(|(n, m)| {
             let owners = tags.get(&m.id.chars().take(8).collect::<String>().to_lowercase()).map(Vec::as_slice).unwrap_or_default();
             let who = author_kind(m, own);
+            let (cleaned_body, qs_cards, sf_cards) = if m.kind == SyncMessageKind::Text {
+                let (after_qs, qs_links) = crate::quick_send::extract_send_links(&m.body);
+                let (after_sf, sf_links) = crate::chat_sync_cards::extract_sync_links(&after_qs);
+                let qs = if qs_links.is_empty() { Vec::new() } else { crate::quick_send::chat_quick_send_cards(&qs_links, quick_sends, now) };
+                let sf = if sf_links.is_empty() { Vec::new() } else { crate::chat_sync_cards::chat_sync_folder_cards(&sf_links, sync_folders, now) };
+                let cleaned = (!qs_links.is_empty() || !sf_links.is_empty()).then_some(after_sf);
+                (cleaned, qs, sf)
+            } else {
+                (None, Vec::new(), Vec::new())
+            };
             ChatMessageCard {
                 id: m.id.clone(),
                 place: m.place.clone(),
@@ -886,10 +951,12 @@ pub(crate) fn cards(messages: Vec<SyncMessage>, own: &[String], joined: &[SyncJo
                     let rw = author_kind(r, own);
                     ChatQuote { title: short_author(r, rw), text: preview(r, 120), message_id: r.id.clone(), who: rw, palette: palette(r, rw, &colours) }
                 }),
-                body: body(m),
+                body: body(m, cleaned_body.as_deref()),
                 images: m.images.clone(),
                 gallery: m.images.len() > 1,
                 files: m.files.clone(),
+                quick_sends: qs_cards,
+                sync_folders: sf_cards,
                 tags: owners
                     .iter()
                     .map(|o| ChatTagLine {
@@ -942,7 +1009,12 @@ fn members_panel(c: &SyncChannel, members: &[SyncMember], now: u64) -> ChatMembe
                     accessibility_label: Some("Message Privately".into()),
                     ..button("Message Privately", format!("Message {name} privately"), ChatPageCommand::MessagePrivately { device_id: m.device_id.clone(), name })
                 }),
-                removal: m.removal.clone(),
+                removal: m.removal.clone().or_else(|| {
+                    c.parent_removed_members
+                        .iter()
+                        .any(|id| id == &m.device_id)
+                        .then(|| "Removed from parent channel".into())
+                }),
             }
         })
         .collect();
@@ -987,42 +1059,78 @@ pub fn chat_page_model(input: ChatPageInput, clock: std::sync::Arc<dyn LocalCloc
     let mut m = match &input.place {
         LibraryPlace::Chat { channel_id, topic_id } => {
             let c = input.channel.as_ref().filter(|c| &c.id == channel_id)?;
-            let can_post = c.role != SyncRole::ReadOnly;
+            let is_sub = c.parent_channel_id.is_some();
+            let can_post = c.role != SyncRole::ReadOnly && !c.waiting_for_key;
+            let cannot_post = if c.waiting_for_key {
+                "Waiting for access from the channel owner…"
+            } else {
+                "Read only"
+            };
             let name = input.topic.as_ref().map_or(c.name.as_str(), |t| t.title.as_str());
-            let messages = cards(input.read.messages.clone(), &input.read.own_devices, &input.read.joined, can_post, clock.as_ref(), now);
+            let messages = cards(
+                input.read.messages.clone(),
+                &input.read.own_devices,
+                &input.read.joined,
+                &input.read.quick_sends,
+                &input.read.sync_folders,
+                can_post,
+                clock.as_ref(),
+                now,
+            );
             ChatPageModel {
                 place: c.id.clone(),
                 topic: topic_id.clone(),
                 toolbar: ChatPageToolbar {
                     tag: agent_tag(c),
                     members: Some(button("Members", "Members", ChatPageCommand::ShowMembers)),
-                    share: (sync_can_share(c.role) && has(&host, Some(HostWindow::ChannelShare)))
+                    share: (!is_sub && sync_can_share(c.role) && has(&host, Some(HostWindow::ChannelShare)))
                         .then(|| button("Share…", concat!("Share: invite another ", computer!(), " to this channel"), ChatPageCommand::Share)),
                     menu: channel_menu(c, input.read.follow.as_ref(), &input.read.groups, &host),
                 },
-                empty: messages.is_empty().then(|| "No messages yet".into()),
+                empty: messages.is_empty().then(|| {
+                    if c.waiting_for_key {
+                        "Waiting for access from the channel owner…".into()
+                    } else {
+                        "No messages yet".into()
+                    }
+                }),
                 messages,
                 bubbles: false,
                 members: Some(members_panel(c, &input.members, now)),
-                composer: composer(can_post, "Read only", name, input.read.pending.clone()),
+                composer: composer(can_post, cannot_post, name, input.read.pending.clone()),
                 signature: String::new(),
             }
         }
         LibraryPlace::Direct { device_id } => {
-            // Only while the two are connected directly (a conversation just started from a channel's members is not
-            // listed yet: the core says why if it cannot be written to).
-            let can_post = input.direct.as_ref().filter(|d| &d.device_id == device_id).is_none_or(|d| d.online);
-            let messages = cards(input.read.messages.clone(), &input.read.own_devices, &input.read.joined, can_post, clock.as_ref(), now);
+            // Direct sessions allow sending immediately; opt-in offline encrypted delivery also allows sending when
+            // the two devices share a channel with published keys.
+            let direct = input.direct.as_ref().filter(|d| &d.device_id == device_id);
+            let can_post = direct.is_none_or(|d| d.online || d.can_send_offline);
+            let offline_relay = direct.is_some_and(|d| !d.online && d.can_send_offline);
+            let messages = cards(
+                input.read.messages.clone(),
+                &input.read.own_devices,
+                &input.read.joined,
+                &input.read.quick_sends,
+                &input.read.sync_folders,
+                can_post,
+                clock.as_ref(),
+                now,
+            );
+            let mut comp = composer(can_post, &format!("You can write when {} is connected directly", input.title), &input.title, input.read.pending.clone());
+            if offline_relay {
+                comp.placeholder = format!("Message {} (delivers when online)", input.title);
+                comp.attach = false;
+            }
             ChatPageModel {
                 place: format!("dm:{device_id}"),
                 topic: None,
-                toolbar: ChatPageToolbar { tag: None, members: None, share: None, menu: direct_menu(&input.title, input.read.direct_agents, &host) },
+                toolbar: ChatPageToolbar { tag: None, members: None, share: None, menu: direct_menu(&input.title, input.read.direct_agents, input.read.direct_offline, &host) },
                 empty: messages.is_empty().then(|| "No messages yet".into()),
                 messages,
                 bubbles: true,
                 members: None,
-                // Why, at length, is in the error a send gets (`DIRECT_OFFLINE`); here one short line.
-                composer: composer(can_post, &format!("You can write when {} is connected directly", input.title), &input.title, input.read.pending.clone()),
+                composer: comp,
                 signature: String::new(),
             }
         }
@@ -1050,6 +1158,9 @@ impl Core {
             own_devices: sync.own_devices(),
             joined: Vec::new(),
             groups: sync.chat_groups(),
+            quick_sends: Vec::new(),
+            sync_folders: sync.snapshot().folders,
+            direct_offline: sync.chat_direct_offline(),
         };
         match place {
             LibraryPlace::Chat { channel_id, topic_id } => {
@@ -1075,6 +1186,15 @@ impl Core {
                 read.pending = self.chat_pending_sends(format!("dm:{device_id}"));
             }
             _ => {}
+        }
+        if let Some((h, _)) = sync.service() {
+            let active = h.quick_send_list();
+            let receipts = h.quick_send_receipts();
+            read.quick_sends = crate::quick_send::snapshots_for_messages(
+                &active,
+                &receipts,
+                read.messages.iter().filter(|m| m.kind == SyncMessageKind::Text).map(|m| m.body.as_str()),
+            );
         }
         read
     }

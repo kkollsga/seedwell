@@ -80,10 +80,17 @@ pub fn scrub_keys(text: &str) -> String {
     while i < b.len() {
         let rest = &lower[i..];
         let boundary = i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'-');
-        let link = ["seedwell://sync/", "seedwell://chat/"].into_iter().find(|p| boundary && rest.starts_with(p));
+        let link = ["seedwell://sync/", "seedwell://chat/", "seedwell://send/"].into_iter().find(|p| boundary && rest.starts_with(p));
         let (mask, end) = if let Some(prefix) = link {
             let end = text[i..].find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']' | '`')).map_or(text.len(), |e| i + e);
-            (if prefix.ends_with("sync/") { "seedwell://sync/***" } else { "seedwell://chat/***" }, end)
+            let m = if prefix.ends_with("sync/") {
+                "seedwell://sync/***"
+            } else if prefix.ends_with("chat/") {
+                "seedwell://chat/***"
+            } else {
+                "seedwell://send/***"
+            };
+            (m, end)
         } else if boundary && (rest.starts_with("sww-") || rest.starts_with("swr-") || rest.starts_with("swe-")) && b.get(i + 4).is_some_and(|c| c.is_ascii_alphanumeric()) {
             let mut end = i + 4;
             while end < b.len() && key_char(b[end]) {

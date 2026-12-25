@@ -2046,6 +2046,70 @@ methods! {
     ChatDmSend(ChatDmSendParams) = "chat.dm_send", Control, true;
     /// Private messages: delete a conversation on this Mac.
     ChatDmDelete(ChatDmDeleteParams) = "chat.dm_delete", Full, true;
+    /// Quick single-use file transfer: create an outgoing one-time tunnel for a local file. Always logged; link never is.
+    SendCreate(SendCreateParams) = "send.create", Full, true;
+    /// Quick single-use file transfer: accept a `seedwell://send/…` link and start downloading.
+    SendReceive(SendReceiveParams) = "send.receive", Control, true;
+    /// Quick single-use file transfer: list active outgoing and incoming one-time tunnels.
+    SendList(Empty) = "send.list", ReadOnly, false;
+    /// Quick single-use file transfer: cancel and remove an active tunnel (cleans up temp copy / partial file).
+    SendCancel(SendCancelParams) = "send.cancel", Control, true;
+    /// Quick single-use file transfer: parse and preview a `seedwell://send/…` link without downloading.
+    SendInspect(SendInspectParams) = "send.inspect", ReadOnly, false;
+    /// Quick single-use file transfer: wait until an active transfer finishes, fails, is cancelled or expires.
+    SendWait(SendWaitParams) = "send.wait", ReadOnly, false;
+}
+
+/// `send.create`: create a single-use file transfer tunnel for `path`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SendCreateParams {
+    /// Absolute path to the local file to send.
+    pub path: String,
+    /// When true, stage a temporary copy inside Seedwell's state folder (deleted automatically on completion/cancel).
+    #[serde(default)]
+    pub copy: bool,
+    /// Link lifetime in seconds (`0` = no expiry; omitted = 24 hours).
+    #[serde(default)]
+    pub expires_secs: Option<u64>,
+}
+
+/// `send.receive`: accept a `seedwell://send/…` single-use file transfer link.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SendReceiveParams {
+    /// The `seedwell://send/…` link.
+    pub link: String,
+    /// Download destination folder (omitted = Seedwell's default download folder).
+    #[serde(default)]
+    pub to: Option<String>,
+}
+
+/// `send.cancel`: cancel and remove an active quick transfer.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SendCancelParams {
+    /// Transfer id or unique hex prefix.
+    pub id: String,
+}
+
+/// `send.inspect`: preview a `seedwell://send/…` link without downloading.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SendInspectParams {
+    /// The `seedwell://send/…` link.
+    pub link: String,
+}
+
+/// `send.wait`: wait for an active quick transfer to reach a terminal state.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SendWaitParams {
+    /// Transfer id or unique hex prefix.
+    pub id: String,
+    /// Maximum seconds to wait (omitted = wait until completion or error).
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
 }
 
 fn short_serde_error(e: &serde_json::Error) -> String {

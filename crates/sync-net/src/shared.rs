@@ -337,6 +337,11 @@ impl Space {
         }
     }
 
+    /// Clears recorded membership problems after a save succeeds.
+    pub fn clear_problem(&self) {
+        lock(&self.notes).problems.clear();
+    }
+
     /// Notes a refused attempt to join with a link (the oldest goes past [`MAX_ATTEMPTS`]).
     pub fn note_attempt(&self, a: JoinAttempt) {
         let mut n = lock(&self.notes);
@@ -2031,6 +2036,13 @@ pub enum HubMsg {
     Relay(DeviceId, Box<Message>),
     /// The private conversations changed (one started, its device's name or address changed): `sync.toml` gets them.
     Conversations,
+    /// A verified per-recipient private sub-chat invitation arrived via a parent channel's blind storage.
+    SubChatInvited {
+        /// The parent channel through which the invitation arrived.
+        scope: FolderId,
+        /// The decrypted invitation envelope (sub-chat key and owner-signed membership).
+        envelope: seedwell_sync_proto::blind::SubChatInviteEnvelope,
+    },
 }
 
 /// Everything a session needs from the service.
@@ -2063,8 +2075,21 @@ pub struct Ctx {
     pub features: u64,
     /// New channel messages (this device's and others'), for watchers.
     pub chat_events: tokio::sync::broadcast::Sender<crate::chat::ChatEvent>,
+    /// Internal channel messages on hidden quick-send channels (never sent to `chat_events`).
+    pub(crate) quick_send_msgs: tokio::sync::broadcast::Sender<crate::chat::MessageInfo>,
+    /// Terminal lifecycle events for quick-send transfers (completed, cancelled, failed, expired).
+    pub(crate) quick_send_events: tokio::sync::broadcast::Sender<crate::quick_send::QuickSendEvent>,
+    /// Recent terminal quick-send events so `send.wait` never misses a fast completion.
+    pub(crate) quick_send_recent: Mutex<std::collections::VecDeque<crate::quick_send::QuickSendEvent>>,
+    /// Persisted local receipts of completed/ended quick-send transfers (no links or secrets) so chat messages can turn
+    /// completed single-use download links into local file links across restarts.
+    pub(crate) quick_send_receipts: Mutex<std::collections::HashMap<FolderId, crate::quick_send::QuickSendReceipt>>,
     /// Private messages.
     pub direct: crate::direct::Direct,
+    /// Bounded opaque blind storage for parent-channel sub-chat/attachment/offline-DM relay.
+    pub blind: crate::blind::BlindStore,
+    /// Authenticated peer X25519 public keys learned from TLS-authenticated `Hello`s (`peer_ed25519 -> x25519`).
+    pub peer_x25519: Mutex<HashMap<[u8; 32], [u8; 32]>>,
     /// How long a device asked whether it holds files may take to answer (SPEC §7G.11).
     pub hold_wait: Mutex<std::time::Duration>,
     /// **Tests:** a pause after each scan step, the core let go (a big first scan, slowed down to watch it).

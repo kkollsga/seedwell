@@ -27,6 +27,7 @@
 mod absence;
 mod at_rest;
 pub mod attachments;
+pub mod blind;
 pub mod blobs;
 pub mod files;
 pub mod room;
@@ -47,6 +48,7 @@ pub mod netchange;
 pub mod peer;
 pub mod placed;
 pub mod punch;
+pub mod quick_send;
 pub mod relay;
 pub mod relay_server;
 pub mod removals;
@@ -63,6 +65,10 @@ pub mod tls;
 #[cfg(test)]
 mod dial_tests;
 
+pub use quick_send::{
+    QuickSendDirection, QuickSendEvent, QuickSendEventKind, QuickSendInfo, QuickSendInspect, QuickSendOutcome,
+    QuickSendReceipt, QuickSendState,
+};
 pub use relay_server::{RelayOptions, run_relay};
 pub use inbound::{Inbound, Network};
 pub use rendezvous::RendezvousStatus;

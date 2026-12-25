@@ -15,9 +15,15 @@ struct LatencyProbeTests {
         let reads = Reads()
         probe.start(reads: [("slow", { reads.slow() })], beatEvery: 0.010, readEvery: 0.020)
         try await Task.sleep(for: .milliseconds(60))
+        // Hold the queue briefly before the capture so at least one beat is already queued ahead of the capture even
+        // when `taskpolicy -c utility` delays the beat thread's 10 ms sleep.
+        q.async { Thread.sleep(forTimeInterval: 0.120) }
         q.async { captures.capture { Thread.sleep(forTimeInterval: 0.300) } }
         q.async { Thread.sleep(forTimeInterval: 0.150) }
-        try await Task.sleep(for: .milliseconds(800))
+        // Wait for the three work blocks to finish, then drain a second barrier so every beat posted while they ran
+        // has executed `served()` before `probe.stop()` drops late beats.
+        await withCheckedContinuation { cont in q.async { cont.resume() } }
+        await withCheckedContinuation { cont in q.async { cont.resume() } }
         probe.stop()
         let r = probe.report()
         // The beat that waited longest was posted before the capture began, so it waited through all of it. Its own

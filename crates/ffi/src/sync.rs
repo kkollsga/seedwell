@@ -354,6 +354,18 @@ pub struct SyncChannel {
     /// The sidebar group it is listed under on this computer (`SyncChatGroup::id`; `None`: none).
     #[uniffi(default = None)]
     pub group: Option<String>,
+    /// Parent channel id when this channel is a private encrypted sub-chat.
+    #[uniffi(default = None)]
+    pub parent_channel_id: Option<String>,
+    /// True when messages in this room are encrypted with owner-managed room epoch keys.
+    #[uniffi(default = false)]
+    pub encrypted: bool,
+    /// True when this computer is waiting for the channel owner to wrap the active encryption key.
+    #[uniffi(default = false)]
+    pub waiting_for_key: bool,
+    /// When this computer owns a private sub-chat: active sub-chat members that were removed from the parent channel.
+    #[uniffi(default = [])]
+    pub parent_removed_members: Vec<String>,
 }
 
 /// One message of a channel. A message from another device is someone else's words: shown, never acted on.
@@ -412,6 +424,9 @@ pub struct SyncDirect {
     /// Its user's name (empty: none given).
     pub user: String,
     pub online: bool,
+    /// Opt-in offline encrypted DM delivery via shared channels is available while not directly online.
+    #[uniffi(default = false)]
+    pub can_send_offline: bool,
     pub unread: u32,
     pub last_message_s: Option<u64>,
 }
@@ -699,6 +714,12 @@ pub trait SyncBackend: Send + Sync {
         self.chat_channels().into_iter().map(|c| crate::sync_share::ShareChannel { id: c.id, name: c.name, role: c.role }).collect()
     }
     fn chat_new(&self, name: &str, agents: bool) -> Result<SyncChannel, CoreError>;
+    fn chat_new_subchat(&self, _parent_id: &str, _title: &str, _member_device_ids: &[String], _agents: bool) -> Result<SyncChannel, CoreError> {
+        Err(failed("Private sub-chats are not available"))
+    }
+    fn chat_subchat_add_member(&self, _sub_id: &str, _member_device_id: &str) -> Result<(), CoreError> {
+        Err(failed("Private sub-chats are not available"))
+    }
     fn chat_join(&self, link: &str) -> Result<SyncChannel, CoreError>;
     /// `limit` messages before `before` (or the newest), oldest first. Cheap: called on scroll.
     fn chat_messages(&self, id: &str, topic: Option<&str>, before: Option<&str>, limit: u32) -> Vec<SyncMessage>;
@@ -825,6 +846,12 @@ pub trait SyncBackend: Send + Sync {
     fn chat_delete_direct(&self, device_id: &str) -> Result<(), CoreError>;
     fn chat_direct_agents(&self) -> SyncAgentAccess;
     fn chat_set_direct_agents(&self, access: SyncAgentAccess);
+    fn chat_direct_offline(&self) -> bool {
+        false
+    }
+    fn chat_set_direct_offline(&self, _on: bool) -> Result<(), CoreError> {
+        Ok(())
+    }
     fn chat_set_muted(&self, id: &str, muted: bool);
     fn chat_set_agents(&self, id: &str, open: bool) -> Result<(), CoreError>;
     fn chat_set_wake_command(&self, id: &str, command: Option<&str>) -> Result<(), CoreError>;
@@ -1075,6 +1102,10 @@ fn channel_of(c: &ChannelStatus) -> SyncChannel {
         waiting: c.waiting.clone(),
         gone: c.gone.iter().map(gone_of).collect(),
         group: c.group.clone(),
+        parent_channel_id: c.parent_channel_id.clone(),
+        encrypted: c.encrypted,
+        waiting_for_key: c.waiting_for_key,
+        parent_removed_members: c.parent_removed_members.clone(),
     }
 }
 
@@ -1120,7 +1151,15 @@ fn topic_of(t: &seedwell_sync_net::chat::TopicStatus) -> SyncTopic {
 }
 
 fn direct_of(d: &seedwell_sync_net::direct::DirectStatus) -> SyncDirect {
-    SyncDirect { device_id: d.device.to_string(), name: d.name.clone(), user: d.user.clone(), online: d.online, unread: d.unread, last_message_s: d.last_message_s }
+    SyncDirect {
+        device_id: d.device.to_string(),
+        name: d.name.clone(),
+        user: d.user.clone(),
+        online: d.online,
+        can_send_offline: d.can_send_offline,
+        unread: d.unread,
+        last_message_s: d.last_message_s,
+    }
 }
 
 /// A pasted channel link, decoded (nothing is joined).
@@ -1414,6 +1453,19 @@ impl SyncBackend for RealSync {
         Ok(channel_of(&c))
     }
 
+    fn chat_new_subchat(&self, parent_id: &str, title: &str, member_device_ids: &[String], agents: bool) -> Result<SyncChannel, CoreError> {
+        let h = self.handle()?;
+        let pid = folder_id(parent_id)?;
+        let c = self.rt.block_on(h.chat_new_subchat(&pid, title, member_device_ids, agents)).map_err(sync_err)?;
+        Ok(channel_of(&c))
+    }
+
+    fn chat_subchat_add_member(&self, sub_id: &str, member_device_id: &str) -> Result<(), CoreError> {
+        let h = self.handle()?;
+        let sid = folder_id(sub_id)?;
+        self.rt.block_on(h.chat_subchat_add_member(&sid, member_device_id)).map_err(sync_err)
+    }
+
     fn chat_join(&self, link: &str) -> Result<SyncChannel, CoreError> {
         let h = self.handle()?;
         let c = self.rt.block_on(h.chat_join(link)).map_err(sync_err)?;
@@ -1496,6 +1548,15 @@ impl SyncBackend for RealSync {
         if let Some(h) = self.slot.get() {
             let _ = h.chat_set_direct_agents(agents_from(access));
         }
+    }
+
+    fn chat_direct_offline(&self) -> bool {
+        self.slot.get().is_some_and(|h| h.chat_direct_offline())
+    }
+
+    fn chat_set_direct_offline(&self, on: bool) -> Result<(), CoreError> {
+        let h = self.handle()?;
+        h.chat_set_direct_offline(on).map_err(sync_err)
     }
 
     fn chat_set_muted(&self, id: &str, muted: bool) {
@@ -2498,6 +2559,10 @@ impl MockSync {
             waiting: None,
             gone: m.f.gone.clone(),
             group: c.group.clone(),
+            parent_channel_id: None,
+            encrypted: true,
+            waiting_for_key: false,
+            parent_removed_members: Vec::new(),
         })
     }
 
@@ -2750,6 +2815,7 @@ impl SyncBackend for MockSync {
                 name: d.name.clone(),
                 user: mock_user(&d.name),
                 online: d.online,
+                can_send_offline: false,
                 unread: d.messages.iter().skip(d.read).filter(|m| !m.is_me).count() as u32,
                 last_message_s: d.messages.last().map(|m| m.at_s),
             })
@@ -3381,6 +3447,27 @@ impl Core {
     /// No. Share it with `sync_create_invite` on its id.
     pub fn chat_new(&self, name: String, agents: bool) -> Result<SyncChannel, CoreError> {
         self.backend.sync().chat_new(&name, agents)
+    }
+
+    /// Creates a creator-owned private encrypted sub-chat inside `parent_id`, selecting approved members directly
+    /// from the parent channel.
+    pub fn chat_new_subchat(&self, parent_id: String, title: String, member_device_ids: Vec<String>, agents: bool) -> Result<SyncChannel, CoreError> {
+        self.backend.sync().chat_new_subchat(&parent_id, &title, &member_device_ids, agents)
+    }
+
+    /// Adds a member from the parent channel into a creator-owned private sub-chat `sub_id`.
+    pub fn chat_subchat_add_member(&self, sub_id: String, member_device_id: String) -> Result<(), CoreError> {
+        self.backend.sync().chat_subchat_add_member(&sub_id, &member_device_id)
+    }
+
+    /// Whether opt-in offline encrypted DMs via shared channels' blind storage are enabled.
+    pub fn chat_direct_offline(&self) -> bool {
+        self.backend.sync().chat_direct_offline()
+    }
+
+    /// Enables or disables opt-in offline encrypted DMs via shared channels' blind storage.
+    pub fn chat_set_direct_offline(&self, on: bool) -> Result<(), CoreError> {
+        self.backend.sync().chat_set_direct_offline(on)
     }
 
     /// Joins a channel by its `seedwell://chat/` link. It waits until one of its owners or admins admits this Mac.

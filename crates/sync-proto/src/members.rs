@@ -65,12 +65,15 @@ const STATEMENT: &str = "seedwell-sync/v2/statement";
 const INVITE: &str = "seedwell-sync/v2/invite";
 const REDEEM: &str = "seedwell-sync/v2/redeem";
 const LINK_CHECK: &str = "seedwell-sync/v2/link";
-const LINK_PREFIX: &str = "seedwell://sync/";
+/// The prefix of a synced folder invitation link.
+pub const LINK_PREFIX: &str = "seedwell://sync/";
 const CHAT_PREFIX: &str = "seedwell://chat/";
 const DEVICES_PREFIX: &str = "seedwell://devices/";
+/// The scheme and host of a quick single-use file transfer link.
+pub const SEND_PREFIX: &str = "seedwell://send/";
 
 /// What a link invites to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LinkKind {
     /// A synced folder (`seedwell://sync/`).
     Folder,
@@ -78,14 +81,40 @@ pub enum LinkKind {
     Channel,
     /// A devices group: pairing a device (`seedwell://devices/`, 0.1.13).
     Devices,
+    /// A quick single-use file transfer (`seedwell://send/`).
+    Send,
+}
+
+impl LinkKind {
+    fn byte(self) -> u8 {
+        match self {
+            LinkKind::Folder => 1,
+            LinkKind::Channel => 2,
+            LinkKind::Devices => 3,
+            LinkKind::Send => 4,
+        }
+    }
+
+    fn from_byte(b: u8) -> Result<Self, DecodeError> {
+        Ok(match b {
+            1 => LinkKind::Folder,
+            2 => LinkKind::Channel,
+            3 => LinkKind::Devices,
+            4 => LinkKind::Send,
+            _ => return Err(DecodeError::Invalid("invite purpose")),
+        })
+    }
 }
 
 /// Most uses a limited invitation may have; 0 means unlimited.
 pub const MAX_INVITE_USES: u32 = 1000;
 /// Statements one folder keeps (and one message may carry).
 pub const MAX_STATEMENTS: usize = 10_000;
-/// The invitation format this version writes and reads (the first byte of an invitation, and of a link).
+/// The invitation format v1 (purpose inferred from URL prefix).
 pub const INVITE_VERSION: u8 = 1;
+/// Invitation format v2: cryptographically binds [`LinkKind`] inside the signed invitation bytes so a link cannot be
+/// rewritten from one scheme prefix (`seedwell://chat/…`) to another (`seedwell://send/…`).
+pub const INVITE_VERSION_PURPOSE: u8 = 2;
 
 /// A device's role in a folder.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -190,6 +219,8 @@ pub struct Invite {
     pub issuer: Signer,
     /// The token's public key.
     pub token_pk: [u8; 32],
+    /// Signed link purpose (`Some` in v2 invites; `None` in v1 invites). Quick Send links require `Some(LinkKind::Send)`.
+    pub purpose: Option<LinkKind>,
     /// The issuer's signature.
     pub sig: [u8; 64],
 }
@@ -202,7 +233,7 @@ impl fmt::Debug for Invite {
 
 impl Invite {
     fn put_unsigned(&self, out: &mut Vec<u8>, with_token: bool) {
-        out.push(INVITE_VERSION);
+        out.push(if self.purpose.is_some() { INVITE_VERSION_PURPOSE } else { INVITE_VERSION });
         out.extend_from_slice(&self.folder_pk);
         out.extend_from_slice(&self.id);
         out.push(self.role.byte());
@@ -210,6 +241,9 @@ impl Invite {
         put_varint(out, self.expires_s);
         put_varint(out, self.at_s);
         self.issuer.put(out);
+        if let Some(p) = self.purpose {
+            out.push(p.byte());
+        }
         if with_token {
             out.extend_from_slice(&self.token_pk);
         }
@@ -233,7 +267,8 @@ impl Invite {
     }
 
     fn read_with(r: &mut Reader<'_>, token_pk: Option<[u8; 32]>) -> Result<Invite, DecodeError> {
-        if r.u8("invite version")? != INVITE_VERSION {
+        let ver = r.u8("invite version")?;
+        if ver != INVITE_VERSION && ver != INVITE_VERSION_PURPOSE {
             return Err(DecodeError::Invalid("invite version"));
         }
         let folder_pk = r.array("folder key")?;
@@ -243,11 +278,16 @@ impl Invite {
         let expires_s = r.varint("expiry")?;
         let at_s = r.varint("invite time")?;
         let issuer = Signer::read(r)?;
+        let purpose = if ver == INVITE_VERSION_PURPOSE {
+            Some(LinkKind::from_byte(r.u8("invite purpose")?)?)
+        } else {
+            None
+        };
         let token_pk = match token_pk {
             Some(t) => t,
             None => r.array("token key")?,
         };
-        Ok(Invite { folder_pk, id, role, max_uses, expires_s, at_s, issuer, token_pk, sig: r.array("invite signature")? })
+        Ok(Invite { folder_pk, id, role, max_uses, expires_s, at_s, issuer, token_pk, purpose, sig: r.array("invite signature")? })
     }
 
     /// The issuer's signature is good, and the role is one its issuer may hand out (an admin: below Admin).
@@ -288,9 +328,59 @@ pub fn new_invite(
     sign: &dyn Fn(&[u8]) -> [u8; 64],
 ) -> Invite {
     let token_pk = *DeviceKey::from_seed(&token_seed).public_key();
-    let mut inv = Invite { folder_pk, id, role, max_uses, expires_s, at_s, issuer, token_pk, sig: [0; 64] };
+    let mut inv = Invite { folder_pk, id, role, max_uses, expires_s, at_s, issuer, token_pk, purpose: None, sig: [0; 64] };
     inv.sig = sign(&inv.signed_bytes());
     inv
+}
+
+/// Makes a v2 invitation whose [`LinkKind`] purpose is cryptographically bound into the issuer's signature.
+#[allow(clippy::too_many_arguments)]
+pub fn new_invite_for(
+    folder_pk: [u8; 32],
+    id: [u8; 16],
+    token_seed: [u8; 32],
+    role: Role,
+    max_uses: u32,
+    expires_s: u64,
+    at_s: u64,
+    issuer: Signer,
+    purpose: LinkKind,
+    sign: &dyn Fn(&[u8]) -> [u8; 64],
+) -> Invite {
+    let token_pk = *DeviceKey::from_seed(&token_seed).public_key();
+    let mut inv = Invite { folder_pk, id, role, max_uses, expires_s, at_s, issuer, token_pk, purpose: Some(purpose), sig: [0; 64] };
+    inv.sig = sign(&inv.signed_bytes());
+    inv
+}
+
+/// A borrowed owner-signed [`Body::RoomKey`] entry from a [`Membership`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RoomKeyGrantRef<'a> {
+    /// Key epoch.
+    pub epoch: u32,
+    /// Target member device Ed25519 public key.
+    pub member: [u8; 32],
+    /// Target member's X25519 public key that `wrapped` was sealed to.
+    pub member_x25519: [u8; 32],
+    /// Ephemeral X25519 public key used for wrapping.
+    pub ephemeral: [u8; 32],
+    /// 48-byte wrapped room key bytes.
+    pub wrapped: &'a [u8],
+}
+
+/// A borrowed owner-signed [`Body::SubChat`] header from a [`Membership`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SubChatRef<'a> {
+    /// Parent channel's Ed25519 public key.
+    pub parent_pk: [u8; 32],
+    /// Sub-chat creator's Ed25519 device public key (owner of the sub-chat).
+    pub creator: [u8; 32],
+    /// Creator's Ed25519 signature binding this sub-chat to `parent_pk`.
+    pub creator_sig: [u8; 64],
+    /// Room-key epoch under which `encrypted_title` was sealed.
+    pub epoch: u32,
+    /// Encrypted sub-chat title envelope.
+    pub encrypted_title: &'a [u8],
 }
 
 /// What a statement says.
@@ -425,6 +515,45 @@ pub enum Body {
     Rendezvous {
         /// The rendezvous's `https` URL, at most [`MAX_RENDEZVOUS_URL`] bytes; empty: none.
         url: String,
+        /// Orders the device's statements (higher wins).
+        serial: u64,
+        /// When it was made.
+        at_s: u64,
+    },
+    /// Owner-signed wrapped symmetric encryption key for one approved member at `epoch` (kind 13).
+    /// Strictly owner-signed (`Signer::Folder`); bound to `member_x25519` so key changes re-wrap cleanly.
+    RoomKey {
+        /// Monotonic key epoch (`1, 2, …`).
+        epoch: u32,
+        /// Approved member device Ed25519 public key.
+        member: [u8; 32],
+        /// Recipient X25519 public key `wrapped` was sealed to.
+        member_x25519: [u8; 32],
+        /// Ephemeral X25519 public key used for key wrapping.
+        ephemeral: [u8; 32],
+        /// 48-byte ChaCha20-Poly1305 wrapped 32-byte room key.
+        wrapped: Vec<u8>,
+    },
+    /// Owner-signed private sub-chat link to a parent channel (kind 14), authenticated by `creator_sig`
+    /// (creator's Ed25519 device signature over `(sub_room_id, parent_id, creator)`).
+    /// `encrypted_title` is sealed under `epoch` so newly added members at later epochs can still read the title.
+    SubChat {
+        /// Parent channel's Ed25519 public key.
+        parent_pk: [u8; 32],
+        /// Creator's Ed25519 device public key (owner of the sub-chat).
+        creator: [u8; 32],
+        /// Creator's Ed25519 signature binding this sub-chat to `parent_pk`.
+        creator_sig: [u8; 64],
+        /// Epoch under which `encrypted_title` was sealed (highest epoch wins).
+        epoch: u32,
+        /// Encrypted sub-chat title envelope.
+        encrypted_title: Vec<u8>,
+    },
+    /// A member device's signed X25519 public key (kind 15) so room owners and sub-chat creators can wrap
+    /// room encryption keys for this member without a separate direct-key exchange.
+    MemberKey {
+        /// Member device's X25519 public key (derived via `direct::public_of(&direct::secret_of(device_key))`).
+        x25519: [u8; 32],
         /// Orders the device's statements (higher wins).
         serial: u64,
         /// When it was made.
@@ -626,6 +755,28 @@ impl Statement {
                 put_varint(&mut out, *at_s);
                 12
             }
+            Body::RoomKey { epoch, member, member_x25519, ephemeral, wrapped } => {
+                put_varint(&mut out, u64::from(*epoch));
+                out.extend_from_slice(member);
+                out.extend_from_slice(member_x25519);
+                out.extend_from_slice(ephemeral);
+                put_bytes(&mut out, wrapped);
+                13
+            }
+            Body::SubChat { parent_pk, creator, creator_sig, epoch, encrypted_title } => {
+                out.extend_from_slice(parent_pk);
+                out.extend_from_slice(creator);
+                out.extend_from_slice(creator_sig);
+                put_varint(&mut out, u64::from(*epoch));
+                put_bytes(&mut out, encrypted_title);
+                14
+            }
+            Body::MemberKey { x25519, serial, at_s } => {
+                out.extend_from_slice(x25519);
+                put_varint(&mut out, *serial);
+                put_varint(&mut out, *at_s);
+                15
+            }
             Body::Unknown { kind, data } => {
                 out.extend_from_slice(data);
                 *kind
@@ -752,6 +903,47 @@ impl Statement {
                 }
                 Body::Rendezvous { url, serial: r.varint("serial").ok()?, at_s: r.varint("time").ok()? }
             }
+            13 => {
+                let epoch = u32::try_from(r.varint("epoch").ok()?).ok()?;
+                if epoch == 0 {
+                    return None;
+                }
+                let member = r.array("member key").ok()?;
+                let member_x25519 = r.array("member x25519 key").ok()?;
+                if !crate::room_crypto::is_valid_x25519(&member_x25519) {
+                    return None;
+                }
+                let ephemeral = r.array("ephemeral key").ok()?;
+                if !crate::room_crypto::is_valid_x25519(&ephemeral) {
+                    return None;
+                }
+                let wrapped = r.bytes(crate::room_crypto::WRAPPED_KEY_LEN, "wrapped key").ok()?.to_vec();
+                if wrapped.len() != crate::room_crypto::WRAPPED_KEY_LEN {
+                    return None;
+                }
+                Body::RoomKey { epoch, member, member_x25519, ephemeral, wrapped }
+            }
+            14 => {
+                let parent_pk = r.array("parent channel key").ok()?;
+                let creator = r.array("creator key").ok()?;
+                let creator_sig = r.array("creator signature").ok()?;
+                let epoch = u32::try_from(r.varint("subchat epoch").ok()?).ok()?;
+                if epoch == 0 {
+                    return None;
+                }
+                let encrypted_title = r.bytes(MAX_BODY, "encrypted title").ok()?.to_vec();
+                if encrypted_title.is_empty() {
+                    return None;
+                }
+                Body::SubChat { parent_pk, creator, creator_sig, epoch, encrypted_title }
+            }
+            15 => {
+                let x25519 = r.array("member x25519 key").ok()?;
+                if !crate::room_crypto::is_valid_x25519(&x25519) {
+                    return None;
+                }
+                Body::MemberKey { x25519, serial: r.varint("serial").ok()?, at_s: r.varint("time").ok()? }
+            }
             _ => return None,
         };
         let used = data.len() - r.remaining();
@@ -774,12 +966,27 @@ impl Statement {
             Body::Invite(i) => invite_ok(i) && i.issuer == self.signer,
             // Only an owner removes, sets the share end or says what the channel is; an admin's grant needs the
             // invitation it admits with.
-            Body::Remove { .. } | Body::ShareUntil { .. } | Body::Channel { .. } | Body::ReadOnly { .. } => self.signer == Signer::Folder,
+            Body::Remove { .. }
+            | Body::ShareUntil { .. }
+            | Body::Channel { .. }
+            | Body::ReadOnly { .. }
+            | Body::RoomKey { .. } => self.signer == Signer::Folder,
+            Body::SubChat { parent_pk, creator, creator_sig, .. } => {
+                self.signer == Signer::Folder
+                    && crate::room_crypto::verify_subchat_binding(
+                        creator,
+                        &folder,
+                        &FolderId::of_public_key(parent_pk),
+                        creator_sig,
+                    )
+            }
             Body::Grant { invite: None, .. } => self.signer == Signer::Folder,
             // An owner or an admin (the membership counts only a current admin's).
             Body::Revoke { .. } | Body::Agents { .. } => true,
             // A device names only itself, and says itself what it put on all devices.
-            Body::Profile { .. } | Body::Follow { .. } | Body::Moved { .. } | Body::Rendezvous { .. } => matches!(self.signer, Signer::Device(_)),
+            Body::Profile { .. } | Body::Follow { .. } | Body::Moved { .. } | Body::Rendezvous { .. } | Body::MemberKey { .. } => {
+                matches!(self.signer, Signer::Device(_))
+            }
             // Only the signature can be checked; it gives no role.
             Body::Unknown { .. } => true,
         };
@@ -1083,6 +1290,125 @@ impl Membership {
         if self.devices { self.removed.iter().copied().collect() } else { Vec::new() }
     }
 
+    /// Strictly owner-signed [`Body::RoomKey`] grants addressed to `device` (only active members may consume them).
+    pub fn room_keys_for(&self, device: &[u8; 32]) -> Vec<RoomKeyGrantRef<'_>> {
+        if self.role(device).is_none() {
+            return Vec::new();
+        }
+        self.statements
+            .values()
+            .filter_map(|st| match (&st.body, st.signer) {
+                (Body::RoomKey { epoch, member, member_x25519, ephemeral, wrapped }, Signer::Folder) if member == device => {
+                    Some(RoomKeyGrantRef {
+                        epoch: *epoch,
+                        member: *member,
+                        member_x25519: *member_x25519,
+                        ephemeral: *ephemeral,
+                        wrapped: wrapped.as_slice(),
+                    })
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The highest owner-minted room-key epoch (`0` for legacy plaintext or Quick Send channels).
+    pub fn latest_room_key_epoch(&self) -> u32 {
+        self.statements
+            .values()
+            .filter_map(|st| match (&st.body, st.signer) {
+                (Body::RoomKey { epoch, .. }, Signer::Folder) => Some(*epoch),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Explicit authenticated encryption policy: `true` when this room uses owner-managed epoch encryption.
+    /// Posting in an encrypted room MUST fail closed when the current epoch key is absent.
+    pub fn encrypted_room(&self) -> bool {
+        self.latest_room_key_epoch() > 0
+    }
+
+    /// The designated single signing authority for room-key epochs: the active owner device with the lowest
+    /// owner-signed grant serial (tie-broken by public key). Ordering by owner grant serial rather than device
+    /// clocks guarantees the room creator (`serial: 1`) remains the authority when admitting co-owners within the
+    /// same second or across skewed clocks, and prevents co-owners from minting conflicting epochs.
+    pub fn signing_authority(&self) -> Option<[u8; 32]> {
+        let mut earliest_owner_serial: BTreeMap<[u8; 32], u64> = BTreeMap::new();
+        for st in self.statements.values() {
+            if let (Body::Grant { device, role: Role::Owner, serial, .. }, Signer::Folder) = (&st.body, st.signer) {
+                earliest_owner_serial
+                    .entry(*device)
+                    .and_modify(|s| *s = (*s).min(*serial))
+                    .or_insert(*serial);
+            }
+        }
+        self.members()
+            .filter(|(_, m)| m.role == Role::Owner)
+            .min_by_key(|(pk, _)| (earliest_owner_serial.get(*pk).copied().unwrap_or(u64::MAX), **pk))
+            .map(|(pk, _)| *pk)
+    }
+
+    /// If this room is a private sub-chat linked to a parent channel, returns its latest-epoch authenticated header.
+    pub fn sub_chat(&self) -> Option<SubChatRef<'_>> {
+        self.statements
+            .values()
+            .filter_map(|st| match (&st.body, st.signer) {
+                (Body::SubChat { parent_pk, creator, creator_sig, epoch, encrypted_title }, Signer::Folder) => Some((
+                    *epoch,
+                    &st.sig,
+                    SubChatRef {
+                        parent_pk: *parent_pk,
+                        creator: *creator,
+                        creator_sig: *creator_sig,
+                        epoch: *epoch,
+                        encrypted_title: encrypted_title.as_slice(),
+                    },
+                )),
+                _ => None,
+            })
+            .max_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)))
+            .map(|(_, _, r)| r)
+    }
+
+    /// An active member's published X25519 public key ([`Body::MemberKey`]), if known.
+    pub fn member_x25519(&self, device: &[u8; 32]) -> Option<[u8; 32]> {
+        self.role(device)?;
+        self.member_key_statement(device).and_then(|(_, st)| match st.body {
+            Body::MemberKey { x25519, .. } => Some(x25519),
+            _ => None,
+        })
+    }
+
+    /// All currently active (non-expired, non-removed) members whose X25519 public keys are known: `(device_pk, x25519_pk)`.
+    pub fn approved_member_keys(&self) -> Vec<([u8; 32], [u8; 32])> {
+        self.members()
+            .filter_map(|(pk, _)| self.member_x25519(pk).map(|xpk| (*pk, xpk)))
+            .collect()
+    }
+
+    /// The serial `device`'s next [`Body::MemberKey`] statement gets.
+    pub fn next_member_key_serial(&self, device: &[u8; 32]) -> u64 {
+        self.member_key_statement(device)
+            .map_or(0, |(_, st)| match st.body {
+                Body::MemberKey { serial, .. } => serial,
+                _ => 0,
+            })
+            + 1
+    }
+
+    fn member_key_statement(&self, device: &[u8; 32]) -> Option<([u8; 32], &Statement)> {
+        self.statements
+            .iter()
+            .filter_map(|(h, st)| match (&st.body, st.signer) {
+                (Body::MemberKey { serial, .. }, Signer::Device(pk)) if pk == *device => Some((*serial, &st.sig, *h, st)),
+                _ => None,
+            })
+            .max_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)))
+            .map(|(_, _, h, st)| (h, st))
+    }
+
     /// An empty membership for the folder with this public key.
     pub fn new(folder_pk: [u8; 32]) -> Self {
         Membership {
@@ -1128,12 +1454,21 @@ impl Membership {
     pub fn add(&mut self, statements: impl IntoIterator<Item = Statement>) -> bool {
         let (mut by_owner, mut by_device): (Vec<Statement>, Vec<Statement>) =
             statements.into_iter().filter(|st| st.verify(&self.folder_pk)).partition(|st| st.signer == Signer::Folder);
-        // Profiles and follows last: a grant in the same batch may make their signer a member.
-        by_device.sort_by_key(|st| matches!(st.body, Body::Profile { .. } | Body::Follow { .. } | Body::Moved { .. } | Body::Rendezvous { .. }));
+        // Profiles, member keys and follows last: a grant in the same batch may make their signer a member.
+        by_device.sort_by_key(|st| {
+            matches!(
+                st.body,
+                Body::Profile { .. } | Body::MemberKey { .. } | Body::Follow { .. } | Body::Moved { .. } | Body::Rendezvous { .. }
+            )
+        });
         let before = (self.members.clone(), self.invites.clone(), self.share_until, self.read_only, self.profile_hashes(), self.agents, self.follows.clone(), self.moves(), self.rendezvous());
         let mut new = false;
+        let mut new_crypto = false;
         for st in by_owner.drain(..) {
-            new |= self.statements.insert(st.hash(), st).is_none();
+            let crypto = matches!(st.body, Body::RoomKey { .. } | Body::SubChat { .. });
+            let inserted = self.statements.insert(st.hash(), st).is_none();
+            new |= inserted;
+            new_crypto |= inserted && crypto;
         }
         if new {
             self.resolve();
@@ -1160,6 +1495,33 @@ impl Membership {
                 more |= self.statements.insert(st.hash(), st).is_none();
                 continue;
             }
+            if let Body::MemberKey { serial, .. } = st.body {
+                if !self.members.contains_key(&pk) {
+                    continue;
+                }
+                match self.member_key_statement(&pk) {
+                    Some((_, cur))
+                        if (
+                            match cur.body {
+                                Body::MemberKey { serial: s, .. } => s,
+                                _ => 0,
+                            },
+                            &cur.sig,
+                        ) >= (serial, &st.sig) =>
+                    {
+                        continue;
+                    }
+                    Some((h, _)) => {
+                        self.statements.remove(&h);
+                    }
+                    None if self.statements.len() >= MAX_STATEMENTS => continue,
+                    None => {}
+                }
+                let inserted = self.statements.insert(st.hash(), st).is_none();
+                more |= inserted;
+                new_crypto |= inserted;
+                continue;
+            }
             // A Follow: in a devices group, from a member (elsewhere as any other device statement: kept from an admin,
             // meaning nothing).
             if matches!(st.body, Body::Follow { .. } | Body::Moved { .. } | Body::Rendezvous { .. }) && self.devices {
@@ -1179,7 +1541,44 @@ impl Membership {
         if more {
             self.resolve();
         }
+        // Keep owner-signed RoomKey & SubChat statements strictly bounded so repeated rotations or re-wraps can never
+        // exhaust MAX_STATEMENTS: retain at most the newest 8 epochs, at most one RoomKey per (epoch, member), at
+        // most one SubChat per epoch, and drop older grants for inactive/removed devices.
+        let latest_ep = self.latest_room_key_epoch();
+        if latest_ep > 0 {
+            let min_keep = latest_ep.saturating_sub(7);
+            let active: BTreeSet<[u8; 32]> = self.members().map(|(pk, _)| *pk).collect();
+            type BestStmt = ([u8; 64], [u8; 32]);
+            let mut best_room_key: BTreeMap<(u32, [u8; 32]), BestStmt> = BTreeMap::new();
+            let mut best_subchat: BTreeMap<u32, BestStmt> = BTreeMap::new();
+            for (h, st) in &self.statements {
+                match (&st.body, st.signer) {
+                    (Body::RoomKey { epoch, member, .. }, Signer::Folder)
+                        if *epoch >= min_keep && (*epoch == latest_ep || active.contains(member)) =>
+                    {
+                        let key = (*epoch, *member);
+                        if best_room_key.get(&key).is_none_or(|(sig, _)| st.sig > *sig) {
+                            best_room_key.insert(key, (st.sig, *h));
+                        }
+                    }
+                    (Body::SubChat { epoch, .. }, Signer::Folder)
+                        if *epoch >= min_keep && best_subchat.get(epoch).is_none_or(|(sig, _)| st.sig > *sig) =>
+                    {
+                        best_subchat.insert(*epoch, (st.sig, *h));
+                    }
+                    _ => {}
+                }
+            }
+            let keep_rk: BTreeSet<[u8; 32]> = best_room_key.into_values().map(|(_, h)| h).collect();
+            let keep_sc: BTreeSet<[u8; 32]> = best_subchat.into_values().map(|(_, h)| h).collect();
+            self.statements.retain(|h, st| match (&st.body, st.signer) {
+                (Body::RoomKey { .. }, Signer::Folder) => keep_rk.contains(h),
+                (Body::SubChat { .. }, Signer::Folder) => keep_sc.contains(h),
+                _ => true,
+            });
+        }
         new_follow
+            || new_crypto
             || (new || more)
                 && before != (self.members.clone(), self.invites.clone(), self.share_until, self.read_only, self.profile_hashes(), self.agents, self.follows.clone(), self.moves(), self.rendezvous())
     }
@@ -1716,6 +2115,15 @@ impl InviteLink {
         self.format_as(LinkKind::Devices)
     }
 
+    /// The link's text for a quick single-use file transfer (`seedwell://send/…`), carrying `file_size` in `&size=`.
+    pub fn format_send(&self, file_size: u64) -> String {
+        let mut out = self.format_fields(LinkKind::Send);
+        out.push(if out.contains('?') { '&' } else { '?' });
+        out.push_str(&format!("size={file_size}"));
+        self.push_reach(&mut out);
+        out
+    }
+
     /// The link's text for a folder, a channel or a devices group.
     pub fn format_as(&self, kind: LinkKind) -> String {
         let mut out = self.format_fields(kind);
@@ -1729,6 +2137,7 @@ impl InviteLink {
             LinkKind::Folder => LINK_PREFIX,
             LinkKind::Channel => CHAT_PREFIX,
             LinkKind::Devices => DEVICES_PREFIX,
+            LinkKind::Send => SEND_PREFIX,
         };
         let mut out = format!("{prefix}{}", self.payload());
         if let Some(name) = self.name.as_deref().filter(|n| !n.is_empty()) {
@@ -1799,7 +2208,7 @@ impl InviteLink {
         }
         let (inv_bytes, seed) = payload.split_at(payload.len() - 32);
         // A link of a later invitation version: only a newer Seedwell reads it.
-        if inv_bytes.first().is_some_and(|v| *v != INVITE_VERSION) {
+        if inv_bytes.first().is_some_and(|v| *v != INVITE_VERSION && *v != INVITE_VERSION_PURPOSE) {
             return Err(KeyError::Newer);
         }
         let token_seed: [u8; 32] = seed.try_into().map_err(|_| KeyError::Damaged)?;
@@ -1821,6 +2230,7 @@ impl InviteLink {
             (l, LinkKind::Folder) => Ok(l),
             (_, LinkKind::Channel) => Err(KeyError::ChannelLink),
             (_, LinkKind::Devices) => Err(KeyError::DevicesLink),
+            (_, LinkKind::Send) => Err(KeyError::SendLink),
         }
     }
 
@@ -1830,6 +2240,7 @@ impl InviteLink {
             (l, LinkKind::Channel) => Ok(l),
             (_, LinkKind::Folder) => Err(KeyError::FolderLink),
             (_, LinkKind::Devices) => Err(KeyError::DevicesLink),
+            (_, LinkKind::Send) => Err(KeyError::SendLink),
         }
     }
 
@@ -1840,25 +2251,38 @@ impl InviteLink {
             (l, LinkKind::Devices) => Ok(l),
             (_, LinkKind::Folder) => Err(KeyError::FolderLink),
             (_, LinkKind::Channel) => Err(KeyError::ChannelLink),
+            (_, LinkKind::Send) => Err(KeyError::SendLink),
         }
     }
 
-    /// Parses a folder's, a channel's or a devices group's link.
+    /// Parses a quick single-use file transfer link (`seedwell://send/…`), returning the invite link and advertised
+    /// file size (0 if omitted).
+    pub fn parse_send(text: &str) -> Result<(Self, u64), KeyError> {
+        match Self::parse_full(text)? {
+            (l, LinkKind::Send, _, size) => Ok((l, size.unwrap_or(0))),
+            (_, LinkKind::Folder, _, _) => Err(KeyError::FolderLink),
+            (_, LinkKind::Channel, _, _) => Err(KeyError::ChannelLink),
+            (_, LinkKind::Devices, _, _) => Err(KeyError::DevicesLink),
+        }
+    }
+
+    /// Parses a folder's, a channel's, a devices group's or a quick-send link.
     pub fn parse_any(text: &str) -> Result<(Self, LinkKind), KeyError> {
-        Self::parse_full(text).map(|(l, kind, _)| (l, kind))
+        Self::parse_full(text).map(|(l, kind, _, _)| (l, kind))
     }
 
     /// Parses a folder's link and the channel invitation it may carry ([`InviteLink::format_bundle`]); a channel's
     /// link is refused with [`KeyError::ChannelLink`]. A damaged channel part makes the whole link damaged.
     pub fn parse_bundle(text: &str) -> Result<(Self, Option<InviteLink>), KeyError> {
         match Self::parse_full(text)? {
-            (l, LinkKind::Folder, chat) => Ok((l, chat)),
-            (_, LinkKind::Channel, _) => Err(KeyError::ChannelLink),
-            (_, LinkKind::Devices, _) => Err(KeyError::DevicesLink),
+            (l, LinkKind::Folder, chat, _) => Ok((l, chat)),
+            (_, LinkKind::Channel, _, _) => Err(KeyError::ChannelLink),
+            (_, LinkKind::Devices, _, _) => Err(KeyError::DevicesLink),
+            (_, LinkKind::Send, _, _) => Err(KeyError::SendLink),
         }
     }
 
-    fn parse_full(text: &str) -> Result<(Self, LinkKind, Option<InviteLink>), KeyError> {
+    fn parse_full(text: &str) -> Result<(Self, LinkKind, Option<InviteLink>, Option<u64>), KeyError> {
         let mut text = text.trim();
         if let Some(inner) = text.strip_prefix('<').and_then(|t| t.strip_suffix('>')) {
             text = inner.trim();
@@ -1873,25 +2297,45 @@ impl InviteLink {
             (LinkKind::Channel, CHAT_PREFIX)
         } else if has(DEVICES_PREFIX) {
             (LinkKind::Devices, DEVICES_PREFIX)
+        } else if has(SEND_PREFIX) {
+            (LinkKind::Send, SEND_PREFIX)
         } else {
             return Err(KeyError::Link);
         };
         let rest = &text[prefix.len()..];
         let (body, query) = rest.split_once('?').unwrap_or((rest, ""));
         let mut link = Self::from_payload(body)?;
+        // Enforce cryptographically bound link purpose: Quick Send always requires v2 purpose == Send, and any v2
+        // invite must match its URL prefix so links cannot be re-typed across handlers.
+        if kind == LinkKind::Send && link.invite.purpose != Some(LinkKind::Send) {
+            return Err(KeyError::Damaged);
+        }
+        if let Some(bound) = link.invite.purpose
+            && bound != kind
+        {
+            return Err(KeyError::Damaged);
+        }
         let mut chat: Option<InviteLink> = None;
         let mut chat_name = None;
         let mut chat_agents = false;
         let mut reach = None;
+        let mut file_size = None;
         for field in query.split('&') {
             if let Some(v) = field.strip_prefix("name=") {
                 link.name = Some(percent_decode(v)?).filter(|n| !n.is_empty() && n.len() <= MAX_LINK_NAME);
+            } else if let Some(v) = field.strip_prefix("size=")
+                && kind == LinkKind::Send
+            {
+                file_size = v.parse::<u64>().ok();
             } else if let Some(v) = field.strip_prefix("chat=")
                 && kind == LinkKind::Folder
             {
                 let c = Self::from_payload(v)?;
-                // The channel is not the folder (a link that says so is not one Seedwell made).
-                if c.invite.folder_pk == link.invite.folder_pk {
+                // The channel is not the folder (a link that says so is not one Seedwell made), and a v2
+                // purpose-bound invite carried inside `chat=` must be bound to Channel.
+                if c.invite.folder_pk == link.invite.folder_pk
+                    || c.invite.purpose.is_some_and(|p| p != LinkKind::Channel)
+                {
                     return Err(KeyError::Damaged);
                 }
                 chat = Some(c);
@@ -1913,7 +2357,7 @@ impl InviteLink {
             c.agents = chat_agents;
             c.reach = link.reach.clone();
         }
-        Ok((link, kind, chat))
+        Ok((link, kind, chat, file_size))
     }
 }
 
@@ -2774,6 +3218,51 @@ mod tests {
         assert_eq!(InviteLink::parse_devices(&link.format_chat()), Err(KeyError::ChannelLink));
         // A version before 0.1.13 does not know the prefix: not a Seedwell link to it.
         assert_eq!(parse_0_1_12(&text).map(|_| ()), Err(KeyError::Link));
+    }
+
+    /// A quick-send link is its own kind (`seedwell://send/...`) carrying its filename and size: fails if it parses as
+    /// a folder, channel, bundle or pairing link, if `parse_send` accepts another link kind, if rewriting its URL
+    /// prefix bypasses its signed purpose, or if the file size or reach hints are lost on round-trip.
+    #[test]
+    fn a_send_link_is_its_own_kind_and_carries_its_file_size() {
+        let s = owner();
+        let me = dev(10);
+        let i = new_invite_for(
+            *s.public_key(),
+            [22; 16],
+            [22; 32],
+            Role::ReadWrite,
+            1,
+            NOW + 3600,
+            NOW,
+            Signer::Folder,
+            LinkKind::Send,
+            &|b| s.sign(b),
+        );
+        let link = InviteLink { invite: i, token_seed: [22; 32], name: Some("report final.pdf".into()), agents: false, reach: Some(reach()) };
+        let text = link.format_send(1_234_567);
+        assert!(text.starts_with("seedwell://send/") && !text.contains("agents="), "{text}");
+        let (back, size) = InviteLink::parse_send(&text).unwrap();
+        assert_eq!((back.invite, back.name.as_deref(), back.reach, size), (i, Some("report final.pdf"), Some(reach()), 1_234_567));
+        assert_eq!(InviteLink::parse_any(&text).map(|(_, k)| k), Ok(LinkKind::Send));
+        // Each reader takes only its own kind.
+        assert_eq!(InviteLink::parse(&text), Err(KeyError::SendLink));
+        assert_eq!(InviteLink::parse_chat(&text), Err(KeyError::SendLink));
+        assert_eq!(InviteLink::parse_bundle(&text), Err(KeyError::SendLink));
+        assert_eq!(InviteLink::parse_devices(&text), Err(KeyError::SendLink));
+        // Rewriting the URL prefix of a send invite to chat/sync/devices is rejected by the signed purpose.
+        let as_chat = text.replacen("seedwell://send/", "seedwell://chat/", 1);
+        let as_sync = text.replacen("seedwell://send/", "seedwell://sync/", 1);
+        assert_eq!(InviteLink::parse_chat(&as_chat), Err(KeyError::Damaged));
+        assert_eq!(InviteLink::parse(&as_sync), Err(KeyError::Damaged));
+        // A non-send invite rewritten to seedwell://send/ is also rejected.
+        let plain_inv = invite_by(&s, Some(&me), Role::ReadWrite, 1, 23);
+        let plain_link = InviteLink { invite: plain_inv, token_seed: [23; 32], name: Some("a.pdf".into()), agents: false, reach: None };
+        assert_eq!(InviteLink::parse_send(&plain_link.format()), Err(KeyError::FolderLink));
+        assert_eq!(InviteLink::parse_send(&plain_link.format_chat()), Err(KeyError::ChannelLink));
+        assert_eq!(InviteLink::parse_send(&plain_link.format_devices()), Err(KeyError::DevicesLink));
+        let forged_send = plain_link.format_send(123);
+        assert_eq!(InviteLink::parse_send(&forged_send), Err(KeyError::Damaged));
     }
 
     /// *Read only* is the owners' setting (protocol 4, [`Body::ReadOnly`]): fails when a device's statement (an admin's)

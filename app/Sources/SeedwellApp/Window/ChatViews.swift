@@ -246,6 +246,9 @@ struct ChatConversationView: View {
     @Bindable var model: LibraryModel
     let page: ChatPageModel
     let actions: ChatActions
+    var onQuickSend: ((@escaping (String) -> Void) -> Void)? = nil
+    var onReceiveQuickSend: ((String) -> Void)? = nil
+    var onRouteLink: ((String) -> Void)? = nil
     @State private var draft = ""
     /// The message a quote was clicked for, lit for a moment.
     @State private var highlighted: String?
@@ -255,13 +258,32 @@ struct ChatConversationView: View {
     @State private var typing = false
     /// Images and files waiting to be sent.
     @State private var images = ChatComposerImages()
+    /// Sheet for picking a synced folder to share via chat.
+    @State private var showShareFolder = false
 
     var body: some View {
         VStack(spacing: 0) {
             messages
             Group {
                 if page.composer.canPost {
-                    ChatComposerView(model: model, page: page, draft: $draft, selection: $selection, typing: $typing, images: images, send: send)
+                    ChatComposerView(
+                        model: model,
+                        page: page,
+                        draft: $draft,
+                        selection: $selection,
+                        typing: $typing,
+                        images: images,
+                        onQuickSend: onQuickSend.map { open in
+                            {
+                                open { link in
+                                    draft = quickSendInsertLink(draft: draft, link: link)
+                                    typing = true
+                                }
+                            }
+                        },
+                        onShareFolder: { showShareFolder = true },
+                        send: send
+                    )
                 } else {
                     Text(page.composer.cannotPost ?? "").font(Theme.secondary).foregroundStyle(.secondary)
                         .multilineTextAlignment(.center).frame(maxWidth: .infinity).padding(.vertical, Theme.Space.s)
@@ -269,6 +291,12 @@ struct ChatConversationView: View {
             }
             .frame(maxWidth: ChatLook.column)
             .padding(.horizontal, Theme.Space.xl).padding(.top, Theme.Space.xs).padding(.bottom, Theme.Space.l)
+        }
+        .sheet(isPresented: $showShareFolder) {
+            ChatShareFolderSheet(core: model.core) { link in
+                draft = chatInsertSyncLink(draft: draft, link: link)
+                typing = true
+            }
         }
         .chatImageInput(images, core: model.core, enabled: page.composer.attach)
         .onChange(of: model.chatReply?.id) { _, id in if id != nil { typing = true } }
@@ -298,7 +326,15 @@ struct ChatConversationView: View {
                             .frame(maxWidth: .infinity).multilineTextAlignment(.center)
                     }
                     ForEach(page.messages, id: \.id) { card in
-                        ChatMessageRow(card: card, core: model.core, bubbles: page.bubbles) { run($0, card) }
+                        ChatMessageRow(
+                            card: card,
+                            core: model.core,
+                            bubbles: page.bubbles,
+                            onReceiveQuickSend: { onReceiveQuickSend?($0) },
+                            onQuickSendChanged: { model.loadChatMessages() },
+                            onOpenSyncPage: { model.select(.folderSync) },
+                            onRouteLink: onRouteLink
+                        ) { run($0, card) }
                             .id(card.id)
                     }
                     .environment(\.chatReveal) { id in withAnimation(.easeOut(duration: 0.2)) { scroll.scrollTo(id, anchor: .top) } }
@@ -361,6 +397,8 @@ struct ChatComposerView: View {
     @Binding var selection: NSRange
     @Binding var typing: Bool
     let images: ChatComposerImages
+    var onQuickSend: (() -> Void)? = nil
+    var onShareFolder: (() -> Void)? = nil
     let send: () -> Void
 
     var body: some View {
@@ -379,7 +417,7 @@ struct ChatComposerView: View {
                 ChatComposerChips(images: images, core: model.core).padding(.horizontal, Theme.Space.s).padding(.top, Theme.Space.s)
             }
             HStack(alignment: .bottom, spacing: Theme.Space.xs) {
-                if c.attach { ChatAttachButton(images: images, core: model.core) }
+                if c.attach { ChatAttachButton(images: images, core: model.core, onQuickSend: onQuickSend, onShareFolder: onShareFolder) }
                 // Escape cancels the reply (and is left to the field when there is none).
                 ChatComposerField(text: $draft, selection: $selection, focused: $typing, placeholder: c.placeholder, attach: c.attach,
                                   images: images, core: model.core, send: send, escape: { [model] in model.cancelReply() })
@@ -435,6 +473,14 @@ struct ChatMessageRow: View {
     var core: Core? = nil
     /// A private conversation's bubbles (else a channel's column).
     var bubbles = false
+    /// Opens the Receive sheet prefilled with a `seedwell://send/…` link.
+    var onReceiveQuickSend: (String) -> Void = { _ in }
+    /// Refreshes the chat messages after a quick-send action (cancel / missing file).
+    var onQuickSendChanged: () -> Void = {}
+    /// Opens Folder Sync when an inline synced-folder card asks to inspect it there.
+    var onOpenSyncPage: () -> Void = {}
+    /// Routes a `seedwell://` link inside the app without bouncing through the OS URL handler.
+    var onRouteLink: ((String) -> Void)? = nil
     /// Runs a command of the message (Reply, a tag).
     var run: (ChatPageCommand) -> Void = { _ in }
     @State private var hovered: Bool
@@ -444,10 +490,24 @@ struct ChatMessageRow: View {
     private var inRunGap: CGFloat { Theme.inRunGap }
     @Environment(\.chatHighlighted) private var highlighted
 
-    init(card: ChatMessageCard, core: Core? = nil, bubbles: Bool = false, hovered: Bool = false, run: @escaping (ChatPageCommand) -> Void = { _ in }) {
+    init(
+        card: ChatMessageCard,
+        core: Core? = nil,
+        bubbles: Bool = false,
+        hovered: Bool = false,
+        onReceiveQuickSend: @escaping (String) -> Void = { _ in },
+        onQuickSendChanged: @escaping () -> Void = {},
+        onOpenSyncPage: @escaping () -> Void = {},
+        onRouteLink: ((String) -> Void)? = nil,
+        run: @escaping (ChatPageCommand) -> Void = { _ in }
+    ) {
         self.card = card
         self.core = core
         self.bubbles = bubbles
+        self.onReceiveQuickSend = onReceiveQuickSend
+        self.onQuickSendChanged = onQuickSendChanged
+        self.onOpenSyncPage = onOpenSyncPage
+        self.onRouteLink = onRouteLink
         self.run = run
         _hovered = State(initialValue: hovered)
     }
@@ -621,18 +681,36 @@ struct ChatMessageRow: View {
         }
     }
 
-    /// Its files, in their compact cards under the text.
+    /// Its files and Quick Send links, in their compact cards under the text.
     @ViewBuilder private var files: some View {
-        if let core, !card.files.isEmpty { ChatFilesView(core: core, place: card.place, files: card.files) }
+        if let core {
+            if !card.files.isEmpty { ChatFilesView(core: core, place: card.place, files: card.files) }
+            if !card.quickSends.isEmpty {
+                ChatQuickSendCardsView(core: core, cards: card.quickSends, onReceive: onReceiveQuickSend, onChanged: onQuickSendChanged)
+            }
+            if !card.syncFolders.isEmpty {
+                ChatSyncFolderCardsView(
+                    cards: card.syncFolders,
+                    onJoin: { link in onRouteLink?(link) },
+                    onOpenSyncPage: onOpenSyncPage
+                )
+            }
+        }
     }
 
-    /// A click on an image reference in the text: the gallery shows that image, and the message's top comes into view.
+    /// A click on an image reference in the text shows it in the gallery; a `seedwell://` link routes inside the app.
     private var openReference: OpenURLAction {
         OpenURLAction { url in
-            guard url.scheme == ChatRuns.imageScheme, let n = Int(url.absoluteString.dropFirst(ChatRuns.imageScheme.count + 1)) else { return .systemAction }
-            galleryImage = n
-            reveal(card.id)
-            return .handled
+            if url.scheme == ChatRuns.imageScheme, let n = Int(url.absoluteString.dropFirst(ChatRuns.imageScheme.count + 1)) {
+                galleryImage = n
+                reveal(card.id)
+                return .handled
+            }
+            if url.scheme?.lowercased() == "seedwell", let onRouteLink {
+                onRouteLink(url.absoluteString)
+                return .handled
+            }
+            return .systemAction
         }
     }
 

@@ -205,3 +205,30 @@ async fn asking_to_open_a_channel_never_tells_whether_it_exists() {
     assert_eq!(e.code, ErrorCode::Invalid);
     s.h.shutdown().await;
 }
+
+/// The failure: `send.list` (a ReadOnly control call) leaked the active Quick Send bearer invitation link, allowing
+/// any read-only agent to claim a single-use file transfer without Full access.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn send_list_under_read_only_never_leaks_quick_send_bearer_link() {
+    let s = SyncRig::new(Permission::Full).await;
+    let file = s.root.path().join("secret.bin");
+    std::fs::write(&file, b"top secret bytes").unwrap();
+
+    // Full client creates a Quick Send and receives the bearer link once on creation.
+    let mut full = s.rig.client("owner-agent").await;
+    let created: QuickSendDto = serde_json::from_value(
+        call(&mut full, "send.create", json!({"path": file.display().to_string(), "copy": false, "expires_secs": 3600})).await.unwrap(),
+    )
+    .unwrap();
+    assert!(created.link.as_deref().is_some_and(|l| l.starts_with("seedwell://send/")));
+
+    // Switch to ReadOnly: `send.list` still lists metadata, NEVER the bearer link.
+    set_level(&s.rig.state_dir(), Permission::ReadOnly);
+    let mut ro = s.rig.client("readonly-agent").await;
+    let list: QuickSendListDto = serde_json::from_value(call(&mut ro, "send.list", json!({})).await.unwrap()).unwrap();
+    assert_eq!(list.transfers.len(), 1);
+    assert_eq!(list.transfers[0].id, created.id);
+    assert_eq!(list.transfers[0].link, None, "send.list must never leak Quick Send bearer links");
+
+    s.h.shutdown().await;
+}

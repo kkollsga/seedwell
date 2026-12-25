@@ -31,10 +31,13 @@ use serde::{Deserialize, Serialize};
 use seedwell_sync_proto::attach::Attachments;
 use seedwell_sync_proto::chat::{AuthorHave, ChatMessage, Draft};
 use seedwell_sync_proto::codec::{Reader, put_bytes, put_varint};
+use seedwell_sync_proto::direct::{public_of, secret_of};
 use seedwell_sync_proto::ids::{DeviceId, FolderId};
 use seedwell_sync_proto::keys::{Access, FolderKey, FolderSecret};
 use seedwell_sync_proto::members::{Body, InviteLink, Membership, Role, Statement, hex};
 use seedwell_sync_proto::msg::{ChatHave, ChatJoin, ChatMessages, JoinChannel, MAX_CHAT_MESSAGES, Members, Message};
+use seedwell_sync_proto::random::array;
+use seedwell_sync_proto::room_crypto::{EncryptedChatBody, RoomKeyRing, RoomPlaintext};
 
 pub use seedwell_sync_proto::chat::MessageKind;
 
@@ -282,6 +285,16 @@ pub struct ChannelStatus {
     pub gone: Vec<crate::status::GoneDevice>,
     /// The sidebar group it is listed under on this device ([`crate::chat_groups`]; `None`: none).
     pub group: Option<String>,
+    /// If this channel is a private sub-chat inside a parent channel, the parent channel's id.
+    pub parent_channel_id: Option<String>,
+    /// Whether messages in this channel are end-to-end encrypted with owner-managed room epoch keys.
+    pub encrypted: bool,
+    /// `true` when this room is encrypted and this device is waiting for the owner to wrap the active epoch key
+    /// (posting fails closed while `true`).
+    pub waiting_for_key: bool,
+    /// When this device owns a private sub-chat: active sub-chat members that have been removed from the parent
+    /// channel (device ids), surfaced so the owner can explicitly remove them and rotate the sub-chat's key.
+    pub parent_removed_members: Vec<String>,
 }
 
 /// This device's own settings of a channel.
@@ -319,6 +332,10 @@ pub struct ChannelShared {
     /// Held while who may post is decided and messages are queued to the sessions (`on_messages`), and while a change
     /// of the membership queues its Members (`roles::changed`): each session gets them in the order they happened.
     pub(crate) order: Mutex<()>,
+    /// When `Some`, this channel is a hidden single-use quick-send tunnel (never listed in Chats).
+    pub(crate) quick_send: Mutex<Option<crate::config::QuickSendEntry>>,
+    /// Owner-managed room encryption keys unwrapped for this device (empty for legacy rooms or blind hosts).
+    pub(crate) key_ring: Mutex<RoomKeyRing>,
 }
 
 impl Room for ChannelShared {
@@ -360,7 +377,19 @@ impl ChannelShared {
     /// the app's calls read the store, and a disk may be slow to save. False when it is known already, or older than
     /// what is kept.
     pub(crate) fn keep(&self, msg: ChatMessage, received_ms: u64) -> io::Result<bool> {
-        keep_in(&self.store, msg, received_ms)
+        let ring = lock(&self.key_ring).clone();
+        keep_in(&self.store, msg, received_ms, &ring)
+    }
+
+    /// Flushes any queued store journal writes to disk without holding the store lock during disk I/O.
+    pub(crate) fn flush_store(&self) {
+        let (journal, upto) = {
+            let s = lock(&self.store);
+            (s.journal.clone(), s.journal.queued())
+        };
+        if let Err(e) = write_through(&self.store, &journal, upto) {
+            self.problem(format!("the channel's messages could not be saved: {e}"));
+        }
     }
 
     /// `author` may post now (Owner, Admin or Read & write, while the sharing lasts).
@@ -385,6 +414,70 @@ impl ChannelShared {
 struct Stored {
     msg: ChatMessage,
     received_ms: u64,
+    /// Decrypted inner payload when `msg.kind == MessageKind::Encrypted` and this device holds the epoch key.
+    plain: Option<RoomPlaintext>,
+}
+
+impl Stored {
+    fn decrypt(room_id: &FolderId, msg: &ChatMessage, ring: &RoomKeyRing) -> Option<RoomPlaintext> {
+        if msg.kind != MessageKind::Encrypted {
+            return None;
+        }
+        let env = EncryptedChatBody::from_bytes(&msg.body).ok()?;
+        let bytes = env.open_message(room_id, ring, &msg.author, &msg.id)?;
+        RoomPlaintext::from_bytes(&bytes).ok()
+    }
+
+    fn effective_kind(&self) -> MessageKind {
+        self.plain.as_ref().map_or(self.msg.kind, |p| p.kind)
+    }
+
+    fn effective_text(&self) -> Option<&str> {
+        match &self.plain {
+            Some(p) => match p.kind {
+                MessageKind::Text | MessageKind::Json | MessageKind::Topic => std::str::from_utf8(&p.body).ok(),
+                _ => None,
+            },
+            None => self.msg.text(),
+        }
+    }
+
+    fn effective_reply_to(&self) -> Option<[u8; 16]> {
+        self.plain.as_ref().map_or(self.msg.reply_to, |p| p.reply_to)
+    }
+
+    fn effective_topic(&self) -> Option<[u8; 16]> {
+        self.plain.as_ref().map_or(self.msg.topic, |p| p.topic)
+    }
+
+    fn effective_agent(&self) -> Option<&str> {
+        self.plain.as_ref().map_or(self.msg.agent.as_deref(), |p| p.agent.as_deref())
+    }
+
+    fn effective_attachments(&self) -> Option<Attachments> {
+        match &self.plain {
+            Some(p) => {
+                if p.kind != MessageKind::Text || p.extra.is_empty() {
+                    None
+                } else {
+                    Attachments::from_extra(&p.extra, p.body.len())
+                }
+            }
+            None => attachments_of(&self.msg),
+        }
+    }
+
+    fn is_locked(&self) -> bool {
+        self.msg.kind == MessageKind::Encrypted && self.plain.is_none()
+    }
+
+    fn is_note(&self) -> bool {
+        if self.effective_kind() != MessageKind::Text {
+            return false;
+        }
+        let Some(t) = self.effective_text() else { return false };
+        is_note_text(t)
+    }
 }
 
 /// A topic of a channel: made by a topic message.
@@ -408,6 +501,7 @@ fn shown_at(msg: &ChatMessage, received_ms: u64) -> u64 {
 
 /// A channel's messages on this device: all in memory (at most [`MAX_BYTES`]), appended to a file.
 pub(crate) struct Store {
+    room_id: FolderId,
     path: PathBuf,
     msgs: BTreeMap<Key, Stored>,
     ids: HashMap<[u8; 16], Key>,
@@ -430,8 +524,9 @@ pub(crate) struct Store {
 impl Store {
     /// Opens (or starts) the store at `path`, its records sealed by `seal`. A damaged tail (a write cut off) is
     /// dropped, and so are records that do not open (sealed with a key that is gone).
-    pub(crate) fn open(path: PathBuf, cap: (usize, usize), seal: Sealer) -> io::Result<Store> {
+    pub(crate) fn open(room_id: FolderId, path: PathBuf, cap: (usize, usize), seal: Sealer, ring: &RoomKeyRing) -> io::Result<Store> {
         let mut s = Store {
+            room_id,
             journal: Arc::new(Journal::new(path.clone())),
             path,
             msgs: BTreeMap::new(),
@@ -476,7 +571,7 @@ impl Store {
             let rr = &mut Reader::new(&rec);
             match (rr.varint("received"), ChatMessage::read(rr)) {
                 (Ok(received), Ok(msg)) => {
-                    s.put(msg, received);
+                    s.put(msg, received, ring);
                 }
                 _ => damaged = true,
             }
@@ -488,26 +583,65 @@ impl Store {
         Ok(s)
     }
 
-    /// The attachments of the kept messages, and which images the budget holds (newest first).
-    fn index_images(&mut self) {
-        self.index = Index::build(self.msgs.values().rev().filter_map(|st| attachments_of(&st.msg).map(|a| (a, st.msg.author))), crate::blobs::CHANNEL_BUDGET);
+    /// Re-attempts decryption of any locked encrypted messages after a new room epoch key arrives.
+    /// Returns `(newly_decrypted_messages, has_attachments)` so callers can replay delivery events exactly once.
+    /// Advances `received_ms` on newly unlocked messages so late-unlocked messages never fall behind an already
+    /// advanced agent unread cursor (`agent_read`).
+    pub(crate) fn decrypt_all(&mut self, ring: &RoomKeyRing) -> (Vec<ChatMessage>, bool) {
+        let mut newly_decrypted = Vec::new();
+        let mut has_attachments = false;
+        let now = now_ms();
+        for (k, st) in &mut self.msgs {
+            if st.msg.kind == MessageKind::Encrypted && st.plain.is_none()
+                && let Some(plain) = Stored::decrypt(&self.room_id, &st.msg, ring)
+            {
+                let unlocked_at = now.max(self.last_received_ms + 1);
+                self.last_received_ms = unlocked_at;
+                st.received_ms = unlocked_at;
+                if plain.kind == MessageKind::Topic
+                    && let Ok(title) = std::str::from_utf8(&plain.body)
+                {
+                    self.topics.insert(st.msg.id, TopicMeta { title: title.to_string(), author: st.msg.author, created_ms: k.0 });
+                }
+                if !plain.extra.is_empty() {
+                    has_attachments = true;
+                }
+                st.plain = Some(plain);
+                newly_decrypted.push(st.msg.clone());
+            }
+        }
+        if !newly_decrypted.is_empty() {
+            self.index_images();
+            self.journal.rewrite(self.whole());
+        }
+        (newly_decrypted, has_attachments)
     }
 
-    fn put(&mut self, msg: ChatMessage, received_ms: u64) -> bool {
+    /// The attachments of the kept messages, and which images the budget holds (newest first).
+    fn index_images(&mut self) {
+        self.index = Index::build(
+            self.msgs.values().rev().filter_map(|st| st.effective_attachments().map(|a| (a, st.msg.author))),
+            crate::blobs::CHANNEL_BUDGET,
+        );
+    }
+
+    fn put(&mut self, msg: ChatMessage, received_ms: u64, ring: &RoomKeyRing) -> bool {
         if self.ids.contains_key(&msg.id) || self.seqs.get(&msg.author).is_some_and(|q| q.contains(&msg.seq)) {
             return false;
         }
         let key = (shown_at(&msg, received_ms), msg.seq, msg.id);
-        if msg.kind == MessageKind::Topic
-            && let Some(title) = msg.text()
+        let plain = Stored::decrypt(&self.room_id, &msg, ring);
+        let stored = Stored { msg, received_ms, plain };
+        if stored.effective_kind() == MessageKind::Topic
+            && let Some(title) = stored.effective_text()
         {
-            self.topics.insert(msg.id, TopicMeta { title: title.to_string(), author: msg.author, created_ms: key.0 });
+            self.topics.insert(stored.msg.id, TopicMeta { title: title.to_string(), author: stored.msg.author, created_ms: key.0 });
         }
-        self.ids.insert(msg.id, key);
-        self.seqs.entry(msg.author).or_default().insert(msg.seq);
-        self.bytes += msg.body.len() + msg.extra.len() + 160;
+        self.ids.insert(stored.msg.id, key);
+        self.seqs.entry(stored.msg.author).or_default().insert(stored.msg.seq);
+        self.bytes += stored.msg.body.len() + stored.msg.extra.len() + 160;
         self.last_received_ms = self.last_received_ms.max(received_ms);
-        self.msgs.insert(key, Stored { msg, received_ms });
+        self.msgs.insert(key, stored);
         true
     }
 
@@ -555,29 +689,42 @@ impl Store {
         crate::journal::write_whole(&self.path, &self.whole())
     }
 
-    /// Keeps a message (checked by the caller) and queues its write ([`Self::journal`]; the caller writes it once it
-    /// let the store go). False when it is known already, or older than what is kept.
-    pub(crate) fn insert(&mut self, msg: ChatMessage, received_ms: u64) -> bool {
+    /// Keeps a message (checked by the caller) and queues its write; returns `(inserted, decrypted, has_attachments)`.
+    /// Callers inserting a batch can pass `reindex = false` and call `index_images()` once at the end.
+    pub(crate) fn insert_with_index(&mut self, msg: ChatMessage, received_ms: u64, ring: &RoomKeyRing, reindex: bool) -> (bool, bool, bool) {
         if self.floor_at_ms != 0 && msg.at_ms < self.floor_at_ms {
-            return false;
+            return (false, false, false);
         }
         // Each arrival after the last one, even within one millisecond.
         let received_ms = received_ms.max(self.last_received_ms + 1);
         let rec = self.record(&msg, received_ms);
-        let images = !msg.extra.is_empty();
-        if !self.put(msg, received_ms) {
-            return false;
+        let (decrypted, plain_has_att) = if msg.kind == MessageKind::Encrypted {
+            match Stored::decrypt(&self.room_id, &msg, ring) {
+                Some(p) => (true, !p.extra.is_empty()),
+                None => (false, false),
+            }
+        } else {
+            (true, !msg.extra.is_empty())
+        };
+        if !self.put(msg, received_ms, ring) {
+            return (false, false, false);
         }
         if self.prune() {
-            self.index_images();
+            if reindex {
+                self.index_images();
+            }
             self.journal.rewrite(self.whole());
         } else {
-            if images {
+            if reindex && plain_has_att {
                 self.index_images();
             }
             self.journal.append(rec);
         }
-        true
+        (true, decrypted, plain_has_att)
+    }
+
+    pub(crate) fn insert(&mut self, msg: ChatMessage, received_ms: u64, ring: &RoomKeyRing) -> bool {
+        self.insert_with_index(msg, received_ms, ring, true).0
     }
 
     /// What this device holds, for a peer.
@@ -631,14 +778,16 @@ impl Store {
     }
 
     /// The topic a message shows under: its own if this device knows it, else General (`None`).
-    fn topic_of(&self, m: &ChatMessage) -> Option<[u8; 16]> {
-        m.topic.filter(|t| self.topics.contains_key(t))
+    fn topic_of(&self, s: &Stored) -> Option<[u8; 16]> {
+        s.effective_topic().filter(|t| self.topics.contains_key(t))
     }
 
-    /// The messages shown under `topic` (`None`: General), in order; topic messages themselves are rows, not
-    /// messages.
+    /// The messages shown under `topic` (`None`: General), in order; topic messages and locked undecrypted
+    /// ciphertexts are hidden until decrypted.
     fn shown_in(&self, topic: Option<[u8; 16]>) -> impl DoubleEndedIterator<Item = (&Key, &Stored)> {
-        self.msgs.iter().filter(move |(_, s)| s.msg.kind != MessageKind::Topic && self.topic_of(&s.msg) == topic)
+        self.msgs
+            .iter()
+            .filter(move |(_, s)| !s.is_locked() && s.effective_kind() != MessageKind::Topic && self.topic_of(s) == topic)
     }
 
     /// Messages of others under `topic` after `read`, and the newest one's key. A mail's note (a seen receipt, a
@@ -646,7 +795,7 @@ impl Store {
     fn unread_in(&self, topic: Option<[u8; 16]>, read: Key, me: &[u8; 32]) -> (u32, Option<Key>) {
         let mut n = 0;
         let mut last = None;
-        for (k, s) in self.shown_in(topic).filter(|(_, s)| !is_note(&s.msg)) {
+        for (k, s) in self.shown_in(topic).filter(|(_, s)| !s.is_note()) {
             last = Some(*k);
             if *k > read && s.msg.author != *me {
                 n += 1;
@@ -658,10 +807,10 @@ impl Store {
 
 /// Keeps a message in `store` and writes it once the store is let go ([`ChannelShared::keep`]).
 /// `Err`: it is kept here but could not be saved (the sender is told).
-fn keep_in(store: &Mutex<Store>, msg: ChatMessage, received_ms: u64) -> io::Result<bool> {
+fn keep_in(store: &Mutex<Store>, msg: ChatMessage, received_ms: u64, ring: &RoomKeyRing) -> io::Result<bool> {
     let (kept, journal, upto) = {
         let mut s = lock(store);
-        let kept = s.insert(msg, received_ms);
+        let kept = s.insert(msg, received_ms, ring);
         (kept, s.journal.clone(), s.journal.queued())
     };
     write_through(store, &journal, upto)?;
@@ -692,6 +841,10 @@ pub(crate) fn attachments_of(m: &ChatMessage) -> Option<Attachments> {
 /// A mail's bookkeeping (§7G.8, §7G.9): a text whose `---` header has `mail:` and `type: tag`, `seen` or `hook`.
 pub fn is_note(m: &ChatMessage) -> bool {
     let Some(t) = m.text().filter(|_| m.kind == MessageKind::Text) else { return false };
+    is_note_text(t)
+}
+
+fn is_note_text(t: &str) -> bool {
     let Some(head) = t.strip_prefix("---\n").or_else(|| t.strip_prefix("---\r\n")).and_then(|r| r.split("\n---").next()) else { return false };
     let field = |name: &str| {
         head.lines().find_map(|l| l.split_once(':').filter(|(k, _)| k.trim().eq_ignore_ascii_case(name)).map(|(_, v)| v.trim().to_ascii_lowercase()))
@@ -777,7 +930,7 @@ impl SyncHandle {
     pub(crate) fn channel_preview(&self, id: &FolderId, hash: &[u8; 32]) -> Vec<u8> {
         let Ok(c) = self.channel(id) else { return Vec::new() };
         let store = lock(&c.store);
-        store.msgs.values().rev().filter_map(|s| attachments_of(&s.msg)).flat_map(|a| a.refs).find(|r| r.hash == *hash).map(|r| r.thumb).unwrap_or_default()
+        store.msgs.values().rev().filter_map(|s| s.effective_attachments()).flat_map(|a| a.refs).find(|r| r.hash == *hash).map(|r| r.thumb).unwrap_or_default()
     }
 
     /// Opens a configured channel.
@@ -795,21 +948,35 @@ impl SyncHandle {
             }
         };
         let invite = match self.inner.secrets.get(&crate::roles::invite_name(&id))? {
-            Some(b) => String::from_utf8(b).ok().and_then(|t| InviteLink::parse_chat(&t).ok()),
+            Some(b) => String::from_utf8(b).ok().and_then(|t| InviteLink::parse_any(&t).ok().map(|(l, _)| l)),
             None => None,
         };
         let links: BTreeMap<[u8; 16], String> = match self.inner.secrets.get(&crate::roles::links_name(&id))? {
-            Some(b) => String::from_utf8_lossy(&b).lines().filter_map(|l| InviteLink::parse_chat(l).ok().map(|k| (k.invite.id, l.to_string()))).collect(),
+            Some(b) => String::from_utf8_lossy(&b).lines().filter_map(|l| InviteLink::parse_any(l).ok().map(|(k, _)| (k.invite.id, l.to_string()))).collect(),
             None => BTreeMap::new(),
         };
         let members_path = self.members_path(&id);
         let membership = crate::roles::load(&members_path, pk)?;
+        let mut ring = crate::roles::load_room_keys(&*self.inner.secrets, &id);
+        let me = *self.inner.ctx.key.public_key();
+        let my_xsec = secret_of(&self.inner.ctx.key);
+        if ring.sync_from_membership(&id, &membership, &me, &my_xsec) {
+            crate::roles::save_room_keys(&*self.inner.secrets, &id, &ring);
+        }
+        let initial_name = membership
+            .sub_chat()
+            .and_then(|sc| {
+                let parent_id = FolderId::of_public_key(&sc.parent_pk);
+                EncryptedChatBody::from_bytes(sc.encrypted_title).ok()?.open_title(&id, &parent_id, &ring)
+            })
+            .unwrap_or_else(|| e.name.clone());
         let path = self.chat_path(&id);
         let seal = Sealer::load(&*self.inner.secrets, &channel_key_name(&id), MAGIC)?;
-        let store = tokio::task::spawn_blocking(move || Store::open(path, (MAX_MESSAGES, MAX_BYTES), seal)).await.map_err(io::Error::other)??;
+        let open_ring = ring.clone();
+        let store = tokio::task::spawn_blocking(move || Store::open(id, path, (MAX_MESSAGES, MAX_BYTES), seal, &open_ring)).await.map_err(io::Error::other)??;
         let blobs = Blobs::new(Blobs::dir_of(&self.inner.dir, &id.to_string()), Sealer::load(&*self.inner.secrets, &channel_key_name(&id), crate::blobs::AAD)?);
         let files = Files::open(Files::dir_of(&self.inner.dir, &id.to_string()), Sealer::load(&*self.inner.secrets, &channel_key_name(&id), crate::files::AAD)?);
-        let space = Arc::new(Space::new(id, SpaceKind::Channel, FolderKey::Member(pk), secret, membership, members_path, invite, links, e.name.clone()));
+        let space = Arc::new(Space::new(id, SpaceKind::Channel, FolderKey::Member(pk), secret, membership, members_path, invite, links, initial_name));
         crate::devices::mark_following(&self.inner.ctx, &space);
         let ch = Arc::new(ChannelShared {
             space,
@@ -820,6 +987,8 @@ impl SyncHandle {
             blobs,
             files,
             order: Mutex::new(()),
+            quick_send: Mutex::new(e.quick_send.clone()),
+            key_ring: Mutex::new(ring),
         });
         {
             let mut members = ch.members.write().unwrap_or_else(|e| e.into_inner());
@@ -840,7 +1009,8 @@ impl SyncHandle {
             }
         }
         self.learn_from_link(&ch);
-        self.inner.ctx.registry.add_channel(ch);
+        self.inner.ctx.registry.add_channel(ch.clone());
+        crate::blind::try_unwrap_missing_blobs(&self.inner.ctx, &ch);
         self.inner.wake_dialer.notify_one();
         self.inner.lan.wake.notify_one();
         self.offer_channel(id).await;
@@ -861,7 +1031,7 @@ impl SyncHandle {
         }
     }
 
-    fn save_channel(&self, entry: ChannelEntry) -> Result<(), SyncError> {
+    pub(crate) fn save_channel(&self, entry: ChannelEntry) -> Result<(), SyncError> {
         {
             let mut cfg = lock(&self.inner.cfg);
             cfg.channels.retain(|c| c.id != entry.id);
@@ -875,22 +1045,261 @@ impl SyncHandle {
     /// agent's channel is), else No (the app's default for the user's). Changed later with [`Self::chat_set_agents`].
     pub async fn chat_new(&self, name: &str, agents: bool) -> Result<ChannelStatus, SyncError> {
         let name = clean_name(name).ok_or_else(|| invalid("a channel needs a name"))?;
-        let secret = FolderSecret::generate(&mut ring::rand::SystemRandom::new()).map_err(io::Error::other)?;
+        let mut rng = ring::rand::SystemRandom::new();
+        let secret = FolderSecret::generate(&mut rng).map_err(io::Error::other)?;
         let id = FolderId::of_public_key(secret.public_key());
         let me = *self.inner.ctx.key.public_key();
+        let my_xpk = public_of(&secret_of(&self.inner.ctx.key));
         let mut m = Membership::new(*secret.public_key());
         let now = now_s();
-        m.add([Statement::by_owner(&secret, Body::Grant { device: me, role: Role::Owner, serial: 1, at_s: now, invite: None })]);
+        m.add([
+            Statement::by_owner(&secret, Body::Grant { device: me, role: Role::Owner, serial: 1, at_s: now, invite: None }),
+            Statement::by_device(&self.inner.ctx.key, &id, Body::MemberKey { x25519: my_xpk, serial: 1, at_s: now }),
+        ]);
+        let mut ring = RoomKeyRing::new();
+        let (_, _, key_stmts) = ring
+            .rotate_as_owner(&secret, &[(me, my_xpk)], &mut rng)
+            .map_err(|e| invalid(format!("could not create channel encryption key: {e}")))?;
+        m.add(key_stmts);
         // No needs no statement: a channel without one is closed to agents.
         if agents {
             m.add([Statement::by_owner(&secret, Body::Agents { open: true, serial: 1, at_s: now })]);
         }
         crate::roles::save(&self.members_path(&id), &m)?;
         self.inner.secrets.put(&crate::roles::secret_name(&id), secret.as_bytes())?;
+        crate::roles::save_room_keys(&*self.inner.secrets, &id, &ring);
         let entry = ChannelEntry { id: id.to_string(), channel_pk: hex(secret.public_key()), name, ..ChannelEntry::default() };
         self.save_channel(entry.clone())?;
         self.open_channel(&entry).await?;
         self.channel_status(&id).ok_or(SyncError::NotFound)
+    }
+
+    /// Creates a creator-owned private encrypted sub-chat inside `parent_id`, selecting approved members directly
+    /// from `parent_id`'s membership (no manual invite links required). Only selected members receive the sub-chat's
+    /// epoch 1 encryption key; its title is encrypted under that key.
+    pub async fn chat_new_subchat(
+        &self,
+        parent_id: &FolderId,
+        title: &str,
+        member_device_ids: &[String],
+        agents: bool,
+    ) -> Result<ChannelStatus, SyncError> {
+        let title = clean_name(title).ok_or_else(|| invalid("a sub-chat needs a title"))?;
+        let parent = self.channel(parent_id)?;
+        let me = *self.inner.ctx.key.public_key();
+        if parent.role_of(&me).is_none() {
+            return Err(invalid(concat!("this ", seedwell_platform::computer!(), " is not a member of the channel")));
+        }
+        let my_xpk = public_of(&secret_of(&self.inner.ctx.key));
+        let mut selected: std::collections::BTreeMap<[u8; 32], [u8; 32]> = std::collections::BTreeMap::new();
+        selected.insert(me, my_xpk);
+        let parent_pk = *parent.public.public_key();
+        {
+            let pm = parent.membership.read().unwrap_or_else(|e| e.into_inner());
+            for raw_id in member_device_ids {
+                let wanted: DeviceId = raw_id.trim().parse().map_err(|_| invalid(format!("unknown device id: {raw_id}")))?;
+                if wanted == self.inner.ctx.me {
+                    continue;
+                }
+                let Some((&member_pk, _)) = pm.members().find(|(pk, _)| DeviceId::of_public_key(pk) == wanted) else {
+                    return Err(invalid(format!("{raw_id} is not a member of this channel")));
+                };
+                let xpk = pm
+                    .member_x25519(&member_pk)
+                    .or_else(|| {
+                        self.inner
+                            .ctx
+                            .registry
+                            .peer(&wanted)
+                            .and_then(|p| (*lock(&p.direct_key)).filter(|dk| dk.device == member_pk).map(|dk| dk.x25519))
+                    })
+                    .ok_or_else(|| invalid(format!("{raw_id} has not published an encryption key yet")))?;
+                selected.insert(member_pk, xpk);
+            }
+        }
+        let mut rng = ring::rand::SystemRandom::new();
+        let secret = FolderSecret::generate(&mut rng).map_err(io::Error::other)?;
+        let sub_id = FolderId::of_public_key(secret.public_key());
+        let mut m = Membership::new(*secret.public_key());
+        let now = now_s();
+        let mut serial = 1u64;
+        m.add([Statement::by_owner(
+            &secret,
+            Body::Grant { device: me, role: Role::Owner, serial, at_s: now, invite: None },
+        )]);
+        for &member_pk in selected.keys() {
+            if member_pk == me {
+                continue;
+            }
+            serial += 1;
+            m.add([Statement::by_owner(
+                &secret,
+                Body::Grant { device: member_pk, role: Role::ReadWrite, serial, at_s: now, invite: None },
+            )]);
+        }
+        m.add([Statement::by_device(&self.inner.ctx.key, &sub_id, Body::MemberKey { x25519: my_xpk, serial: 1, at_s: now })]);
+        let approved: Vec<([u8; 32], [u8; 32])> = selected.into_iter().collect();
+        let mut ring = RoomKeyRing::new();
+        let (ep1, k1, key_stmts) = ring.rotate_as_owner(&secret, &approved, &mut rng).map_err(|e| invalid(e.to_string()))?;
+        m.add(key_stmts);
+        let title_nonce: [u8; 12] = array(&mut rng).map_err(io::Error::other)?;
+        let encrypted_title = EncryptedChatBody::seal_title(&sub_id, parent_id, ep1, &k1, title_nonce, &title).to_bytes();
+        let creator_sig = seedwell_sync_proto::room_crypto::sign_subchat_binding(&self.inner.ctx.key, &sub_id, parent_id);
+        m.add([Statement::by_owner(
+            &secret,
+            Body::SubChat { parent_pk, creator: me, creator_sig, epoch: ep1, encrypted_title },
+        )]);
+        if agents {
+            m.add([Statement::by_owner(&secret, Body::Agents { open: true, serial: 1, at_s: now })]);
+        }
+        crate::roles::save(&self.members_path(&sub_id), &m)?;
+        self.inner.secrets.put(&crate::roles::secret_name(&sub_id), secret.as_bytes())?;
+        crate::roles::save_room_keys(&*self.inner.secrets, &sub_id, &ring);
+        let entry = ChannelEntry { id: sub_id.to_string(), channel_pk: hex(secret.public_key()), name: title, ..ChannelEntry::default() };
+        self.save_channel(entry.clone())?;
+        self.open_channel(&entry).await?;
+        let stmts: Vec<Statement> = m.statements().cloned().collect();
+        crate::blind::deposit_subchat_invites(&self.inner.ctx, *parent_id, *secret.public_key(), &stmts, &approved)?;
+        self.channel_status(&sub_id).ok_or(SyncError::NotFound)
+    }
+
+    /// Adds a member from the parent channel into an existing creator-owned private sub-chat `sub_id`, wrapping
+    /// the current active epoch key for them and depositing an encrypted invitation into the parent channel's
+    /// blind storage (so they receive it even if this owner goes offline).
+    pub async fn chat_subchat_add_member(&self, sub_id: &FolderId, member_device_id: &str) -> Result<(), SyncError> {
+        let sub = self.channel(sub_id)?;
+        let me = *self.inner.ctx.key.public_key();
+        let parent_id = {
+            let m = sub.membership.read().unwrap_or_else(|e| e.into_inner());
+            if m.signing_authority() != Some(me) {
+                return Err(invalid("only the owner of this private chat can add members"));
+            }
+            let Some(sc) = m.sub_chat() else {
+                return Err(invalid("this channel is not a private sub-chat"));
+            };
+            FolderId::of_public_key(&sc.parent_pk)
+        };
+        let parent = self.channel(&parent_id)?;
+        let wanted: DeviceId = member_device_id.trim().parse().map_err(|_| invalid(format!("unknown device id: {member_device_id}")))?;
+        let (member_pk, member_xpk) = {
+            let pm = parent.membership.read().unwrap_or_else(|e| e.into_inner());
+            let Some((&pk, _)) = pm.members().find(|(pk, _)| DeviceId::of_public_key(pk) == wanted) else {
+                return Err(invalid(format!("{member_device_id} is not a member of the parent channel")));
+            };
+            let xpk = pm
+                .member_x25519(&pk)
+                .or_else(|| {
+                    self.inner
+                        .ctx
+                        .registry
+                        .peer(&wanted)
+                        .and_then(|p| (*lock(&p.direct_key)).filter(|dk| dk.device == pk).map(|dk| dk.x25519))
+                })
+                .ok_or_else(|| invalid(format!("{member_device_id} has not published an encryption key yet")))?;
+            (pk, xpk)
+        };
+        let (sub_pk, stmts_snapshot) = {
+            // Strict lock order: order -> saving -> membership -> key_ring (matches remove_and_rotate).
+            let _order = lock(&sub.order);
+            let _turn = lock(&sub.saving);
+            let Some(secret) = sub.secret.read().unwrap_or_else(|e| e.into_inner()).clone() else {
+                return Err(invalid("missing owner key"));
+            };
+            let mut next = sub.membership.read().unwrap_or_else(|e| e.into_inner()).clone();
+            if next.signing_authority() != Some(me) {
+                return Err(invalid("only the owner of this private chat can add members"));
+            }
+            let latest_epoch = next.latest_room_key_epoch();
+            let Some(active_key) = lock(&sub.key_ring).key_for(latest_epoch).cloned() else {
+                return Err(invalid("missing active encryption key"));
+            };
+            let mut rng = ring::rand::SystemRandom::new();
+            let eph: [u8; 32] = array(&mut rng).map_err(io::Error::other)?;
+            let (ephemeral, wrapped) = seedwell_sync_proto::room_crypto::wrap_room_key(sub_id, latest_epoch, &active_key, &member_pk, &member_xpk, eph)
+                .map_err(|e| invalid(format!("could not wrap encryption key: {e}")))?;
+            let serial = next.next_serial();
+            next.add([
+                Statement::by_owner(&secret, Body::Grant { device: member_pk, role: Role::ReadWrite, serial, at_s: now_s(), invite: None }),
+                Statement::by_owner(
+                    &secret,
+                    Body::RoomKey { epoch: latest_epoch, member: member_pk, member_x25519: member_xpk, ephemeral, wrapped },
+                ),
+            ]);
+            crate::roles::save(&sub.members_path, &next)?;
+            *sub.membership.write().unwrap_or_else(|e| e.into_inner()) = next.clone();
+            (*secret.public_key(), next.statements().cloned().collect::<Vec<_>>())
+        };
+        self.spawn_changed(&sub.space);
+        crate::blind::deposit_subchat_invites(&self.inner.ctx, parent_id, sub_pk, &stmts_snapshot, &[(member_pk, member_xpk)])?;
+        Ok(())
+    }
+
+    /// Accepts a verified per-recipient [`SubChatInviteEnvelope`] received via parent channel `scope`'s blind
+    /// storage: merges membership, decrypts the sub-chat's title, opens the channel locally, and replays any
+    /// blind-hosted messages/attachments already queued in `scope`.
+    pub(crate) async fn accept_subchat_invite(&self, scope: FolderId, env: seedwell_sync_proto::blind::SubChatInviteEnvelope) {
+        if self.inner.ctx.registry.channel(&scope).is_none() {
+            return;
+        }
+        let sub_id = FolderId::of_public_key(&env.sub_channel_pk);
+        if let Some(existing) = self.inner.ctx.registry.channel(&sub_id) {
+            if crate::roles::add(&existing.space, env.statements) {
+                crate::roles::changed(&self.inner.ctx, &existing.space).await;
+            }
+            crate::blind::replay_subchat(&self.inner.ctx, scope, &existing).await;
+            return;
+        }
+        let me = *self.inner.ctx.key.public_key();
+        let my_xsec = secret_of(&self.inner.ctx.key);
+        let mut m = Membership::new(env.sub_channel_pk);
+        m.add(env.statements);
+        let Some(sc) = m.sub_chat() else { return };
+        if FolderId::of_public_key(&sc.parent_pk) != scope || m.role(&me).is_none() {
+            return;
+        }
+        // Respect a durable leave marker: ignore old blind invitations replayed by peers unless the owner issued a
+        // newer grant serial after this device left.
+        let grant_serial = highest_owner_grant_serial(&m, &me);
+        if let Some(left_serial) = lock(&self.inner.cfg).left_subchats.get(&sub_id.to_string()).copied()
+            && grant_serial <= left_serial
+        {
+            return;
+        }
+        let mut ring = RoomKeyRing::new();
+        for grant in m.room_keys_for(&me) {
+            if let Some(k) = seedwell_sync_proto::room_crypto::unwrap_room_key(
+                &sub_id,
+                grant.epoch,
+                &grant.member,
+                &grant.member_x25519,
+                &grant.ephemeral,
+                grant.wrapped,
+                &me,
+                &my_xsec,
+            ) {
+                ring.insert(grant.epoch, k);
+            }
+        }
+        let title = EncryptedChatBody::from_bytes(sc.encrypted_title)
+            .ok()
+            .and_then(|enc| enc.open_title(&sub_id, &scope, &ring))
+            .and_then(|t| clean_name(&t))
+            .unwrap_or_else(|| "Private Chat".into());
+        if crate::roles::save(&self.members_path(&sub_id), &m).is_err() {
+            return;
+        }
+        crate::roles::save_room_keys(&*self.inner.secrets, &sub_id, &ring);
+        lock(&self.inner.cfg).left_subchats.remove(&sub_id.to_string());
+        let entry = ChannelEntry { id: sub_id.to_string(), channel_pk: hex(&env.sub_channel_pk), name: title, ..ChannelEntry::default() };
+        if self.save_channel(entry.clone()).is_err() {
+            return;
+        }
+        if self.open_channel(&entry).await.is_ok()
+            && let Some(sub) = self.inner.ctx.registry.channel(&sub_id)
+        {
+            crate::roles::changed(&self.inner.ctx, &sub.space).await;
+            crate::blind::replay_subchat(&self.inner.ctx, scope, &sub).await;
+        }
     }
 
     /// Joins a channel with its invitation link. It waits until one of its owners or admins is online and admits
@@ -922,6 +1331,10 @@ impl SyncHandle {
         self.skip_if_followed(id);
         let known = lock(&self.inner.cfg).channels.iter().any(|c| c.id == id.to_string());
         let gone = self.inner.ctx.registry.remove_channel(id);
+        let left_subchat_serial = gone.as_ref().and_then(|c| {
+            let m = c.membership.read().unwrap_or_else(|e| e.into_inner());
+            m.sub_chat().map(|_| highest_owner_grant_serial(&m, self.inner.ctx.key.public_key()))
+        });
         if let Some(c) = &gone {
             c.files.close();
             let journal = lock(&c.store).journal.clone();
@@ -933,22 +1346,44 @@ impl SyncHandle {
         for p in self.inner.ctx.registry.peers() {
             p.folders.write().unwrap_or_else(|e| e.into_inner()).remove(id);
         }
-        lock(&self.inner.cfg).channels.retain(|c| c.id != id.to_string());
+        {
+            let mut cfg = lock(&self.inner.cfg);
+            cfg.channels.retain(|c| c.id != id.to_string());
+            if let Some(serial) = left_subchat_serial {
+                let entry = cfg.left_subchats.entry(id.to_string()).or_insert(0);
+                *entry = (*entry).max(serial);
+            }
+        }
         self.save_config()?;
-        for name in [crate::roles::secret_name(id), crate::roles::invite_name(id), crate::roles::links_name(id), channel_key_name(id)] {
+        for name in [
+            crate::roles::secret_name(id),
+            crate::roles::invite_name(id),
+            crate::roles::links_name(id),
+            crate::roles::room_keys_name(id),
+            channel_key_name(id),
+        ] {
             self.inner.secrets.delete(&name)?;
         }
         let _ = std::fs::remove_file(self.members_path(id));
         let _ = std::fs::remove_file(self.chat_path(id));
         let _ = std::fs::remove_dir_all(Blobs::dir_of(&self.inner.dir, &id.to_string()));
         let _ = std::fs::remove_dir_all(Files::dir_of(&self.inner.dir, &id.to_string()));
+        self.inner.ctx.blind.remove_scope(id);
         self.forget_strangers();
         Ok(())
     }
 
     /// Every channel on this device, by name. Never waits for anything slow.
     pub fn chat_channels(&self) -> Vec<ChannelStatus> {
-        let mut out: Vec<ChannelStatus> = self.inner.ctx.registry.channels().iter().map(|c| self.status_of_channel(c)).collect();
+        let mut out: Vec<ChannelStatus> = self
+            .inner
+            .ctx
+            .registry
+            .channels()
+            .iter()
+            .filter(|c| lock(&c.quick_send).is_none())
+            .map(|c| self.status_of_channel(c))
+            .collect();
         out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then_with(|| a.id.cmp(&b.id)));
         out
     }
@@ -961,10 +1396,29 @@ impl SyncHandle {
     fn status_of_channel(&self, c: &ChannelShared) -> ChannelStatus {
         crate::shared::note_status();
         let me = *self.inner.ctx.key.public_key();
-        let (role, share_until, members, expired) = {
+        let is_quick_send = lock(&c.quick_send).is_some();
+        let (role, share_until, members, expired, parent_channel_id, latest_epoch, parent_removed_members) = {
             let m = c.membership.read().unwrap_or_else(|e| e.into_inner());
-            (m.role(&me), m.share_until(), m.members().count() as u32, m.expired(&me))
+            let parent_id = m.sub_chat().map(|sc| FolderId::of_public_key(&sc.parent_pk));
+            let latest_epoch = m.latest_room_key_epoch();
+            let role = m.role(&me);
+            let removed_from_parent = if role == Some(Role::Owner)
+                && let Some(pid) = parent_id
+                && let Some(parent_ch) = self.inner.ctx.registry.channel(&pid)
+            {
+                let pm = parent_ch.membership.read().unwrap_or_else(|e| e.into_inner());
+                m.members()
+                    .filter(|(pk, _)| **pk != me && pm.role(pk).is_none())
+                    .map(|(pk, _)| DeviceId::of_public_key(pk).to_string())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            (role, m.share_until(), m.members().count() as u32, m.expired(&me), parent_id.map(|p| p.to_string()), latest_epoch, removed_from_parent)
         };
+        // Protocol 5: every non-Quick-Send channel is encrypted by policy, even before RoomKey statements arrive.
+        let encrypted = !is_quick_send;
+        let waiting_for_key = encrypted && role.is_some() && (latest_epoch == 0 || lock(&c.key_ring).key_for(latest_epoch).is_none());
         let joining = lock(&c.invite).is_some() || c.following.load(std::sync::atomic::Ordering::SeqCst);
         let refused = lock(&c.notes).refused.clone();
         let error = match (role, joining) {
@@ -1006,6 +1460,10 @@ impl SyncHandle {
             waiting: away.waiting().filter(|_| role.is_some()),
             gone: away.removable(),
             group: Some(s.group).filter(|g| !g.is_empty()),
+            parent_channel_id,
+            encrypted,
+            waiting_for_key,
+            parent_removed_members,
         }
     }
 
@@ -1053,7 +1511,8 @@ impl SyncHandle {
             .msgs
             .range((start, std::ops::Bound::Unbounded))
             .map(|(_, s)| s)
-            .filter(|s| topic.is_none_or(|t| s.msg.kind != MessageKind::Topic && store.topic_of(&s.msg) == t))
+            .filter(|s| !s.is_locked())
+            .filter(|s| topic.is_none_or(|t| s.effective_kind() != MessageKind::Topic && store.topic_of(s) == t))
             .collect();
         let skip = last.map_or(0, |n| all.len().saturating_sub(n));
         Ok(all[skip..].iter().map(|s| info(&self.inner.ctx, &c, &store, s, &names)).collect())
@@ -1067,6 +1526,8 @@ impl SyncHandle {
         let c = self.channel(id)?;
         let names = self.names();
         let (out, newest, place) = {
+            // Strict lock order: read settings BEFORE acquiring store lock (matches chat_post).
+            let settings_snap = lock(&c.settings).agent_read.clone();
             let store = lock(&c.store);
             let topic = topic.map(|t| topic_id(&store, t)).transpose()?;
             let place = format!("{agent}\u{1f}{}", match topic {
@@ -1075,19 +1536,20 @@ impl SyncHandle {
                 Some(Some(t)) => hex(&t),
             });
             // The place is an arrival: a message that came in late from another device, though written earlier
-            // than one already given, still comes after it.
-            let from = lock(&c.settings).agent_read.get(&place).map(|k| k.0);
+            // than one already given, still comes after it. Locked ciphertext is excluded until decrypted.
+            let from = settings_snap.get(&place).map(|k| k.0);
             let mut there: Vec<&Stored> = store
                 .msgs
                 .values()
+                .filter(|s| !s.is_locked())
                 .filter(|s| from.is_none_or(|f| s.received_ms > f))
-                .filter(|s| topic.is_none_or(|t| s.msg.kind != MessageKind::Topic && store.topic_of(&s.msg) == t))
+                .filter(|s| topic.is_none_or(|t| s.effective_kind() != MessageKind::Topic && store.topic_of(s) == t))
                 .collect();
             there.sort_by_key(|s| (s.received_ms, s.msg.id));
             let me = *self.inner.ctx.key.public_key();
             // Not its own posts, and not a topic being made (a topic is not a message; the place still moves past it).
             let theirs: Vec<&Stored> =
-                there.iter().copied().filter(|s| s.msg.kind != MessageKind::Topic && !(s.msg.author == me && s.msg.agent.as_deref() == Some(agent))).collect();
+                there.iter().copied().filter(|s| s.effective_kind() != MessageKind::Topic && !(s.msg.author == me && s.effective_agent() == Some(agent))).collect();
             // A first look: the newest `last`, and the place moves to the end. Later: the oldest `last` after the
             // place, which moves only past what is given (nothing is skipped when more came than asked for).
             let arrival = |s: &&Stored| (s.received_ms, 0, [0; 16]);
@@ -1165,43 +1627,142 @@ impl SyncHandle {
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn chat_post(&self, id: &FolderId, topic: Option<&str>, kind: MessageKind, body: &str, reply_to: Option<&str>, agent: Option<&str>, extra: Vec<u8>) -> Result<MessageInfo, SyncError> {
+        self.chat_post_with_epoch(id, topic, kind, body, reply_to, agent, extra).await.map(|(info, _)| info)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn chat_post_with_epoch(&self, id: &FolderId, topic: Option<&str>, kind: MessageKind, body: &str, reply_to: Option<&str>, agent: Option<&str>, extra: Vec<u8>) -> Result<(MessageInfo, u32), SyncError> {
         let c = self.channel(id)?;
-        let topic = topic_id(&lock(&c.store), topic)?;
         let me = *self.inner.ctx.key.public_key();
-        if !c.may_post(&me) {
-            return Err(invalid(match c.role_of(&me) {
-                Some(_) => "Read only members of a channel cannot post",
-                None => concat!("this ", seedwell_platform::computer!(), " is not a member of the channel (yet)"),
-            }));
-        }
         if kind == MessageKind::Json && serde_json::from_str::<serde_json::Value>(body).is_err() {
             return Err(invalid("the message is not JSON"));
         }
-        let reply_to = match reply_to {
-            Some(r) => Some(message_id(&lock(&c.store), r).map_err(|_| invalid("no such message to reply to"))?),
-            None => None,
-        };
-        let msg = {
-            let mut s = lock(&c.settings);
-            let seq = s.seq.max(lock(&c.store).highest(&me)) + 1;
-            let draft = Draft { id: random_id(), seq, at_ms: now_ms(), reply_to, topic, agent: agent.map(str::to_string), kind, body: body.as_bytes().to_vec() };
-            let msg = ChatMessage::sign_with_extra(&self.inner.ctx.key, id, draft, extra).map_err(|e| invalid(e.to_string()))?;
-            s.seq = seq;
-            msg
-        };
         let received = now_ms();
-        let stored = c.keep(msg.clone(), received)?;
-        if !stored {
-            return Err(invalid("the message could not be kept"));
+        // Hold `c.order` across authorization check, reading active epoch, sealing, and inserting into `c.store`
+        // so posting cannot race with `remove_and_rotate` and seal under a stale pre-removal epoch.
+        // Strict lock order: order -> membership -> settings -> store -> key_ring.
+        let (msg, active_epoch, journal, upto, ring_to_save) = {
+            let _order = lock(&c.order);
+            let is_quick_send = lock(&c.quick_send).is_some();
+            let (role, active_epoch, my_grants) = {
+                let m = c.membership.read().unwrap_or_else(|e| e.into_inner());
+                let ep = if is_quick_send { 0 } else { m.latest_room_key_epoch() };
+                let grants: Vec<_> = if !is_quick_send && ep > 0 {
+                    m.room_keys_for(&me)
+                        .into_iter()
+                        .filter(|g| g.epoch == ep)
+                        .map(|g| (g.epoch, g.member, g.member_x25519, g.ephemeral, g.wrapped.to_vec()))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                (m.role(&me), ep, grants)
+            };
+            if !role.is_some_and(|r| r >= Role::ReadWrite) {
+                return Err(invalid(match role {
+                    Some(_) => "Read only members of a channel cannot post",
+                    None => concat!("this ", seedwell_platform::computer!(), " is not a member of the channel (yet)"),
+                }));
+            }
+            let encrypted_room = !is_quick_send;
+            let mut s = lock(&c.settings);
+            let mut store = lock(&c.store);
+            let topic = topic_id(&store, topic)?;
+            let reply_to = match reply_to {
+                Some(r) => Some(message_id(&store, r).map_err(|_| invalid("no such message to reply to"))?),
+                None => None,
+            };
+            let seq = s.seq.max(store.highest(&me)) + 1;
+            let msg_id = random_id();
+            let mut ring = lock(&c.key_ring);
+            let mut ring_to_save = None;
+            if encrypted_room && active_epoch > 0 && ring.key_for(active_epoch).is_none() && !my_grants.is_empty() {
+                let my_xsec = secret_of(&self.inner.ctx.key);
+                for (epoch, member, member_x25519, ephemeral, wrapped) in my_grants {
+                    if let Some(k) = seedwell_sync_proto::room_crypto::unwrap_room_key(
+                        id,
+                        epoch,
+                        &member,
+                        &member_x25519,
+                        &ephemeral,
+                        &wrapped,
+                        &me,
+                        &my_xsec,
+                    ) {
+                        ring.insert(epoch, k);
+                        ring_to_save = Some(ring.clone());
+                    }
+                }
+            }
+            let msg = if encrypted_room {
+                // Fail closed: never fall back to plaintext in an encrypted room when the active epoch key is missing.
+                let key = if active_epoch == 0 {
+                    None
+                } else {
+                    ring.key_for(active_epoch).cloned()
+                }
+                .ok_or_else(|| invalid("waiting for the channel's encryption key from the owner"))?;
+                let plain = RoomPlaintext {
+                    reply_to,
+                    topic,
+                    agent: agent.map(str::to_string),
+                    kind,
+                    body: body.as_bytes().to_vec(),
+                    extra,
+                };
+                let plain_bytes = plain.to_bytes();
+                RoomPlaintext::from_bytes(&plain_bytes).map_err(|_| invalid("invalid message content"))?;
+                let mut rng = ring::rand::SystemRandom::new();
+                let nonce: [u8; 12] = array(&mut rng).map_err(io::Error::other)?;
+                let sealed = EncryptedChatBody::seal_message(id, active_epoch, &key, &me, &msg_id, nonce, &plain_bytes).to_bytes();
+                let draft = Draft {
+                    id: msg_id,
+                    seq,
+                    at_ms: now_ms(),
+                    reply_to: None,
+                    topic: None,
+                    agent: None,
+                    kind: MessageKind::Encrypted,
+                    body: sealed,
+                };
+                ChatMessage::sign(&self.inner.ctx.key, id, draft).map_err(|e| invalid(e.to_string()))?
+            } else {
+                let draft = Draft { id: msg_id, seq, at_ms: now_ms(), reply_to, topic, agent: agent.map(str::to_string), kind, body: body.as_bytes().to_vec() };
+                ChatMessage::sign_with_extra(&self.inner.ctx.key, id, draft, extra).map_err(|e| invalid(e.to_string()))?
+            };
+            let (stored, _, _) = store.insert_with_index(msg.clone(), received, &ring, true);
+            if !stored {
+                return Err(invalid("the message could not be kept"));
+            }
+            s.seq = seq;
+            let journal = store.journal.clone();
+            let upto = journal.queued();
+            (msg, active_epoch, journal, upto, ring_to_save)
+        };
+        if let Some(ring) = ring_to_save {
+            crate::roles::save_room_keys(&*self.inner.secrets, id, &ring);
         }
+        write_through(&c.store, &journal, upto)?;
         if let Some(e) = lock(&self.inner.cfg).channel_mut(&id.to_string()) {
             e.seq = msg.seq;
         }
         self.save_config()?;
         let names = self.names();
-        let out = info(&self.inner.ctx, &c, &lock(&c.store), &Stored { msg: msg.clone(), received_ms: received }, &names);
-        announce(&self.inner.ctx, &c, &[msg], None, &names).await;
-        Ok(out)
+        let out = {
+            let store = lock(&c.store);
+            let st = store.key_of(&msg.id).and_then(|k| store.msgs.get(&k));
+            match st {
+                Some(s) => info(&self.inner.ctx, &c, &store, s, &names),
+                None => {
+                    let ring = lock(&c.key_ring).clone();
+                    let plain = Stored::decrypt(id, &msg, &ring);
+                    info(&self.inner.ctx, &c, &store, &Stored { msg: msg.clone(), received_ms: received, plain }, &names)
+                }
+            }
+        };
+        announce(&self.inner.ctx, &c, std::slice::from_ref(&msg), None, &names).await;
+        crate::blind::deposit_subchat_message(&self.inner.ctx, &c, &msg);
+        Ok((out, active_epoch))
     }
 
     /// Marks every message of a channel's topic (`None`: General) read. Cheap: the app calls it on its UI thread (a
@@ -1312,9 +1873,51 @@ impl SyncHandle {
         self.test_sign_draft(id, Draft { id: random_id(), seq, at_ms: now_ms(), reply_to: None, topic: None, agent: None, kind: MessageKind::Text, body: body.as_bytes().to_vec() })
     }
 
-    /// **Tests only:** a message for channel `id` as `draft` says, signed by this device (wire form).
+    /// **Tests only:** a message for channel `id` as `draft` says, signed by this device (wire form). When the
+    /// channel is an encrypted room and this device holds an active epoch key, the draft is encrypted with it just
+    /// like [`Self::chat_send`].
     #[doc(hidden)]
-    pub fn test_sign_draft(&self, id: &FolderId, draft: Draft) -> Vec<u8> {
+    pub fn test_sign_draft(&self, id: &FolderId, mut draft: Draft) -> Vec<u8> {
+        if draft.kind != MessageKind::Encrypted
+            && let Some(c) = self.inner.ctx.registry.channel(id)
+            && lock(&c.quick_send).is_none()
+            && let Some((epoch, key)) = {
+                let ep = c.membership.read().unwrap_or_else(|e| e.into_inner()).latest_room_key_epoch();
+                lock(&c.key_ring).key_for(ep).map(|k| (ep, k.clone()))
+            }
+        {
+            let mut rng = ring::rand::SystemRandom::new();
+            if let Ok(salt) = array::<12>(&mut rng) {
+                let plain = RoomPlaintext {
+                    reply_to: draft.reply_to,
+                    topic: draft.topic,
+                    agent: draft.agent.take(),
+                    kind: draft.kind,
+                    body: draft.body,
+                    extra: Vec::new(),
+                };
+                let enc = EncryptedChatBody::seal_message(
+                    id,
+                    epoch,
+                    &key,
+                    self.inner.ctx.key.public_key(),
+                    &draft.id,
+                    salt,
+                    &plain.to_bytes(),
+                );
+                draft.topic = None;
+                draft.reply_to = None;
+                draft.kind = MessageKind::Encrypted;
+                draft.body = enc.to_bytes();
+            }
+        }
+        ChatMessage::sign(&self.inner.ctx.key, id, draft).map(|m| m.to_bytes()).unwrap_or_default()
+    }
+
+    /// **Tests only:** an unencrypted message for channel `id` as `draft` says, signed by this device (wire form),
+    /// bypassing room encryption so tests can assert encrypted rooms reject plaintext.
+    #[doc(hidden)]
+    pub fn test_sign_plaintext_draft(&self, id: &FolderId, draft: Draft) -> Vec<u8> {
         ChatMessage::sign(&self.inner.ctx.key, id, draft).map(|m| m.to_bytes()).unwrap_or_default()
     }
 
@@ -1336,6 +1939,12 @@ impl SyncHandle {
         Ok(())
     }
 
+    /// **Tests only:** how many opaque blind objects this device currently stores for channel `id`.
+    #[doc(hidden)]
+    pub fn test_blind_count(&self, id: &FolderId) -> usize {
+        self.inner.ctx.blind.count_for(id)
+    }
+
     /// **Tests only:** a text message from another device (its key made from `seed`), kept in a channel as one that
     /// came from a member is (written to the channel's file the same way), so this device has unread messages.
     #[doc(hidden)]
@@ -1346,6 +1955,18 @@ impl SyncHandle {
         let msg = ChatMessage::sign(&key, id, draft).map_err(|e| invalid(e.to_string()))?;
         Ok(c.keep(msg, now_ms())?)
     }
+}
+
+/// Highest owner-signed grant serial for `device` in `m` (0 when none).
+fn highest_owner_grant_serial(m: &Membership, device: &[u8; 32]) -> u64 {
+    m.statements()
+        .filter(|st| st.signer == seedwell_sync_proto::members::Signer::Folder)
+        .filter_map(|st| match st.body {
+            Body::Grant { device: d, serial, .. } if d == *device => Some(serial),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0)
 }
 
 pub(crate) fn clean_name(name: &str) -> Option<String> {
@@ -1407,14 +2028,17 @@ fn info(ctx: &Ctx, c: &ChannelShared, store: &Store, s: &Stored, names: &HashMap
     let author = DeviceId::of_public_key(&m.author);
     let me = author == ctx.me;
     let at_ms = shown_at(m, s.received_ms);
-    let images = attachments_of(m);
-    let (kind, body) = match m.kind {
-        MessageKind::Text => ("text", images.as_ref().map_or(m.text().unwrap_or_default(), |a| a.caption(m.text().unwrap_or_default())).to_string()),
-        MessageKind::Json => ("json", m.text().unwrap_or_default().to_string()),
-        MessageKind::Topic => ("topic", m.text().unwrap_or_default().to_string()),
-        MessageKind::Unknown(_) => ("other", String::new()),
+    let images = s.effective_attachments();
+    let eff_kind = s.effective_kind();
+    let eff_text = s.effective_text().unwrap_or_default();
+    let (kind, body) = match eff_kind {
+        MessageKind::Text => ("text", images.as_ref().map_or(eff_text, |a| a.caption(eff_text)).to_string()),
+        MessageKind::Json => ("json", eff_text.to_string()),
+        MessageKind::Topic => ("topic", eff_text.to_string()),
+        MessageKind::Encrypted | MessageKind::Unknown(_) => ("other", String::new()),
     };
-    let topic = store.topic_of(m);
+    let topic = store.topic_of(s);
+    let agent = s.effective_agent().map(str::to_string);
     MessageInfo {
         id: hex(&m.id),
         channel_id: c.id.to_string(),
@@ -1423,32 +2047,51 @@ fn info(ctx: &Ctx, c: &ChannelShared, store: &Store, s: &Stored, names: &HashMap
         author_name: names.get(&author).map(|n| n.device.clone()).unwrap_or_default(),
         author_user: names.get(&author).map(|n| n.user.clone()).unwrap_or_default(),
         me,
-        agent: m.agent.clone(),
+        agent: agent.clone(),
         at: at_ms / 1000,
         future: at_ms != m.at_ms,
-        reply_to: m.reply_to.map(|r| hex(&r)),
+        reply_to: s.effective_reply_to().map(|r| hex(&r)),
         topic: topic.map(|t| hex(&t)),
         topic_title: topic.and_then(|t| store.topics.get(&t)).map(|t| t.title.clone()),
         direct: false,
         peer_device: None,
         kind: kind.into(),
         body,
-        trust: trust(me, m.agent.is_some()).into(),
+        trust: trust(me, agent.is_some()).into(),
         attachments: images.map(|a| a.refs.iter().map(|r| crate::attachments::attachment_info(c, &store.index, r, me)).collect()).unwrap_or_default(),
         place: c.id.to_string(),
     }
 }
 
+/// Tells watchers about newly unlocked messages after an epoch key arrives (replayed exactly once).
+pub(crate) async fn announce_unlocked(ctx: &Arc<Ctx>, c: &Arc<ChannelShared>, unlocked: &[ChatMessage]) {
+    if unlocked.is_empty() {
+        return;
+    }
+    let names = seen_names(ctx);
+    announce(ctx, c, unlocked, Some(ctx.me), &names).await;
+}
+
 /// Tells watchers about new messages and wakes the agent of the channel; this device's own (`from` none) go to every
-/// connected member ([`push_messages`]).
+/// connected member ([`push_messages`]). Locked (undecrypted) messages are withheld until their epoch key arrives.
 async fn announce(ctx: &Arc<Ctx>, c: &Arc<ChannelShared>, new: &[ChatMessage], from: Option<DeviceId>, names: &HashMap<DeviceId, Names>) {
     if new.is_empty() {
         return;
     }
     let settings = lock(&c.settings).clone();
     let agents = c.agents(ctx.key.public_key());
+    let ring = lock(&c.key_ring).clone();
     for m in new {
-        let i = info(ctx, c, &lock(&c.store), &Stored { msg: m.clone(), received_ms: now_ms() }, names);
+        let plain = Stored::decrypt(&c.id, m, &ring);
+        if m.kind == MessageKind::Encrypted && plain.is_none() {
+            // Do not emit empty/locked events or wake agents before the epoch key decrypts this message.
+            continue;
+        }
+        let i = info(ctx, c, &lock(&c.store), &Stored { msg: m.clone(), received_ms: now_ms(), plain }, names);
+        if lock(&c.quick_send).is_some() {
+            let _ = ctx.quick_send_msgs.send(i);
+            continue;
+        }
         if !i.me && agents
             && let Some(cmd) = &settings.wake
             && let Ok(json) = serde_json::to_string(&i)
@@ -1776,10 +2419,15 @@ pub(crate) fn run_wake(command: &str, channel: &FolderId, json: &str, dir: &std:
 
 /// Our ChatJoin for these channels (those we are a member of, or join with an invitation, or follow one of our own
 /// devices in), for the device `peer_pk`, with our proofs bound to the session.
+/// Private sub-chats are never offered to peers that are not members of that sub-chat.
 pub(crate) fn own_chat_join(ctx: &Ctx, ids: &[FolderId], exporter: &[u8; 32], peer_pk: &[u8; 32]) -> ChatJoin {
     let channels = ids
         .iter()
         .filter_map(|id| ctx.registry.channel(id))
+        .filter(|c| {
+            let m = c.membership.read().unwrap_or_else(|e| e.into_inner());
+            m.sub_chat().is_none() || m.role(peer_pk).is_some()
+        })
         .filter_map(|c| Some(JoinChannel { channel_id: c.id, proofs: crate::roles::proofs(ctx, &c, exporter, peer_pk)? }))
         .collect();
     ChatJoin { channels }
@@ -1855,6 +2503,7 @@ pub(crate) fn start_chat_link(ctx: &Arc<Ctx>, peer: &Arc<PeerHandle>, id: Folder
         // Not kept while the ChatHave waits for room (a slow peer): a channel left meanwhile goes.
         drop(c);
         let _ = peer.control.send(Message::ChatHave(have)).await;
+        crate::blind::send_have(&ctx, &peer, id).await;
     })
 }
 
@@ -1907,21 +2556,48 @@ pub(crate) async fn on_have(ctx: &Arc<Ctx>, peer: &Arc<PeerHandle>, c: Arc<Chann
 pub(crate) async fn on_messages(ctx: &Arc<Ctx>, from: DeviceId, peer: Option<&PeerHandle>, c: &Arc<ChannelShared>, msgs: Vec<ChatMessage>) {
     let received = now_ms();
     let mut new: Vec<ChatMessage> = Vec::new();
+    let mut newly_decrypted: Vec<ChatMessage> = Vec::new();
     let mut unknown: Vec<ChatMessage> = Vec::new();
     let journal = lock(&c.store).journal.clone();
     // Who may post is decided, and what is kept passed on, under the channel's order: a change of the membership
     // queues its Members to the sessions under it too, so one applied meanwhile goes behind these messages, and one
     // applied before decided them.
     // (Signatures checked before: not while other sessions' messages and memberships wait for the order.)
-    let msgs: Vec<ChatMessage> = msgs.into_iter().filter(|m| m.verify(&c.id)).collect();
+    // Protocol 5: every non-Quick-Send channel requires encrypted messages (fail closed even before RoomKey arrives).
+    let is_encrypted_room = lock(&c.quick_send).is_none();
+    let msgs: Vec<ChatMessage> = msgs
+        .into_iter()
+        .filter(|m| m.verify(&c.id))
+        // Fail closed: reject plaintext messages in rooms whose authenticated policy requires encryption.
+        .filter(|m| !is_encrypted_room || m.kind == MessageKind::Encrypted)
+        .collect();
+    let mut batch_has_attachments = false;
     let order = lock(&c.order);
-    for m in msgs {
-        if !c.may_post(&m.author) {
-            unknown.push(m);
-            continue;
+    {
+        // Snapshot allowed posters from membership BEFORE locking `store` -> `key_ring` (prevents lock-order cycle).
+        let allowed: BTreeSet<[u8; 32]> = {
+            let m = c.membership.read().unwrap_or_else(|e| e.into_inner());
+            msgs.iter().map(|msg| msg.author).filter(|a| m.role(a).is_some_and(|r| r >= Role::ReadWrite)).collect()
+        };
+        // Strict lock order: store -> key_ring (eliminates race with concurrent sync_room_keys decryption).
+        let mut store = lock(&c.store);
+        let ring = lock(&c.key_ring);
+        for m in msgs {
+            if !allowed.contains(&m.author) {
+                unknown.push(m);
+                continue;
+            }
+            let (kept, decrypted, has_att) = store.insert_with_index(m.clone(), received, &ring, false);
+            if kept {
+                batch_has_attachments |= has_att;
+                if decrypted {
+                    newly_decrypted.push(m.clone());
+                }
+                new.push(m);
+            }
         }
-        if lock(&c.store).insert(m.clone(), received) {
-            new.push(m);
+        if batch_has_attachments {
+            store.index_images();
         }
     }
     if !unknown.is_empty() {
@@ -1939,12 +2615,30 @@ pub(crate) async fn on_messages(ctx: &Arc<Ctx>, from: DeviceId, peer: Option<&Pe
         // The note stays: it may be another batch's too, whose messages that change must still ask for (taken off
         // here, a change between its `add` and its look at the sessions found nothing), and a note left costs at most
         // one ChatHave more.
+        let allowed2: BTreeSet<[u8; 32]> = {
+            let m = c.membership.read().unwrap_or_else(|e| e.into_inner());
+            unknown.iter().map(|msg| msg.author).filter(|a| m.role(a).is_some_and(|r| r >= Role::ReadWrite)).collect()
+        };
+        let mut store = lock(&c.store);
+        let ring2 = lock(&c.key_ring);
+        let mut extra_att = false;
         for m in unknown {
-            if !c.may_post(&m.author) {
+            if !allowed2.contains(&m.author) {
                 ctx.chat_dropped_cannot_post.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            } else if lock(&c.store).insert(m.clone(), received) {
-                new.push(m);
+            } else {
+                let (kept, decrypted, has_att) = store.insert_with_index(m.clone(), received, &ring2, false);
+                if kept {
+                    extra_att |= has_att;
+                    batch_has_attachments |= has_att;
+                    if decrypted {
+                        newly_decrypted.push(m.clone());
+                    }
+                    new.push(m);
+                }
             }
+        }
+        if extra_att {
+            store.index_images();
         }
     }
     if !new.is_empty() {
@@ -1961,11 +2655,12 @@ pub(crate) async fn on_messages(ctx: &Arc<Ctx>, from: DeviceId, peer: Option<&Pe
     if let Err(e) = write_through(&c.store, &journal, upto) {
         c.problem(format!("the channel's messages could not be saved: {e}"));
     }
-    if new.iter().any(|m| !m.extra.is_empty()) {
+    if batch_has_attachments {
+        crate::blind::try_unwrap_missing_blobs(ctx, c);
         let room: Arc<dyn Room> = c.clone();
         crate::blobs::kick(ctx, &room);
     }
-    announce(ctx, c, &new, Some(from), &seen_names(ctx)).await;
+    announce(ctx, c, &newly_decrypted, Some(from), &seen_names(ctx)).await;
 }
 
 /// The membership of channel `c` changed: the session `p` is asked again for what it holds if it sent messages of an
@@ -2021,7 +2716,8 @@ mod tests {
         let p = dir.path().join("x.chat");
         let (a, b) = (DeviceKey::from_seed(&[1; 32]), DeviceKey::from_seed(&[2; 32]));
         let ch = FolderId([9; 32]);
-        let mut s = Store::open(p.clone(), (10, MAX_BYTES), seal()).unwrap();
+        let empty = RoomKeyRing::new();
+        let mut s = Store::open(ch, p.clone(), (10, MAX_BYTES), seal(), &empty).unwrap();
         assert!(keep(&mut s, msg(&a, &ch, 1, 100, "one"), 100));
         assert!(keep(&mut s, msg(&b, &ch, 1, 90, "two"), 100));
         assert!(!keep(&mut s, msg(&b, &ch, 1, 90, "two"), 100), "known");
@@ -2033,7 +2729,7 @@ mod tests {
         assert_eq!(have.authors.iter().map(|h| h.ranges.len()).sum::<usize>(), 2);
         drop(s);
 
-        let mut s = Store::open(p.clone(), (10, MAX_BYTES), seal()).unwrap();
+        let mut s = Store::open(ch, p.clone(), (10, MAX_BYTES), seal(), &empty).unwrap();
         assert_eq!(s.msgs.len(), 3, "kept on disk");
         assert_eq!(s.highest(a.public_key()), 2);
         let theirs = ChatHave { channel_id: ch, floor_at_ms: 0, authors: vec![AuthorHave::of(*a.public_key(), [1])] };
@@ -2050,14 +2746,14 @@ mod tests {
         let mut bytes = std::fs::read(&p).unwrap();
         bytes.extend_from_slice(&[40, 1, 2]);
         std::fs::write(&p, &bytes).unwrap();
-        assert_eq!(Store::open(p.clone(), (10, MAX_BYTES), seal()).unwrap().msgs.len(), n);
+        assert_eq!(Store::open(ch, p.clone(), (10, MAX_BYTES), seal(), &empty).unwrap().msgs.len(), n);
         std::fs::write(&p, [&b"SWCH\x03"[..]].concat()).unwrap();
-        assert!(Store::open(p.clone(), (10, MAX_BYTES), seal()).err().is_some_and(|e| e.to_string().contains("newer Seedwell")));
+        assert!(Store::open(ch, p.clone(), (10, MAX_BYTES), seal(), &empty).err().is_some_and(|e| e.to_string().contains("newer Seedwell")));
     }
 
     /// Keeps a message and writes it, as [`ChannelShared::keep`] does.
     fn keep(s: &mut Store, m: ChatMessage, received_ms: u64) -> bool {
-        let kept = s.insert(m, received_ms);
+        let kept = s.insert(m, received_ms, &RoomKeyRing::new());
         s.journal.flush(s.journal.queued()).unwrap();
         kept
     }
@@ -2077,9 +2773,10 @@ mod tests {
         let p = dir.path().join("x.chat");
         let ch = FolderId([9; 32]);
         let a = DeviceKey::from_seed(&[1; 32]);
-        let store = Mutex::new(Store::open(p.clone(), (10, MAX_BYTES), seal()).unwrap());
+        let empty = RoomKeyRing::new();
+        let store = Mutex::new(Store::open(ch, p.clone(), (10, MAX_BYTES), seal(), &empty).unwrap());
         let journal = lock(&store).journal.clone();
-        let send = |seq: u64| keep_in(&store, msg(&a, &ch, seq, 1_000 + seq, "m"), 5_000);
+        let send = |seq: u64| keep_in(&store, msg(&a, &ch, seq, 1_000 + seq, "m"), 5_000, &empty);
         for seq in 1..=4 {
             assert!(send(seq).unwrap());
         }
@@ -2100,7 +2797,7 @@ mod tests {
         assert!(send(12).unwrap());
         let held: Vec<Key> = lock(&store).msgs.keys().copied().collect();
         drop(store);
-        let again = Store::open(p, (10, MAX_BYTES), seal()).unwrap();
+        let again = Store::open(ch, p, (10, MAX_BYTES), seal(), &empty).unwrap();
         assert_eq!(again.msgs.keys().copied().collect::<Vec<_>>(), held, "the file holds every message held");
     }
 
@@ -2113,15 +2810,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("x.chat");
         let ch = FolderId([9; 32]);
-        let store = Arc::new(Mutex::new(Store::open(p.clone(), (40, MAX_BYTES), seal()).unwrap()));
+        let empty = RoomKeyRing::new();
+        let store = Arc::new(Mutex::new(Store::open(ch, p.clone(), (40, MAX_BYTES), seal(), &empty).unwrap()));
         let threads: Vec<_> = (0..6u8)
             .map(|t| {
                 let store = store.clone();
                 std::thread::spawn(move || {
                     let key = DeviceKey::from_seed(&[t + 1; 32]);
+                    let empty = RoomKeyRing::new();
                     for seq in 1..=60u64 {
                         // (One older than what the store keeps by now is refused: not kept, not written.)
-                        keep_in(&store, msg(&key, &ch, seq, 1_000 + seq * 10 + u64::from(t), "m"), 5_000).unwrap();
+                        keep_in(&store, msg(&key, &ch, seq, 1_000 + seq * 10 + u64::from(t), "m"), 5_000, &empty).unwrap();
                     }
                 })
             })
@@ -2131,7 +2830,7 @@ mod tests {
         }
         let held: Vec<Key> = lock(&store).msgs.keys().copied().collect();
         drop(store);
-        let again = Store::open(p.clone(), (40, MAX_BYTES), seal()).unwrap();
+        let again = Store::open(ch, p.clone(), (40, MAX_BYTES), seal(), &empty).unwrap();
         let on_disk: Vec<Key> = again.msgs.keys().copied().collect();
         assert_eq!(on_disk, held, "the file holds what the store held");
         // Opened without dropping or mending anything: no record twice (which would have made it prune or count).
@@ -2152,6 +2851,7 @@ mod tests {
         let p = dir.path().join("x.chat");
         let a = DeviceKey::from_seed(&[1; 32]);
         let ch = FolderId([9; 32]);
+        let empty = RoomKeyRing::new();
         let found = |needle: &[u8]| std::fs::read(&p).unwrap().windows(needle.len()).any(|w| w == needle);
 
         // Format 1, as 0.1.8 wrote it: records in the clear.
@@ -2165,7 +2865,7 @@ mod tests {
         }
         std::fs::write(&p, &old).unwrap();
         assert!(found(b"secret words"));
-        let mut s = Store::open(p.clone(), (10, MAX_BYTES), seal()).unwrap();
+        let mut s = Store::open(ch, p.clone(), (10, MAX_BYTES), seal(), &empty).unwrap();
         assert_eq!(s.msgs.len(), 2, "kept");
         assert!(!found(b"secret words"), "sealed once opened");
         keep(&mut s, msg(&a, &ch, 3, 103, "third secret words"), 103);
@@ -2173,10 +2873,10 @@ mod tests {
         drop(s);
 
         let texts = |s: &Store| s.msgs.values().map(|m| m.msg.text().unwrap().to_string()).collect::<Vec<_>>();
-        assert_eq!(texts(&Store::open(p.clone(), (10, MAX_BYTES), seal()).unwrap()), ["first secret words", "second secret words", "third secret words"]);
+        assert_eq!(texts(&Store::open(ch, p.clone(), (10, MAX_BYTES), seal(), &empty).unwrap()), ["first secret words", "second secret words", "third secret words"]);
         // Its key gone (the Keychain lost it): nothing can be read, the file starts over and the members send the
         // messages again.
-        let s = Store::open(p.clone(), (10, MAX_BYTES), Sealer::new([8; 32], MAGIC)).unwrap();
+        let s = Store::open(ch, p.clone(), (10, MAX_BYTES), Sealer::new([8; 32], MAGIC), &empty).unwrap();
         assert!(s.msgs.is_empty());
     }
 
@@ -2215,10 +2915,10 @@ mod tests {
         let s = seedwell_sync_proto::keys::FolderSecret::from_bytes([3; 32]);
         let id = FolderId::of_public_key(s.public_key());
         let space = Space::new(id, SpaceKind::Channel, FolderKey::Member(*s.public_key()), None, Membership::new(*s.public_key()), dir.path().join("m"), None, BTreeMap::new(), "x".into());
-        let store = Store::open(dir.path().join("x.chat"), (10, MAX_BYTES), seal()).unwrap();
+        let store = Store::open(id, dir.path().join("x.chat"), (10, MAX_BYTES), seal(), &RoomKeyRing::new()).unwrap();
         let blobs = Blobs::new(dir.path().join("x.blobs"), seal());
         let files = Files::open(dir.path().join("x.files"), seal());
-        let c = ChannelShared { space: Arc::new(space), store: Mutex::new(store), settings: Mutex::new(Settings::default()), wake: Mutex::new(None), wake_dir: dir.path().to_path_buf(), blobs, files, order: Mutex::new(()) };
+        let c = ChannelShared { space: Arc::new(space), store: Mutex::new(store), settings: Mutex::new(Settings::default()), wake: Mutex::new(None), wake_dir: dir.path().to_path_buf(), blobs, files, order: Mutex::new(()), quick_send: Mutex::new(None), key_ring: Mutex::new(RoomKeyRing::new()) };
         // More than a pipe holds, to a command that never reads: stopped after its time.
         let started = std::time::Instant::now();
         let sleep = if cfg!(windows) { "ping -n 61 127.0.0.1 >NUL" } else { "sleep 60" };

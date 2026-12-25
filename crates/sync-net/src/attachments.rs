@@ -155,10 +155,10 @@ impl SyncHandle {
         if items.len() > MAX_ATTACHMENTS {
             return Err(invalid(format!("a message can have at most {MAX_ATTACHMENTS} attachments")));
         }
-        // A private message goes only while its device is connected directly; when it is not, the send is still
-        // shown (below) with that reason, so a caller that did not wait for the answer sees it.
+        // A private message with attachments goes only while its device is connected directly; when it is not, the
+        // send is rejected before hashing/preparing any files and shown with that reason.
         let ready = match &place {
-            Place::Direct(d) => self.direct_ready(d),
+            Place::Direct(d) => self.direct_ready(d, true),
             Place::Channel(_) => Ok(()),
         };
         let room = match self.room(&place) {
@@ -260,17 +260,32 @@ impl SyncHandle {
             let Some(r) = att.refs.iter_mut().rev().find(|r| !r.thumb.is_empty()) else { break };
             r.thumb.clear();
         }
+        let mut blind_images: Vec<([u8; 32], Vec<u8>)> = Vec::new();
         for (i, r) in items.iter().zip(&att.refs) {
             if let Item::Image(p) = i {
                 room.blobs().put(&r.hash, &p.bytes)?;
                 room.blobs().pin(r.hash);
+                if matches!(place, Place::Channel(_)) && p.bytes.len() <= (1 << 20) {
+                    blind_images.push((r.hash, p.bytes.clone()));
+                }
             }
         }
         for (f, path) in shares {
             room.files().share(f, path, true)?;
         }
         match place {
-            Place::Channel(id) => self.chat_post(id, topic, MessageKind::Text, &body, reply_to, agent, att.to_extra()).await,
+            Place::Channel(id) => {
+                let (info, epoch) = self.chat_post_with_epoch(id, topic, MessageKind::Text, &body, reply_to, agent, att.to_extra()).await?;
+                if epoch > 0
+                    && !blind_images.is_empty()
+                    && let Some(ch) = self.inner.ctx.registry.channel(id)
+                {
+                    for (hash, bytes) in blind_images {
+                        crate::blind::deposit_subchat_blob_at_epoch(&self.inner.ctx, &ch, epoch, &hash, &bytes);
+                    }
+                }
+                Ok(info)
+            }
             Place::Direct(d) => self.direct_post(d, MessageKind::Text, &body, reply_to, agent, att.to_extra()).await,
         }
     }
@@ -278,6 +293,33 @@ impl SyncHandle {
     /// Posts a text message with images to a channel (pictures' bytes; see [`SyncHandle::chat_send_attachments`]).
     pub async fn chat_send_images(&self, id: &seedwell_sync_proto::ids::FolderId, topic: Option<&str>, caption: &str, reply_to: Option<&str>, agent: Option<&str>, images: Vec<NewImage>) -> Result<MessageInfo, SyncError> {
         self.chat_send_attachments(id, topic, caption, reply_to, agent, images.into_iter().map(NewAttachment::Image).collect()).await
+    }
+
+    /// Prepares, shares, and posts a single raw file (`KIND_FILE`, never re-encoded even if it is an image) to a
+    /// channel. Used by quick single-use file transfers to tap directly into `Files` (`BlobWant`/`BlobData`).
+    pub(crate) async fn chat_send_raw_file(
+        &self,
+        id: &seedwell_sync_proto::ids::FolderId,
+        path: PathBuf,
+        name: String,
+    ) -> Result<([u8; 32], u64), SyncError> {
+        let place = Place::Channel(*id);
+        let room = self.room(&place)?;
+        let hash_path = path.clone();
+        let display_name = name.clone();
+        let prepared = tokio::task::spawn_blocking(move || {
+            let done = std::sync::atomic::AtomicU64::new(0);
+            let stop = AtomicBool::new(false);
+            crate::files::prepare(&hash_path, &done, &stop).map_err(|e| format!("{display_name}: {e}"))
+        })
+        .await
+        .map_err(io::Error::other)?
+        .map_err(invalid)?;
+        let hash = prepared.hash;
+        let size = prepared.size;
+        let items = vec![Item::File { path, name }];
+        self.post_attachments(&place, &*room, None, "", None, None, items, &[prepared]).await?;
+        Ok((hash, size))
     }
 
     /// An attachment's hash and where it stands now.
@@ -393,7 +435,7 @@ impl SyncHandle {
 
     /// Whether a private message to `device` can be written now (the reason when not).
     pub fn chat_direct_ready(&self, device: &seedwell_sync_proto::ids::DeviceId) -> Result<(), SyncError> {
-        self.direct_ready(device)
+        self.direct_ready(device, false)
     }
 
     /// The service stops: every download stops where it is.

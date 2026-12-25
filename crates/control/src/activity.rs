@@ -418,6 +418,16 @@ pub fn describe(r: &Request) -> String {
         // The link is the permission to the channel: never in the log.
         Request::ChatJoin(_) => "join a channel (link not logged)".into(),
         Request::ChatShare(p) => format!("make a {} link to channel {} (link not logged)", clip(p.role.as_deref().unwrap_or("read_write"), 20), folder(&p.channel)),
+        Request::SendCreate(p) => format!(
+            "create a single-use transfer for {}{} (link not logged)",
+            clip(&p.path, 200),
+            if p.copy { " (temporary copy)" } else { "" }
+        ),
+        Request::SendReceive(p) => format!(
+            "accept a single-use file transfer (link not logged) into {}",
+            p.to.as_deref().map_or("the default download folder".into(), |d| clip(d, 200))
+        ),
+        Request::SendCancel(p) => format!("cancel quick transfer {}", clip(&p.id, 40)),
         Request::ChatSetRole(p) => format!("make device {} {} in channel {}", clip(&p.device, 60), clip(&p.role, 20), folder(&p.channel)),
         Request::ChatRemoveDevice(p) => format!("remove device {} from channel {}", clip(&p.device, 60), folder(&p.channel)),
         Request::ChatSetShareUntil(p) => format!("share channel {} for {} days{}", folder(&p.channel), p.days, if p.extend { " more" } else { "" }),

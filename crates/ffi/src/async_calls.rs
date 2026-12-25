@@ -311,6 +311,8 @@ core_async! {
     // ------------------------------------------------------------ chat
 
     apart fn chat_new_async = chat_new "chat_new" (name: String, agents: bool) -> Result<SyncChannel, CoreError>;
+    apart fn chat_new_subchat_async = chat_new_subchat "chat_new_subchat" (parent_id: String, title: String, member_device_ids: Vec<String>, agents: bool) -> Result<SyncChannel, CoreError>;
+    apart fn chat_subchat_add_member_async = chat_subchat_add_member "chat_subchat_add_member" (sub_id: String, member_device_id: String) -> Result<(), CoreError>;
     apart fn chat_join_async = chat_join "chat_join" (link: String) -> Result<SyncChannel, CoreError>;
     /// The New Channel window's Create (or Join).
     apart fn chat_new_start_async = chat_new_start "chat_new_start" (form: ChatNewForm) -> Result<SyncChannel, CoreError>;
@@ -338,6 +340,8 @@ core_async! {
 
     /// No notifications for the channel (an @mention still notifies: the app's rule).
     in_sync_order fn chat_set_muted_async = chat_set_muted "chat_set_muted" (id: String, muted: bool);
+    /// Enables or disables opt-in offline encrypted DMs via shared channels' blind storage.
+    in_sync_order fn chat_set_direct_offline_async = chat_set_direct_offline "chat_set_direct_offline" (on: bool) -> Result<(), CoreError>;
     /// The channel's Agents: Yes/No, for every member device (owners and admins).
     in_sync_order fn chat_set_agents_async = chat_set_agents "chat_set_agents" (id: String, open: bool) -> Result<(), CoreError>;
     /// The command run for each message from another device while agents may read the channel; `None` or empty: none.
@@ -367,4 +371,13 @@ core_async! {
     in_sync_order fn sync_rendezvous_test_async = sync_rendezvous_test "sync_rendezvous_test" () -> Result<(), CoreError>;
     /// Stops using the rendezvous, in the background.
     in_sync_order fn sync_rendezvous_turn_off_async = sync_rendezvous_turn_off "sync_rendezvous_turn_off" () -> Result<(), CoreError>;
+
+    // ------------------------------------------------------------ quick single-use file transfers
+
+    /// Creates a single-use outgoing file transfer tunnel (`expires_secs == 0` means no expiry).
+    apart fn quick_send_create_async = quick_send_create "quick_send_create" (path: String, make_copy: bool, expires_secs: u64) -> Result<QuickSendRow, CoreError>;
+    /// Accepts a `seedwell://send/…` single-use link and begins downloading into `dest_dir` (empty: default download folder).
+    apart fn quick_send_receive_async = quick_send_receive "quick_send_receive" (link: String, dest_dir: String) -> Result<QuickSendRow, CoreError>;
+    /// Cancels and removes an active or failed quick transfer.
+    apart fn quick_send_cancel_async = quick_send_cancel "quick_send_cancel" (id: String) -> Result<(), CoreError>;
 }

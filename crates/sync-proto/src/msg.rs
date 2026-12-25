@@ -30,14 +30,13 @@ use crate::sign::{flags_byte, kind_byte};
 /// 0.1.19's: an index entry may be an unhashed file (a size and no chunks, [`crate::model::FileInfo::is_unhashed`]),
 /// fetched with [`StreamRequest`] and [`StreamData`]. 4 is 0.1.20's: *Read only* is a folder setting its owners sign
 /// ([`crate::members::Body::ReadOnly`], statement kind 12), and while it is on only the owners' versions count.
-pub const PROTOCOL: u32 = 4;
-/// The lowest protocol version this build still speaks. A breaking change raises [`PROTOCOL`] and keeps this one
-/// version behind for a while (N-1), so devices that are a release apart still sync. Protocol 3 raised it at once (the
-/// user's decision, 2026-11-04: no older device is left, and one of 0.1.18 would mishandle an unhashed entry), so a
-/// device of 0.1.18 or before refuses the session and says which one needs an update. Protocol 4 did the same (the
-/// user's rule: no older device is kept compatible; a device of 0.1.19 would keep the Read only statement as one it does
-/// not know and take every member's versions while the folder is Read only).
-pub const MIN_PROTOCOL: u32 = 4;
+/// 5 is Chat-first encrypted rooms: owner-managed room epoch keys ([`crate::members::Body::RoomKey`], kind 13),
+/// authenticated private sub-chats ([`crate::members::Body::SubChat`], kind 14), member X25519 keys (kind 15),
+/// fail-closed encrypted chat messages (`MessageKind::Encrypted`), and optional blind storage (`FEATURE_BLIND_STORE`).
+pub const PROTOCOL: u32 = 5;
+/// The lowest protocol version this build still speaks. Protocol 5 raises it at once so older peers never silently
+/// post plaintext into encrypted rooms or mishandle `MessageKind::Encrypted`.
+pub const MIN_PROTOCOL: u32 = 5;
 /// Most bytes one [`StreamRequest`] asks for: the receiver asks for an unhashed file in pieces of this, in order.
 pub const STREAM_PIECE: u32 = 8 << 20;
 /// Feature bit 0: channels, their topics and private messages (in 0.1.6, the baseline, so every device has it; the
@@ -63,10 +62,20 @@ pub const FEATURE_BLOBS: u64 = 1 << 5;
 /// to tell it whether other devices can reach it (SPEC §7G.3, *Can other devices reach this one*). Only a device with
 /// it is asked.
 pub const FEATURE_REACH: u64 = 1 << 6;
+/// Feature bit 7 (protocol 5): blind storage of opaque encrypted objects (private sub-chat invitations/messages,
+/// encrypted attachments, and optional offline direct messages) across parent-channel peers without granting room
+/// membership or decryption keys.
+pub const FEATURE_BLIND_STORE: u64 = 1 << 7;
 /// The optional behaviours this build supports, one bit each; a session uses those both sides have (the AND). A new
 /// one takes the next free bit, documented here and in `PROTOCOL.md`; bits are never reused.
-pub const FEATURES: u64 =
-    FEATURE_CHAT | FEATURE_DIRECT | FEATURE_HOLDS | FEATURE_RENAMES | FEATURE_DEVICES | FEATURE_BLOBS | FEATURE_REACH;
+pub const FEATURES: u64 = FEATURE_CHAT
+    | FEATURE_DIRECT
+    | FEATURE_HOLDS
+    | FEATURE_RENAMES
+    | FEATURE_DEVICES
+    | FEATURE_BLOBS
+    | FEATURE_REACH
+    | FEATURE_BLIND_STORE;
 /// Most bytes of a blob in one [`BlobData`].
 pub const MAX_BLOB_CHUNK: usize = 1 << 20;
 
@@ -262,12 +271,15 @@ pub struct Hello {
     pub min_protocol: u32,
     /// Its optional behaviours ([`FEATURES`]; 0 when absent).
     pub features: u64,
+    /// Protocol 5: sender's X25519 public key (authenticated by the TLS peer key), so owners can wrap room
+    /// encryption keys atomically at admission time without an extra round-trip.
+    pub x25519: Option<[u8; 32]>,
 }
 
 impl Hello {
     /// This build's Hello.
     pub fn new(client: String, device_name: String) -> Hello {
-        Hello { protocol: PROTOCOL, client, device_name, min_protocol: MIN_PROTOCOL, features: FEATURES }
+        Hello { protocol: PROTOCOL, client, device_name, min_protocol: MIN_PROTOCOL, features: FEATURES, x25519: None }
     }
 }
 
@@ -798,6 +810,35 @@ pub struct DirectJoin {
     pub user_name: String,
 }
 
+/// Type 37 (feature [`FEATURE_BLIND_STORE`]): non-expired opaque blind-object ids this device holds for
+/// `scope_channel` (parent-channel peers compare sets without learning what is inside any object).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlindHave {
+    /// The shared parent channel whose blind storage is being synced.
+    pub scope_channel: FolderId,
+    /// Object ids held (`BlindObject::id()`, at most [`crate::blind::MAX_BLIND_IDS`]).
+    pub ids: Vec<[u8; 32]>,
+}
+
+/// Type 38 (feature [`FEATURE_BLIND_STORE`]): requests missing opaque blind objects for `scope_channel` by id.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlindWant {
+    /// The shared parent channel.
+    pub scope_channel: FolderId,
+    /// Requested object ids (at most [`crate::blind::MAX_BLIND_WANT`]).
+    pub ids: Vec<[u8; 32]>,
+}
+
+/// Type 39 (feature [`FEATURE_BLIND_STORE`]): opaque blind objects for `scope_channel` (new pushes or answers to
+/// [`BlindWant`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlindObjects {
+    /// The shared parent channel.
+    pub scope_channel: FolderId,
+    /// Opaque signed blind objects (at most [`crate::blind::MAX_BLIND_BATCH`]).
+    pub objects: Vec<crate::blind::BlindObject>,
+}
+
 /// Every message, by frame type.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Message {
@@ -873,6 +914,12 @@ pub enum Message {
     RemoveRequest(RemoveRequest),
     /// 36.
     RemoveReply(RemoveReply),
+    /// 37.
+    BlindHave(BlindHave),
+    /// 38.
+    BlindWant(BlindWant),
+    /// 39.
+    BlindObjects(BlindObjects),
     /// A type this version does not know: skipped, not an error. Encodes as an empty frame of that type.
     Unknown(u8),
 }
@@ -917,6 +964,9 @@ impl Message {
             Message::ReachAnswer(_) => 34,
             Message::RemoveRequest(_) => 35,
             Message::RemoveReply(_) => 36,
+            Message::BlindHave(_) => 37,
+            Message::BlindWant(_) => 38,
+            Message::BlindObjects(_) => 39,
             Message::Unknown(k) => *k,
         }
     }
@@ -941,6 +991,9 @@ impl Message {
                 put_str(out, &m.device_name);
                 put_varint(out, u64::from(m.min_protocol));
                 put_varint(out, m.features);
+                if let Some(x) = m.x25519 {
+                    out.extend_from_slice(&x);
+                }
             }
             Message::Join(m) => {
                 put_records(out, &m.folders, |out, f| {
@@ -1150,6 +1203,24 @@ impl Message {
                     None => put_bool(out, false),
                 }
             }
+            Message::BlindHave(m) => {
+                out.extend_from_slice(&m.scope_channel.0);
+                put_len(out, m.ids.len());
+                for id in &m.ids {
+                    out.extend_from_slice(id);
+                }
+            }
+            Message::BlindWant(m) => {
+                out.extend_from_slice(&m.scope_channel.0);
+                put_len(out, m.ids.len());
+                for id in &m.ids {
+                    out.extend_from_slice(id);
+                }
+            }
+            Message::BlindObjects(m) => {
+                out.extend_from_slice(&m.scope_channel.0);
+                put_records(out, &m.objects, |b, o| o.put(b));
+            }
         }
     }
 
@@ -1166,7 +1237,12 @@ impl Message {
                 let device_name = device_name(r)?;
                 let min_protocol = if r.remaining() > 0 { r.u32("min protocol")? } else { protocol };
                 let features = if r.remaining() > 0 { r.varint("features")? } else { 0 };
-                Message::Hello(Hello { protocol, client, device_name, min_protocol, features })
+                let x25519 = if r.remaining() >= 32 {
+                    Some(r.array("x25519")?).filter(crate::room_crypto::is_valid_x25519)
+                } else {
+                    None
+                };
+                Message::Hello(Hello { protocol, client, device_name, min_protocol, features, x25519 })
             }
             2 => Message::Join(Join { folders: records(r, MAX_JOIN_FOLDERS, "folders", join_folder)? }),
             3 => Message::Members(Members {
@@ -1328,6 +1404,18 @@ impl Message {
                 folder_id: FolderId(r.array("folder id")?),
                 device: r.array("device key")?,
                 refused: if r.bool("refused")? { Some(r.str(MAX_REMOVE_REASON, "reason")?) } else { None },
+            }),
+            37 => Message::BlindHave(BlindHave {
+                scope_channel: FolderId(r.array("scope channel")?),
+                ids: r.list(crate::blind::MAX_BLIND_IDS, 32, "blind ids", |r| r.array("blind id"))?,
+            }),
+            38 => Message::BlindWant(BlindWant {
+                scope_channel: FolderId(r.array("scope channel")?),
+                ids: r.list(crate::blind::MAX_BLIND_WANT, 32, "blind want ids", |r| r.array("blind id"))?,
+            }),
+            39 => Message::BlindObjects(BlindObjects {
+                scope_channel: FolderId(r.array("scope channel")?),
+                objects: records(r, crate::blind::MAX_BLIND_BATCH, "blind objects", crate::blind::BlindObject::read)?,
             }),
             k => Message::Unknown(k),
         })
@@ -1634,7 +1722,7 @@ mod tests {
     }
 
     fn hello(protocol: u32, min_protocol: u32, features: u64) -> Hello {
-        Hello { protocol, client: "Seedwell 0.1.6".into(), device_name: "Mac".into(), min_protocol, features }
+        Hello { protocol, client: "Seedwell 0.1.6".into(), device_name: "Mac".into(), min_protocol, features, x25519: None }
     }
 
     #[test]

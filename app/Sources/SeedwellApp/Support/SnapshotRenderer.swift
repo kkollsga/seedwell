@@ -47,6 +47,8 @@ import SwiftUI
         await render("chooser-dark", size: NSSize(width: 640, height: 640), settings: true) { ChooserView(chooser: Chooser(info: chooserSample(), origin: "Opened from Finder")) }
         await renderTrackerInfo()
         await renderSync()
+        await renderQuickSend()
+        await renderChatFirst()
         if only == nil { await renderMenus() }
         await render("chooser-light", size: NSSize(width: 640, height: 640), dark: false, settings: true) { ChooserView(chooser: Chooser(info: chooserSample(), origin: "Opened from Finder")) }
         await renderPrompts()
@@ -120,6 +122,363 @@ import SwiftUI
         e.askRemove(fav.id)
         await page("tracker-info-removal-light", dark: false)
         e.cancelRemoval()
+    }
+
+    /// Quick single-use file transfers: the main window page (with active outgoing and incoming rows),
+    /// the Send File sheet (choosing options & link created), and the Receive File sheet.
+    private func renderQuickSend() async {
+        let sampleLink = "seedwell://send/AEBAGBAFAYDQQCIKBMGA2DQO?name=model-weights-v2.tar.zst&size=1468006400&a=MZXW6YTBOI"
+        let sendingRow = QuickSendRow(
+            id: "send-1",
+            direction: .sending,
+            status: .waiting,
+            fileName: "model-weights-v2.tar.zst",
+            sizeText: "1.47 GB",
+            progress: 0.0,
+            showProgress: false,
+            isFailed: false,
+            transferredText: "0 B of 1.47 GB",
+            statusText: "Waiting for recipient · Reading in place",
+            speedText: "",
+            expiresText: "Expires in 24 hours",
+            headerLine: "model-weights-v2.tar.zst · 1.47 GB · Expires in 24 hours",
+            detailLine: "Waiting for recipient · Reading in place",
+            peerName: "",
+            path: "/Users/kristian/Exports/model-weights-v2.tar.zst",
+            canReveal: true,
+            tempCopy: false,
+            link: sampleLink,
+            error: nil,
+            cancelLabel: "Cancel",
+            cancelHelp: "Cancel transfer and remove tunnel"
+        )
+        let receivingRow = QuickSendRow(
+            id: "recv-1",
+            direction: .receiving,
+            status: .transferring,
+            fileName: "dataset-handover-2026.parquet",
+            sizeText: "420 MB",
+            progress: 0.64,
+            showProgress: true,
+            isFailed: false,
+            transferredText: "268.8 MB of 420 MB",
+            statusText: "Downloading from Studio PC · 64%",
+            speedText: "↓ 84.2 MB/s",
+            expiresText: "Expires in 23 hours",
+            headerLine: "dataset-handover-2026.parquet · 420 MB · Expires in 23 hours",
+            detailLine: "Downloading from Studio PC · 64% · ↓ 84.2 MB/s",
+            peerName: "Studio PC",
+            path: "/Users/kristian/Downloads/dataset-handover-2026.parquet",
+            canReveal: true,
+            tempCopy: false,
+            link: nil,
+            error: nil,
+            cancelLabel: "Cancel",
+            cancelHelp: "Cancel transfer and remove tunnel"
+        )
+        let samplePage = QuickSendPageModel(
+            title: "Direct",
+            summary: "2 active transfers",
+            emptyTitle: "No active one-time transfers",
+            emptySubtitle: "Send a file to create a single-use Seedwell link.",
+            sendButton: "Send File…",
+            receiveButton: "Receive Link…",
+            defaultDownloadDir: "/Users/kristian/Downloads",
+            rows: [receivingRow, sendingRow]
+        )
+        await render("quick-send-page-dark", size: NSSize(width: 960, height: 560)) {
+            let m = model(.quickSend, select: nil)
+            return NavigationSplitView {
+                SidebarView(model: m, commands: commands)
+                    .navigationSplitViewColumnWidth(min: 200, ideal: 224, max: 260)
+            } detail: {
+                QuickSendPage(model: m, commands: commands, previewModel: samplePage)
+                    .navigationTitle(AppInfo.name)
+                    .toolbar(removing: .title)
+                    .toolbar { TitleToolbarItem(title: samplePage.title, summary: samplePage.summary) }
+            }
+        }
+        await render("quick-send-send-setup-dark", size: NSSize(width: 480, height: 270), settings: true) {
+            QuickSendSendSheet(
+                actions: commands.quickSend,
+                initialPath: "/Users/kristian/Exports/model-weights-v2.tar.zst",
+                initialMakeCopy: false,
+                initialExpiresSecs: 86_400,
+                close: {}
+            ).background(.background)
+        }
+        await render("quick-send-send-link-dark", size: NSSize(width: 480, height: 245), settings: true) {
+            QuickSendSendSheet(
+                actions: commands.quickSend,
+                initialCreated: sendingRow,
+                initialCopied: true,
+                close: {}
+            ).background(.background)
+        }
+        let preview = QuickSendPreview(
+            valid: true,
+            fileName: "dataset-handover-2026.parquet",
+            sizeText: "420 MB",
+            senderText: "From Studio PC",
+            expiresText: "Expires in 24 hours",
+            expired: false,
+            problem: nil,
+            defaultDownloadDir: "/Users/kristian/Downloads"
+        )
+        await render("quick-send-receive-dark", size: NSSize(width: 480, height: 310), settings: true) {
+            QuickSendReceiveSheet(
+                actions: commands.quickSend,
+                initialLink: sampleLink,
+                initialDestDir: "/Users/kristian/Downloads",
+                initialPreview: preview,
+                close: {}
+            ).background(.background)
+        }
+        let qsAvail = ChatQuickSendCard(
+            id: "qs-1",
+            link: sampleLink,
+            fileName: "model-weights-v2.tar.zst",
+            sizeText: "1.47 GB",
+            icon: .archive,
+            state: .available,
+            subtitle: "1.47 GB · Single-use · Expires in 24 hours",
+            actionLabel: "Download",
+            progress: nil,
+            localPath: nil,
+            isSender: false,
+            primaryAction: .receive,
+            tone: .accent,
+            canCancel: false,
+            canReveal: false,
+            helpText: "Click to download model-weights-v2.tar.zst",
+            accessibilityLabel: "model-weights-v2.tar.zst, 1.47 GB · Single-use · Expires in 24 hours"
+        )
+        let qsDownloading = ChatQuickSendCard(
+            id: "qs-2",
+            link: sampleLink,
+            fileName: "dataset-handover-2026.parquet",
+            sizeText: "420 MB",
+            icon: .other,
+            state: .transferring,
+            subtitle: "Downloading 268.8 MB of 420 MB · ↓ 84.2 MB/s",
+            actionLabel: "Cancel",
+            progress: 0.64,
+            localPath: nil,
+            isSender: false,
+            primaryAction: .none,
+            tone: .accent,
+            canCancel: true,
+            canReveal: false,
+            helpText: "Downloading 268.8 MB of 420 MB · ↓ 84.2 MB/s",
+            accessibilityLabel: "dataset-handover-2026.parquet, Downloading 268.8 MB of 420 MB · ↓ 84.2 MB/s"
+        )
+        let qsDownloaded = ChatQuickSendCard(
+            id: "qs-3",
+            link: sampleLink,
+            fileName: "Final Report.pdf",
+            sizeText: "43 MB",
+            icon: .pdf,
+            state: .downloaded,
+            subtitle: "43 MB · ~/Downloads/Final Report.pdf",
+            actionLabel: "Open",
+            progress: nil,
+            localPath: "/Users/kristian/Downloads/Final Report.pdf",
+            isSender: false,
+            primaryAction: .open,
+            tone: .success,
+            canCancel: false,
+            canReveal: true,
+            helpText: "Click to open Final Report.pdf",
+            accessibilityLabel: "Final Report.pdf, 43 MB · ~/Downloads/Final Report.pdf"
+        )
+        let regularAvail = ChatFileCard(
+            hash: "aa",
+            name: "Design Deck.key",
+            sizeText: "18.4 MB",
+            icon: .presentation,
+            state: .available,
+            status: "18.4 MB · Not downloaded",
+            progress: nil,
+            path: nil,
+            actions: [ChatFileAction(kind: .download, label: "Download"), ChatFileAction(kind: .saveAs, label: "Save As…")]
+        )
+        let regularDone = ChatFileCard(
+            hash: "bb",
+            name: "release-notes.md",
+            sizeText: "12 KB",
+            icon: .text,
+            state: .downloaded,
+            status: "12 KB · Downloaded to ~/Downloads",
+            progress: nil,
+            path: "/Users/kristian/Downloads/release-notes.md",
+            actions: [ChatFileAction(kind: .open, label: "Open"), ChatFileAction(kind: .showInFolder, label: "Show in Finder")]
+        )
+        await render("quick-send-chat-stream-dark", size: NSSize(width: 560, height: 520), settings: true) {
+            VStack(alignment: .leading, spacing: Theme.Space.m) {
+                Text("Chat stream — Quick Send & attached files")
+                    .font(Theme.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                    Text("Here are the weights and the final report:")
+                        .font(Theme.body)
+                    ChatQuickSendCardsView(core: core, cards: [qsAvail, qsDownloading, qsDownloaded], onReceive: { _ in }, onChanged: {})
+                }
+                .padding(.leading, Theme.Space.m + 2).padding(.trailing, Theme.Space.m).padding(.vertical, Theme.Space.s)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(alignment: .leading) {
+                    ZStack(alignment: .leading) {
+                        Rectangle().fill(Color.primary.opacity(0.03))
+                        Rectangle().fill(Color.indigo.opacity(0.65)).frame(width: 2.5)
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.small, style: .continuous))
+                }
+                VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                    Text("Regular channel attachments (before & after download):")
+                        .font(Theme.body)
+                    ChatFilesView(core: core, place: "", files: [regularAvail, regularDone])
+                }
+                .padding(.leading, Theme.Space.m + 2).padding(.trailing, Theme.Space.m).padding(.vertical, Theme.Space.s)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(alignment: .leading) {
+                    ZStack(alignment: .leading) {
+                        Rectangle().fill(Color.accentColor.opacity(0.06))
+                        Rectangle().fill(Color.accentColor.opacity(0.7)).frame(width: 2.5)
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.small, style: .continuous))
+                }
+            }
+            .padding(Theme.Space.xl)
+            .frame(width: 560, height: 520, alignment: .topLeading)
+            .background(.background)
+        }
+    }
+
+    /// Chat-first Protocol 5 showcase: inline Sync-via-Chat folder cards, New Private Chat sheet, Share Folder in
+    /// Chat sheet, and nested private encrypted sub-chat in the main window sidebar.
+    private func renderChatFirst() async {
+        let syncAvail = ChatSyncFolderCard(
+            link: "seedwell://sync/sample-avail",
+            folderId: "f-avail",
+            folderName: "Q4 Design Assets",
+            roleText: "Read & write",
+            channelName: nil,
+            state: .available,
+            statusText: "Shared folder · Read & write",
+            progress: 0,
+            showProgress: false,
+            localPath: nil,
+            actionLabel: "Join Folder…",
+            primaryAction: .join,
+            tone: .accent,
+            canReveal: false,
+            helpText: "Choose where to save and join this shared folder",
+            accessibilityLabel: "Shared folder Q4 Design Assets: Shared folder · Read & write"
+        )
+        let syncSyncing = ChatSyncFolderCard(
+            link: "seedwell://sync/sample-syncing",
+            folderId: "f-syncing",
+            folderName: "RAW Footage — Studio",
+            roleText: "Read & write",
+            channelName: nil,
+            state: .syncing,
+            statusText: "Syncing · 64% · ↓ 48.2 MB/s",
+            progress: 0.64,
+            showProgress: true,
+            localPath: "/Users/kristian/Seedwell/RAW Footage",
+            actionLabel: "Open Folder",
+            primaryAction: .openFolder,
+            tone: .accent,
+            canReveal: true,
+            helpText: "Open RAW Footage — Studio in Finder",
+            accessibilityLabel: "Shared folder RAW Footage — Studio: Syncing · 64%"
+        )
+        let syncDone = ChatSyncFolderCard(
+            link: "seedwell://sync/sample-synced",
+            folderId: "f-synced",
+            folderName: "Release Builds",
+            roleText: "Read only",
+            channelName: nil,
+            state: .synced,
+            statusText: "Synced · 14 files · 812 MB",
+            progress: 1.0,
+            showProgress: false,
+            localPath: "/Users/kristian/Seedwell/Release Builds",
+            actionLabel: "Open Folder",
+            primaryAction: .openFolder,
+            tone: .success,
+            canReveal: true,
+            helpText: "Open Release Builds in Finder",
+            accessibilityLabel: "Shared folder Release Builds: Synced · 14 files · 812 MB"
+        )
+        let syncExpired = ChatSyncFolderCard(
+            link: "seedwell://sync/sample-expired",
+            folderId: "f-expired",
+            folderName: "Archive 2025",
+            roleText: "Read only",
+            channelName: nil,
+            state: .expired,
+            statusText: "Invitation expired · Read only",
+            progress: 0,
+            showProgress: false,
+            localPath: nil,
+            actionLabel: "",
+            primaryAction: .none,
+            tone: .neutral,
+            canReveal: false,
+            helpText: "This folder invitation has expired",
+            accessibilityLabel: "Shared folder Archive 2025: Invitation expired · Read only"
+        )
+        await render("chat-first-sync-cards-dark", size: NSSize(width: 560, height: 470), settings: true) {
+            VStack(alignment: .leading, spacing: Theme.Space.m) {
+                Text("Sync-via-Chat — inline synced folder cards")
+                    .font(Theme.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                    Text("Dropped the project folders here — click Join Folder… to pick where to save:")
+                        .font(Theme.body)
+                    ChatSyncFolderCardsView(
+                        cards: [syncAvail, syncSyncing, syncDone, syncExpired],
+                        onJoin: { _ in },
+                        onOpenSyncPage: {}
+                    )
+                }
+                .padding(.leading, Theme.Space.m + 2).padding(.trailing, Theme.Space.m).padding(.vertical, Theme.Space.s)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(alignment: .leading) {
+                    ZStack(alignment: .leading) {
+                        Rectangle().fill(Color.primary.opacity(0.03))
+                        Rectangle().fill(Color.indigo.opacity(0.65)).frame(width: 2.5)
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.small, style: .continuous))
+                }
+            }
+            .padding(Theme.Space.xl)
+            .frame(width: 560, height: 470, alignment: .topLeading)
+            .background(.background)
+        }
+        await render("chat-first-share-folder-dark", size: NSSize(width: 400, height: 340), settings: true) {
+            ChatShareFolderSheet(core: core, onInsert: { _ in })
+                .background(.background)
+        }
+        if let parent = core.chatChannels().first {
+            await render("chat-first-new-subchat-dark", size: NSSize(width: 420, height: 370), settings: true) {
+                ChatNewSubchatSheet(core: core, parent: parent, onCreated: { _ in }, onCancel: {})
+                    .background(.background)
+            }
+            if let sub = try? await core.chatNewSubchat(parentId: parent.id, title: "Secret Ops", memberDeviceIds: [], agents: false) {
+                _ = try? await core.chatSend(
+                    id: sub.id,
+                    topic: nil,
+                    body: "Private chat inside **\(parent.name)**. Only invited members can read and post here.",
+                    replyTo: nil
+                )
+                await render("chat-first-subchat-window-dark", size: NSSize(width: 1080, height: 680)) {
+                    let m = model(.chat(channelId: sub.id, topicId: nil), select: nil)
+                    return MainWindowView(model: m, commands: commands, settings: settings, nav: SettingsNavigation())
+                }
+                _ = try? await core.chatLeave(id: sub.id)
+            }
+        }
     }
 
     /// Folder sync (SPEC 7G.5): the window page, the menu's submenu (a stand-in: a real menu cannot be drawn

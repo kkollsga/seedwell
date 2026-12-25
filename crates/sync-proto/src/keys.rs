@@ -189,6 +189,8 @@ pub enum KeyError {
     FolderLink,
     /// A link to pair a device (`seedwell://devices/`, 0.1.13) where a folder's or a channel's was expected.
     DevicesLink,
+    /// A quick single-use file transfer link (`seedwell://send/`) where another kind was expected.
+    SendLink,
 }
 
 impl fmt::Display for KeyError {
@@ -202,6 +204,7 @@ impl fmt::Display for KeyError {
             KeyError::ChannelLink => f.write_str("this is a channel link: open it under Chats"),
             KeyError::FolderLink => f.write_str("this is a folder link: add it under Folder Sync"),
             KeyError::DevicesLink => f.write_str("this is a link to pair a device: use it in Settings › Devices"),
+            KeyError::SendLink => f.write_str("this is a quick file transfer link: open it in Quick Send"),
         }
     }
 }

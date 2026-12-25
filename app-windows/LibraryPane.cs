@@ -38,6 +38,7 @@ sealed class LibraryPane
     /// <summary>QA: a row of the list as it is drawn (see <see cref="LibraryList.QaRow"/>).</summary>
     internal string QaListRow(string match) => list?.QaRow(match) ?? "no list";
     FolderSyncPage? syncPage;
+    QuickSendPage? quickPage;
     ChatPage? chatPage;
     // Get Info: the card shown, the row it is for, and the border it lies in.
     InfoCard? info;
@@ -436,6 +437,7 @@ sealed class LibraryPane
             signature = m.Signature;
             list = null;
             syncPage = null;
+            quickPage = null;
             page.Content = Page(m);
         }
         else if (list is not null && m.List is ListModel same)
@@ -447,6 +449,7 @@ sealed class LibraryPane
         {
             // The Folder Sync page follows the core's sync state on every refresh, a conversation its messages.
             syncPage?.Update();
+            quickPage?.Update();
             chatPage?.Update();
         }
     }
@@ -457,49 +460,74 @@ sealed class LibraryPane
     {
         sidebarKey = SidebarKey(m.Sidebar);
         sidebar.Children.Clear();
-        // Torrents first: Downloads, Sharing, then Trackers right below them.
+        // Torrents first: Downloads, Sharing, then collapsible Trackers, Sharing (Folders/Direct), and Chats subheaders.
         foreach (var item in m.Sidebar.Places)
         {
             sidebar.Children.Add(Item(item, m.Place, 0));
         }
         if (m.Sidebar.Trackers is SidebarSection trackers)
         {
-            sidebar.Children.Add(Section(trackers.Title));
-            foreach (var item in trackers.Items)
+            sidebar.Children.Add(CollapsibleSection(
+                trackers.Title,
+                trackers.Open,
+                trackers.HoldsSelection,
+                0,
+                "",
+                () => { library.SetTrackersOpen(!trackers.Open); Refresh(); },
+                new SectionTag(trackers.Title, trackers.Open, trackers.HoldsSelection)));
+            if (trackers.Open)
             {
-                sidebar.Children.Add(Item(item, m.Place, 0));
-            }
-        }
-        // Secondary area below torrents: subtle divider, quiet Folder Sync, and collapsible Chats (channels + DMs).
-        sidebar.Children.Add(new Microsoft.UI.Xaml.Shapes.Rectangle
-        {
-            Height = 1,
-            Fill = Theme.Res("DividerStrokeColorDefaultBrush"),
-            Margin = new Thickness(10, 12, 10, 8),
-        });
-        sidebar.Children.Add(Item(m.Sidebar.FolderSync, m.Place, 0, quiet: true));
-        var chats = m.Sidebar.Chats;
-        sidebar.Children.Add(ChatsRow(chats));
-        if (chats.Open)
-        {
-            // The user's groups first (indent 1, their channels indent 2), then ungrouped channels (indent 1),
-            // direct messages (indent 1), and + New Channel… at the parent level under Chats.
-            foreach (var g in chats.Groups)
-            {
-                sidebar.Children.Add(GroupRow(g, 1));
-                if (g.Open)
+                foreach (var item in trackers.Items)
                 {
-                    foreach (var c in g.Channels) DrawChannel(c, m.Place, 2);
+                    sidebar.Children.Add(Item(item, m.Place, 0));
                 }
             }
-            foreach (var c in chats.Channels) DrawChannel(c, m.Place, 1);
+        }
+        var sharing = m.Sidebar.Sharing;
+        sidebar.Children.Add(CollapsibleSection(
+            sharing.Title,
+            sharing.Open,
+            sharing.HoldsSelection,
+            0,
+            "",
+            () => { library.SetSharingOpen(!sharing.Open); Refresh(); },
+            new SectionTag(sharing.Title, sharing.Open, sharing.HoldsSelection)));
+        if (sharing.Open)
+        {
+            foreach (var item in sharing.Items)
+            {
+                sidebar.Children.Add(Item(item, m.Place, 0, quiet: true));
+            }
+        }
+        var chats = m.Sidebar.Chats;
+        sidebar.Children.Add(CollapsibleSection(
+            chats.Title,
+            chats.Open,
+            chats.HoldsSelection,
+            chats.Unread,
+            chats.Help,
+            () => { library.SetChatsOpen(!chats.Open); Refresh(); },
+            new ChatsTag(chats.Title, chats.Open, chats.HoldsSelection, chats.Unread)));
+        if (chats.Open)
+        {
+            // The user's groups first (indent 0, their channels indent 1), then ungrouped channels (indent 0),
+            // direct messages (indent 0), and + New Channel… at level 0 under the Chats subheader.
+            foreach (var g in chats.Groups)
+            {
+                sidebar.Children.Add(GroupRow(g, 0));
+                if (g.Open)
+                {
+                    foreach (var c in g.Channels) DrawChannel(c, m.Place, 1);
+                }
+            }
+            foreach (var c in chats.Channels) DrawChannel(c, m.Place, 0);
             foreach (var d in chats.Directs)
             {
-                sidebar.Children.Add(Item(d, m.Place, 1));
+                sidebar.Children.Add(Item(d, m.Place, 0));
             }
             if (chats.Add is SidebarAdd newChannel)
             {
-                sidebar.Children.Add(AddLine(newChannel, 1, () => NewChannelDialog.Show(app, null)));
+                sidebar.Children.Add(AddLine(newChannel, 0, () => NewChannelDialog.Show(app, null)));
             }
         }
     }
@@ -516,52 +544,77 @@ sealed class LibraryPane
         {
             sidebar.Children.Add(Item(t, selected, indent + 1));
         }
+        foreach (var sc in c.SubChats)
+        {
+            sidebar.Children.Add(Item(sc, selected, indent + 1));
+        }
         if (c.NewTopic is SidebarAdd add)
         {
             var place = c.Item.Place;
             sidebar.Children.Add(AddLine(add, indent + 1, () => { if (Channel(place) is SyncChannel ch) app.ChatDialogs.Show(SeedwellFfiMethods.ChatNewTopicDialog(ch), ch); }));
         }
+        if (c.NewSubChat is SidebarAdd addSub)
+        {
+            var place = c.Item.Place;
+            sidebar.Children.Add(AddLine(addSub, indent + 1, () => { if (Channel(place) is SyncChannel ch) ChatPage.ShowNewSubchatDialog(app, ch); }, "\uE72E"));
+        }
     }
 
     /// <summary>
-    /// The collapsible Chats row in the secondary sidebar area: chevron, channel glyph, title, and combined unread
-    /// badge while closed. Quiet when Unread == 0 and !HoldsSelection; accent icon when closed while holding the
-    /// selected chat or direct message; tap toggles <c>Library.SetChatsOpen</c>.
+    /// Unified collapsible sidebar subheader shared by Trackers, Sharing, and Chats: small semibold muted heading with
+    /// disclosure chevron, optional accent dot when closed while holding selection, and optional unread count badge.
     /// </summary>
-    UIElement ChatsRow(SidebarChats chats)
+    UIElement CollapsibleSection(string title, bool open, bool holdsSelection, uint unread, string help, Action toggle, object tag)
     {
-        var open = chats.Open;
-        var quiet = chats.Unread == 0 && !chats.HoldsSelection;
-        void Toggle() { library.SetChatsOpen(!open); Refresh(); }
-        var g = new Grid { ColumnSpacing = 10, Padding = new Thickness(0, 6, 10, 6), CornerRadius = new CornerRadius(4), Background = new SolidColorBrush(Colors.Transparent) };
+        var g = new Grid
+        {
+            ColumnSpacing = 6,
+            Padding = new Thickness(10, 14, 10, 4),
+            CornerRadius = new CornerRadius(4),
+            Background = new SolidColorBrush(Colors.Transparent),
+            Tag = tag,
+        };
         g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         g.ColumnDefinitions.Add(new ColumnDefinition());
         g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        var head = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 2 };
-        var b = new Button { Content = new FontIcon { Glyph = open ? "" : "", FontSize = 9 }, Width = 18, Height = 20, Padding = new Thickness(0), Background = new SolidColorBrush(Colors.Transparent), BorderThickness = new Thickness(0) };
-        b.Click += (_, _) => Toggle();
-        b.Tapped += (_, e) => e.Handled = true;
-        head.Children.Add(b);
-        var icon = new FontIcon { Glyph = Glyph(SidebarIcon.Channel), FontSize = 16 };
-        if (chats.HoldsSelection) icon.Foreground = (Brush)Application.Current.Resources["AccentTextFillColorPrimaryBrush"];
-        else if (quiet) { icon.Foreground = (Brush)Application.Current.Resources["TextFillColorSecondaryBrush"]; icon.Opacity = 0.8; }
-        head.Children.Add(icon);
-        g.Children.Add(head);
-        var name = new TextBlock { Text = chats.Title, TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center };
-        if (chats.Unread > 0) name.FontWeight = FontWeights.SemiBold;
-        else if (quiet) name.Foreground = (Brush)Application.Current.Resources["TextFillColorSecondaryBrush"];
-        Grid.SetColumn(name, 1);
-        g.Children.Add(name);
-        if (chats.Unread > 0)
+        var label = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, VerticalAlignment = VerticalAlignment.Center };
+        label.Children.Add(new TextBlock
         {
-            var badge = new InfoBadge { Value = (int)chats.Unread, VerticalAlignment = VerticalAlignment.Center };
-            Grid.SetColumn(badge, 2);
-            g.Children.Add(badge);
+            Text = title,
+            FontSize = 12,
+            FontWeight = FontWeights.SemiBold,
+            Opacity = 0.7,
+            VerticalAlignment = VerticalAlignment.Center,
+        });
+        if (holdsSelection)
+        {
+            label.Children.Add(new Microsoft.UI.Xaml.Shapes.Ellipse
+            {
+                Width = 6,
+                Height = 6,
+                Fill = (Brush)Application.Current.Resources["AccentTextFillColorPrimaryBrush"],
+                VerticalAlignment = VerticalAlignment.Center,
+            });
         }
-        ToolTipService.SetToolTip(g, chats.Help.Length > 0 ? chats.Help : null);
-        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(g, chats.Title);
-        g.Tag = new ChatsTag(chats.Title, open, chats.HoldsSelection, chats.Unread);
-        g.Tapped += (_, _) => Toggle();
+        g.Children.Add(label);
+        var right = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, VerticalAlignment = VerticalAlignment.Center };
+        if (unread > 0)
+        {
+            right.Children.Add(new InfoBadge { Value = (int)unread, VerticalAlignment = VerticalAlignment.Center });
+        }
+        var chevron = new FontIcon
+        {
+            Glyph = open ? "" : "",
+            FontSize = 9,
+            Opacity = 0.65,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        right.Children.Add(chevron);
+        Grid.SetColumn(right, 2);
+        g.Children.Add(right);
+        ToolTipService.SetToolTip(g, help.Length > 0 ? help : null);
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(g, title);
+        g.Tapped += (_, _) => toggle();
         return g;
     }
 
@@ -656,6 +709,7 @@ sealed class LibraryPane
     /// </summary>
     internal string QaSidebarRows() => string.Join(" | ", sidebar.Children.Select(c => c switch
     {
+        Grid { Tag: SectionTag st } => $"#{st.Title}{(st.Open ? "" : " closed")}{(st.Holds ? " holds" : "")}",
         Grid { Tag: ChatsTag ct } => $"[chats {ct.Title} {(ct.Open ? "open" : "closed")}{(ct.Holds ? " holds" : "")}{(ct.Unread > 0 ? $" unread {ct.Unread}" : "")}]",
         Grid { Tag: GroupTag t } => $"[group {t.Title} {(t.Open ? "open" : "closed")}{(t.Holds ? " holds" : "")} {t.Icon}]",
         Grid { Tag: int indent } g => $"{new string('.', indent)}{Microsoft.UI.Xaml.Automation.AutomationProperties.GetName(g)}",
@@ -665,6 +719,7 @@ sealed class LibraryPane
         _ => c.GetType().Name,
     }));
 
+    sealed record SectionTag(string Title, bool Open, bool Holds);
     sealed record ChatsTag(string Title, bool Open, bool Holds, uint Unread);
     sealed record GroupTag(string Title, bool Open, bool Holds, ChatGroupIcon Icon);
 
@@ -673,32 +728,25 @@ sealed class LibraryPane
         static string Item(SidebarItem i) => $"{i.Title}/{i.Icon}/{i.Unread}/{i.Badge}/{i.Count}/{i.Online}/{i.Flag?.Help}/{i.Tag?.Text}/{i.Help}";
         var items = s.Places
             .Concat(s.Trackers?.Items ?? [])
-            .Append(s.FolderSync)
-            .Concat(s.Chats.Groups.SelectMany(g => g.Channels).Concat(s.Chats.Channels).SelectMany(c => c.Topics.Prepend(c.Item)))
+            .Concat(s.Sharing.Items)
+            .Concat(s.Chats.Groups.SelectMany(g => g.Channels).Concat(s.Chats.Channels).SelectMany(c => c.Topics.Concat(c.SubChats).Prepend(c.Item)))
             .Concat(s.Chats.Directs);
         // A group's row: what it shows, open or not, holding the selection (its channels are among the items above).
         var groups = s.Chats.Groups.Select(g => $"{g.Id}/{g.Title}/{g.Icon}/{g.Unread}/{g.Open}/{g.HoldsSelection}/{g.Help}/{string.Join(",", g.Channels.Select(c => ChannelId(c.Item.Place)))}");
-        return $"{s.Signature}#{s.Chats.Open}/{s.Chats.Unread}/{s.Chats.HoldsSelection}/{s.Chats.Help}#{string.Join(";", groups)}#{string.Join(";", items.Select(Item))}#{s.Chats.Add?.Title}";
+        return $"{s.Signature}#{s.Trackers?.Open}/{s.Trackers?.HoldsSelection}#{s.Sharing.Open}/{s.Sharing.HoldsSelection}#{s.Chats.Open}/{s.Chats.Unread}/{s.Chats.HoldsSelection}/{s.Chats.Help}#{string.Join(";", groups)}#{string.Join(";", items.Select(Item))}#{s.Chats.Add?.Title}";
     }
 
     static string ChannelId(LibraryPlace p) => p is LibraryPlace.Chat c ? c.ChannelId : "";
-
-    static UIElement Section(string text) => new TextBlock
-    {
-        Text = text,
-        FontSize = 12,
-        FontWeight = FontWeights.SemiBold,
-        Opacity = 0.7,
-        Margin = new Thickness(10, 14, 10, 4),
-    };
 
     static string Glyph(SidebarIcon icon) => icon switch
     {
         SidebarIcon.Downloads => "",
         SidebarIcon.Sharing => "",
+        SidebarIcon.QuickSend => "\uE724",
         SidebarIcon.FolderSync => "",
         SidebarIcon.Channel => "",
         SidebarIcon.MutedChannel => "",
+        SidebarIcon.PrivateChat => "\uE72E",
         SidebarIcon.Topic => "",
         SidebarIcon.Person => "",
         SidebarIcon.FavoriteTracker => "",
@@ -827,13 +875,13 @@ sealed class LibraryPane
         return g;
     }
 
-    UIElement AddLine(SidebarAdd add, int indent, Action run)
+    UIElement AddLine(SidebarAdd add, int indent, Action run, string glyph = "")
     {
-        // Under a channel (New Topic…), a + where its topics' icons are. Directly under Chats (New Channel…, indent 1),
-        // aligned with the disclosure chevrons of Chats' children so it never reads as nested under a group.
-        var line = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, Opacity = 0.7, Padding = new Thickness(indent <= 1 ? indent * 18 + 2 : 10 + indent * 18, 6, 10, 6) };
-        line.Children.Add(new FontIcon { Glyph = "", FontSize = 14 });
-        line.Children.Add(new TextBlock { Text = add.Title });
+        // Aligned with plain sidebar items at the same indent (10 + indent * 18): New Channel… (indent 0) aligns with
+        // Downloads/Folders/Direct/DMs under Chats; New Topic… and New Private Chat… align with sibling topics/sub-chats.
+        var line = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, Opacity = 0.7, Padding = new Thickness(10 + indent * 18, 6, 10, 6) };
+        line.Children.Add(new FontIcon { Glyph = glyph, FontSize = 14, VerticalAlignment = VerticalAlignment.Center });
+        line.Children.Add(new TextBlock { Text = add.Title, VerticalAlignment = VerticalAlignment.Center });
         ToolTipService.SetToolTip(line, add.Help);
         line.Tapped += (_, _) => run();
         return line;
@@ -956,6 +1004,9 @@ sealed class LibraryPane
                 break;
             case SidebarCommand.NewTopic when c is not null:
                 app.ChatDialogs.Show(SeedwellFfiMethods.ChatNewTopicDialog(c), c);
+                break;
+            case SidebarCommand.NewPrivateChat when c is not null:
+                ChatPage.ShowNewSubchatDialog(app, c);
                 break;
             case SidebarCommand.RenameChannel when c is not null:
                 app.ChatDialogs.Show(SeedwellFfiMethods.ChatRenameDialog(c), c);
@@ -1202,6 +1253,11 @@ sealed class LibraryPane
             if (SettingsPageShown is null) SettingsPageShown = new SettingsPage(app);
             else if (before != LibraryPage.Settings) SettingsPageShown.Opened();
             return SettingsPageShown.Root;
+        }
+        if (m.Page == LibraryPage.QuickSend)
+        {
+            quickPage = new QuickSendPage(app);
+            return quickPage.Root;
         }
         if (m.Page == LibraryPage.FolderSync)
         {
