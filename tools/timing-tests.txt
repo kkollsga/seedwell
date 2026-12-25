@@ -63,3 +63,5 @@ package(seedwell-engine) & test(/^pending_start::(start_now_starts_at_once_even_
 package(seedwell-sync-net) & test(/^ondemand::(a_file_a_host_asks_for_goes_ahead_of_a_kept_folder_filling|a_background_stream_gives_way_to_a_file_a_host_asks_for)$/)
 # Global download rate limit holds across multiple seeders without exceeding the configured cap.
 package(seedwell-engine) & test(/^swarm::global_download_limit_holds_across_multiple_seeders$/)
+# Private sub-chat creation & offline blind-relay delivery must not race key sync under load.
+package(seedwell-sync-net) & test(/^chat::private_subchat_discovered_and_relayed_via_blind_host_while_creator_is_offline$/)

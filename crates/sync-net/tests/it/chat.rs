@@ -1206,10 +1206,14 @@ async fn private_subchat_discovered_and_relayed_via_blind_host_while_creator_is_
     let parent: FolderId = a.chat_new("Team", false).await.unwrap().id.parse().unwrap();
     join(&b, &a, &parent, Role::ReadWrite, at(&a)).await;
     join(&c, &a, &parent, Role::ReadWrite, at(&a)).await;
-    // Wait until Anna has Cy's published MemberKey (X25519) before Cy goes offline.
+    // Wait until Anna has Cy's key persisted in Team (via MemberKey or RoomKey) AND Cy has received Team's room key
+    // before shutting Cy down, so Offline Ops never races the initial key exchange under heavy CI load.
     let cy_id = c.device_id().to_string();
-    until(20, "Anna knows Cy and Bo in Team", || a.members(&parent).is_ok_and(|m| m.len() == 3)).await;
-    // Give MemberKey statement a moment to sync to Anna, then shut Cy down.
+    until(20, "Anna knows Cy and Bo in Team and Cy has Team's room key", || {
+        a.members(&parent).is_ok_and(|m| m.len() == 3)
+            && c.channel_status(&parent).is_some_and(|s| !s.waiting_for_key)
+    })
+    .await;
     let sub_status = loop {
         match a.chat_new_subchat(&parent, "Secret Ops", std::slice::from_ref(&cy_id), false).await {
             Ok(s) => break s,

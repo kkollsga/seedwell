@@ -1381,6 +1381,26 @@ impl Membership {
         })
     }
 
+    /// An active member's X25519 public key from either its own [`Body::MemberKey`] statement or, if that
+    /// statement has not synced yet, the latest owner-signed [`Body::RoomKey`] grant for that member.
+    pub fn known_member_x25519(&self, device: &[u8; 32]) -> Option<[u8; 32]> {
+        self.role(device)?;
+        if let Some(xpk) = self.member_x25519(device) {
+            return Some(xpk);
+        }
+        self.statements()
+            .filter_map(|st| match (&st.body, st.signer) {
+                (Body::RoomKey { epoch, member, member_x25519, .. }, Signer::Folder)
+                    if member == device && crate::room_crypto::is_valid_x25519(member_x25519) =>
+                {
+                    Some((*epoch, *member_x25519))
+                }
+                _ => None,
+            })
+            .max_by_key(|(epoch, _)| *epoch)
+            .map(|(_, xpk)| xpk)
+    }
+
     /// All currently active (non-expired, non-removed) members whose X25519 public keys are known: `(device_pk, x25519_pk)`.
     pub fn approved_member_keys(&self) -> Vec<([u8; 32], [u8; 32])> {
         self.members()
@@ -2283,7 +2303,7 @@ impl InviteLink {
     }
 
     fn parse_full(text: &str) -> Result<(Self, LinkKind, Option<InviteLink>, Option<u64>), KeyError> {
-        let mut text = text.trim();
+        let mut text = text.trim_start_matches('\u{feff}').trim();
         if let Some(inner) = text.strip_prefix('<').and_then(|t| t.strip_suffix('>')) {
             text = inner.trim();
         }
@@ -3314,5 +3334,19 @@ mod tests {
         m.add([grant(&s, &admin, Role::ReadWrite, 5)]);
         assert_eq!(m.role(x.public_key()), None, "a demoted admin's unconfirmed admission still counts");
         assert_eq!(m.role(y.public_key()), Some(Role::ReadWrite), "a confirmed admission went with its admin");
+    }
+
+    /// Failure: a link pasted or piped on Windows with a leading UTF-8 BOM (`\u{feff}`) is rejected as
+    /// `KeyError::Link` ("not a Seedwell folder link") instead of parsing cleanly.
+    #[test]
+    fn parse_send_accepts_leading_utf8_bom() {
+        let s = FolderSecret::from_bytes([19; 32]);
+        let inv = new_invite_for(*s.public_key(), [1; 16], [2; 32], Role::ReadWrite, 1, NOW + 3600, NOW, Signer::Folder, LinkKind::Send, &|m| s.sign(m));
+        let link = InviteLink { invite: inv, token_seed: [2; 32], name: Some("sample.txt".into()), agents: false, reach: None };
+        let formatted = link.format_send(10);
+        let with_bom = format!("\u{feff}{formatted}\r\n");
+        let (parsed, size) = InviteLink::parse_send(&with_bom).expect("BOM-prefixed send link must parse");
+        assert_eq!(parsed.name.as_deref(), Some("sample.txt"));
+        assert_eq!(size, 10);
     }
 }

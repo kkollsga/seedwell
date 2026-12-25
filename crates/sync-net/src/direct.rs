@@ -807,7 +807,7 @@ fn offline_target(ctx: &Ctx, device: &DeviceId) -> Option<([u8; 32], [u8; 32], V
         if let Some((&pk, _)) = m.members().find(|(pk, _)| DeviceId::of_public_key(pk) == *device) {
             recipient_pk = Some(pk);
             if recipient_xpk.is_none() {
-                recipient_xpk = m.member_x25519(&pk);
+                recipient_xpk = m.known_member_x25519(&pk);
             }
             scopes.push(ch.id);
         }

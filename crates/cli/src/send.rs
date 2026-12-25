@@ -129,9 +129,17 @@ fn abs_path(raw: &str) -> Result<String, CliError> {
     Ok(cwd.join(p).display().to_string())
 }
 
+fn clean_link(raw: &str) -> Result<String, CliError> {
+    let link = crate::chat::without_bom(raw.trim()).trim().to_owned();
+    if link.is_empty() {
+        return Err(CliError::plain(2, "no link on standard input"));
+    }
+    Ok(link)
+}
+
 fn read_link(raw: &str) -> Result<String, CliError> {
     if raw.trim() != "-" {
-        return Ok(raw.trim().to_owned());
+        return clean_link(raw);
     }
     if std::io::stdin().is_terminal() {
         return Err(CliError::plain(2, "pipe the seedwell://send/ link on standard input when using `-`"));
@@ -142,11 +150,7 @@ fn read_link(raw: &str) -> Result<String, CliError> {
         .read_to_end(&mut buf)
         .map_err(|e| CliError::plain(1, format!("cannot read standard input: {e}")))?;
     let text = String::from_utf8(buf).map_err(|_| CliError::plain(2, "link on standard input is not UTF-8"))?;
-    let link = text.trim().to_owned();
-    if link.is_empty() {
-        return Err(CliError::plain(2, "no link on standard input"));
-    }
-    Ok(link)
+    clean_link(&text)
 }
 
 /// Runs a `send` or `receive` command.
@@ -364,5 +368,14 @@ mod tests {
         assert!(ps("").is_err());
         assert!(ps("cancel").is_err());
         assert!(pr("").is_err());
+    }
+
+    /// Failure: PowerShell on Windows pipes strings with a leading UTF-8 BOM (`\u{feff}`) and CRLF;
+    /// `seedwell send inspect -` / `seedwell receive -` must strip the BOM instead of failing link parsing.
+    #[test]
+    fn piped_send_link_strips_utf8_bom_and_crlf() {
+        assert_eq!(clean_link("\u{feff}seedwell://send/ABC\r\n").unwrap(), "seedwell://send/ABC");
+        assert_eq!(clean_link("  \u{feff}seedwell://send/ABC  \n").unwrap(), "seedwell://send/ABC");
+        assert!(clean_link("\u{feff}   \r\n").is_err());
     }
 }

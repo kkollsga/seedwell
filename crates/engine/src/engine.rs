@@ -289,7 +289,58 @@ pub(crate) async fn bind_ports(cfg: &EngineConfig, wanted: u16, strict: bool) ->
     } else {
         std::net::IpAddr::V4(cfg.listen_addr)
     };
-    for attempt in 0..8 {
+    for attempt in 0..16 {
+        // When the caller asks for any free port (`want == 0`) with uTP enabled, bind UDP first so
+        // the OS's UDP allocator skips Hyper-V/WinNAT excluded ephemeral UDP ranges on Windows
+        // (binding TCP port 0 first can walk sequentially through a 100-port UDP exclusion block
+        // and fail with WSAEACCES / os error 10013).
+        if want == 0 && cfg.utp {
+            let udp_addr = SocketAddr::new(bind_ip, 0);
+            let udp = match seedwell_platform::net::bind_udp(udp_addr) {
+                Ok(u) => u,
+                Err(e) if bind_ip.is_ipv6() && e.kind() != std::io::ErrorKind::AddrInUse => {
+                    bind_ip = std::net::IpAddr::V4(cfg.listen_addr);
+                    last = e.to_string();
+                    continue;
+                }
+                Err(e) => {
+                    last = format!("UDP {udp_addr}: {e}");
+                    break;
+                }
+            };
+            let port = udp.local_addr().map(|a| a.port()).unwrap_or(0);
+            if port == 0 {
+                continue;
+            }
+            let tcp_addr = SocketAddr::new(bind_ip, port);
+            let listener = match seedwell_platform::net::listen_tcp(tcp_addr) {
+                Ok(l) => l,
+                Err(_) if attempt < 15 => continue,
+                Err(e) => {
+                    last = format!("TCP {tcp_addr}: {e}");
+                    break;
+                }
+            };
+            let fallback = (wanted != 0 && port != wanted).then(|| PortFallback {
+                wanted,
+                using: port,
+                message: format!("Port {wanted} is in use by another app; using {port} for now"),
+            });
+            let (ftx, frx) = mpsc::channel(256);
+            let ucfg = seedwell_utp::Config { max_per_ip: 256, ..seedwell_utp::Config::default() };
+            let udp_res = match udp.writable().await {
+                Ok(()) => seedwell_utp::UtpSocket::from_udp(udp, ucfg, Some(ftx)),
+                Err(e) => Err(e),
+            };
+            match udp_res {
+                Ok(sock) => return Ok(Bound { listener, port, utp: Some((sock, frx)), fallback }),
+                Err(_) if attempt < 15 => continue,
+                Err(e) => {
+                    eprintln!("seedwell-engine: uTP disabled, cannot bind UDP {}: {e}", SocketAddr::new(bind_ip, port));
+                    return Ok(Bound { listener, port, utp: None, fallback });
+                }
+            }
+        }
         let tcp_addr = SocketAddr::new(bind_ip, want);
         let listener = match seedwell_platform::net::listen_tcp(tcp_addr) {
             Ok(l) => l,
@@ -1498,5 +1549,23 @@ mod tests {
         // uTP socket is dual-stack too.
         let (utp, _frx) = bound.utp.expect("uTP bound");
         assert!(utp.local_addr().is_ipv6(), "expected dual-stack [::] uTP socket");
+    }
+
+    /// Failure: binding TCP port 0 first and then matching UDP on Windows can hit Hyper-V/WinNAT
+    /// excluded ephemeral UDP port ranges (WSAEACCES / os error 10013) and silently disable uTP.
+    /// Binding UDP port 0 first guarantees both TCP and uTP share an allowed ephemeral port.
+    #[tokio::test]
+    async fn bind_ports_ephemeral_binds_tcp_and_utp_on_same_port() {
+        let cfg = EngineConfig { listen_addr: std::net::Ipv4Addr::LOCALHOST, ipv6: false, utp: true, ..EngineConfig::default() };
+        let mut held = Vec::new();
+        for _ in 0..8 {
+            let b = bind_ports(&cfg, 0, false).await.expect("bind_ports");
+            let tcp_port = b.listener.local_addr().unwrap().port();
+            let (utp, _frx) = b.utp.as_ref().expect("uTP must be bound on ephemeral port");
+            let utp_port = utp.local_addr().port();
+            assert_eq!(b.port, tcp_port);
+            assert_eq!(tcp_port, utp_port);
+            held.push(b);
+        }
     }
 }

@@ -1105,7 +1105,7 @@ impl SyncHandle {
                     return Err(invalid(format!("{raw_id} is not a member of this channel")));
                 };
                 let xpk = pm
-                    .member_x25519(&member_pk)
+                    .known_member_x25519(&member_pk)
                     .or_else(|| {
                         self.inner
                             .ctx
@@ -1187,7 +1187,7 @@ impl SyncHandle {
                 return Err(invalid(format!("{member_device_id} is not a member of the parent channel")));
             };
             let xpk = pm
-                .member_x25519(&pk)
+                .known_member_x25519(&pk)
                 .or_else(|| {
                     self.inner
                         .ctx
