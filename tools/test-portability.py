@@ -19,6 +19,9 @@ Each check below is a failure Windows CI found in 0.1.15 or 0.1.16. A test must 
   (`TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()`), to listen at later. Windows hands
   ports out in order, so the next outgoing connection of any test running meanwhile gets it and the listen fails with
   "address in use": use `seedwell_platform::net::free_listen_port`, or `closed_tcp_port` for a port nothing answers.
+- `tcp-then-udp-port-zero` (0.1.29): `TcpListener::bind(...:0)` immediately followed by `UdpSocket::bind(addr)`.
+  On Windows Hyper-V/WinNAT reserves ephemeral UDP port blocks, so binding TCP port 0 first and reusing its port for
+  UDP fails with WSAEACCES (os error 10013). Bind UDP port 0 first and then TCP on that port (retrying if taken).
 - `unix-only-helper`: a test helper that only `#[cfg(unix)]` (or `not(windows)`) code uses, without that cfg itself:
   dead code on Windows, which fails clippy's `-D warnings` there.
 - `home-env` (0.1.18; code that is not a test, the mock included): `$HOME` read directly. GitHub's Windows runner and a
@@ -317,6 +320,9 @@ def check(f, ctx):
     for m in re.finditer(r"(?:Tcp|Udp)(?:Listener|Socket)::bind\(\s*(?:\"[^\"]*:0\"|\([^()]*,\s*0\s*\))\s*\)(?:\.await)?\.unwrap\(\)\.local_addr\(\)\.unwrap\(\)\.port\(\)", f.code):
         if f.live(m.start()):
             report(m.start(), "port-zero", "a port from a bind to port 0, let go: Windows gives it to the next outgoing connection (free_listen_port)")
+    for m in re.finditer(r"TcpListener::bind\(\s*(?:\"[^\"]*:0\"|\([^()]*,\s*0\s*\))\s*\)[^;]{0,120};[^;]{0,120}local_addr\(\)[^;]{0,80};[^;]{0,120}UdpSocket::bind\(", f.code):
+        if f.live(m.start()):
+            report(m.start(), "tcp-then-udp-port-zero", "TcpListener::bind(:0) then UdpSocket::bind(addr): Windows Hyper-V excludes UDP port blocks (bind UDP :0 first)")
     for m in re.finditer(r"(?m)^[ \t]*((?:pub(?:\([^)]*\))?\s+)?)(?:async\s+)?fn\s+(\w+)", f.bare):
         public, name, at = m.group(1), m.group(2), m.start()
         if not f.live(at):

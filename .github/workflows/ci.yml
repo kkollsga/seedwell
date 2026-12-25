@@ -77,6 +77,9 @@ jobs:
 
   clippy:
     name: Clippy
+    # Run after the macOS test job so the two macos-26 jobs do not contend for a single hosted macOS runner
+    # (concurrent macos-26 jobs hit GitHub's 15 min runner acquisition timeout under capacity constraints).
+    needs: test
     runs-on: macos-26
     timeout-minutes: 30
     steps:

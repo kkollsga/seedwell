@@ -15,11 +15,20 @@ fn via(fake: &FakeProxy) -> ProxyConfig {
 }
 
 /// A "peer" that only counts who connects to it over TCP, and keeps what reaches its UDP port of the same number
-/// (uTP).
+/// (uTP). Binds UDP port 0 first so Windows Hyper-V/WinNAT excluded ephemeral UDP ranges never fail with WSAEACCES.
 async fn decoy() -> (std::net::SocketAddr, Arc<AtomicUsize>, Arc<std::sync::Mutex<Vec<Vec<u8>>>>) {
-    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = l.local_addr().unwrap();
-    let u = tokio::net::UdpSocket::bind(addr).await.unwrap();
+    let (u, l, addr) = {
+        let mut bound = None;
+        for _ in 0..16 {
+            let u = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let addr = u.local_addr().unwrap();
+            if let Ok(l) = tokio::net::TcpListener::bind(addr).await {
+                bound = Some((u, l, addr));
+                break;
+            }
+        }
+        bound.expect("decoy TCP+UDP pair")
+    };
     let datagrams = Arc::new(std::sync::Mutex::new(Vec::new()));
     let g = datagrams.clone();
     tokio::spawn(async move {
